@@ -24,7 +24,6 @@
  */
 
 #include <errno.h>
-#include <poll.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <string.h>
@@ -227,14 +226,7 @@ static int atomic_run(const struct gbm *gbm, const struct egl *egl, int (*render
 		}
 
 		/* Check for user input: */
-		struct pollfd fdset[] = {
-				{
-						.fd = STDIN_FILENO,
-						.events = POLLIN,
-				}
-		};
-		ret = poll(fdset, ARRAY_SIZE(fdset), 0);
-		if (ret > 0) {
+		if (drm_user_interrupted(&drm)) {
 			printf("user interrupted!\n");
 			return 0;
 		}
