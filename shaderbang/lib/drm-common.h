@@ -82,6 +82,48 @@ struct drm_fb * drm_fb_get_from_bo(struct gbm_bo *bo);
  * negative value on error. */
 int drm_wait_flip(const struct drm *drm, int *waiting_for_flip, drmEventContext *evctx);
 
+/* Whether the triple-buffered render loop is requested, and usable with
+ * the other options. Prints why it is not used otherwise. */
+bool drm_triple_buffer(const struct options *options);
+
+/* Queue a vblank-synced page flip to the framebuffer fb_id. The
+ * completion event of the flip must carry user_data. modeset is set as
+ * long as nothing has been put on scan-out, in which case the flip must
+ * also set the mode. Returns 0 on success. */
+typedef int (*drm_queue_flip_fn)(uint32_t fb_id, bool modeset, void *user_data);
+
+/*
+ * Triple-buffered render loop. The default loops wait for each page flip
+ * to complete, that is for the next vblank, before they render the next
+ * frame. A frame that takes slightly longer than a refresh interval then
+ * misses a vblank and waits for the following one, so the frame rate
+ * drops to the next divisor of the refresh rate, e.g., from 60 to 30 fps.
+ *
+ * This loop renders the next frame while the flip is pending instead,
+ * and only waits for the flip right before it queues the next one: the
+ * kernel refuses a page flip, or a nonblocking atomic commit, with EBUSY
+ * while another one is pending. Flips remain synchronized to vblank, so
+ * there is no tearing, and at most one is pending at any time.
+ *
+ * Three buffers of the GBM surface are then in use at the same time: the
+ * one on scan-out, the one the pending flip moves scan-out to, and the
+ * one being rendered into. The first two are locked, the third one never
+ * is before the pending flip has completed. The surface must provide
+ * that third buffer.
+ *
+ * The cost is latency, up to one refresh interval more than with the
+ * default loops: a frame that renders faster than the refresh rate is
+ * displayed two refresh intervals after its rendering started, instead
+ * of one, and a slower one at the first vblank after it is ready,
+ * instead of its render time rounded up to a whole number of intervals.
+ *
+ * bo is the buffer that is already on scan-out, or NULL when the first
+ * flip is to set the mode.
+ */
+int drm_run_triple(const struct drm *drm, const struct gbm *gbm, const struct egl *egl,
+                   int (*render)(uint64_t start_time, uint frame),
+                   struct gbm_bo *bo, drm_queue_flip_fn queue_flip);
+
 int find_drm_device();
 
 int find_plane_prop(const struct drm *drm, const char *name, unsigned int *prop_idx);

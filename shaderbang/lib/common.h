@@ -106,6 +106,8 @@ EGLAPI EGLBoolean EGLAPIENTRY eglQueryDmaBufModifiersEXT (EGLDisplay dpy, EGLint
 
 #define NUM_BUFFERS 2
 
+/* Must match OPTIONS in shaderbang/__init__.py, field for field.
+ * New fields are added at the end. */
 struct options {
 	const char *device;
 	int connector;
@@ -117,6 +119,7 @@ struct options {
 	bool atomic_drm_mode;
 	bool surfaceless;
 	unsigned int frames;
+	bool triple_buffer;
 };
 
 typedef int (*onInitCallback)(unsigned int width, unsigned int height);

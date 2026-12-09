@@ -13,7 +13,7 @@ all: $(LIBRARY)
 $(LIBRARY): $(OBJECTS)
 	$(CC) $(LDFLAGS) $(OBJECTS) $(LDLIBS) -shared -o $@
 
-$(SRC_DIR)/%.o: $(SRC_DIR)/%.c
+$(SRC_DIR)/%.o: $(SRC_DIR)/%.c $(wildcard $(SRC_DIR)/*.h)
 	$(CC) $(CFLAGS) $< -o $@
 
 clean :

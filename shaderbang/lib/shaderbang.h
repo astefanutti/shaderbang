@@ -26,6 +26,9 @@
 
 #include "common.h"
 
+/* The size of struct options, for the bindings to check theirs against. */
+extern size_t options_size(void);
+
 extern int init(const struct options *options);
 extern int run();
 extern int join();

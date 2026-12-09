@@ -60,6 +60,10 @@ int render(const u_int64_t start_time, const uint frame) {
 	return ret;
 }
 
+size_t options_size(void) {
+	return sizeof(struct options);
+}
+
 int init(const struct options *options) {
 	int ret;
 	int fd;

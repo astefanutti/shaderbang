@@ -71,8 +71,8 @@ sudo adduser $USER input
 Shaderbang provides the `shadertoy` command to run [Shadertoy](https://www.shadertoy.com) shaders:
 
 ```
-shadertoy [-h] [--async-page-flip] [--atomic-drm-mode] [-C CONNECTOR]
-          [-D DEVICE] [--mode MODE] [--refresh FREQ] [-n N]
+shadertoy [-h] [--async-page-flip] [--atomic-drm-mode] [--triple-buffer]
+          [-C CONNECTOR] [-D DEVICE] [--mode MODE] [--refresh FREQ] [-n N]
           [-k UNIFORM] [--touchscreen UNIFORM] [--trackpad UNIFORM]
           [-c UNIFORM FILE] [-t UNIFORM FILE] [-v UNIFORM FILE]
           [-m <UNIFORM>.KEY VALUE]
@@ -89,6 +89,9 @@ shadertoy [-h] [--async-page-flip] [--atomic-drm-mode] [-C CONNECTOR]
                         use async page flipping
   --atomic-drm-mode, --no-atomic-drm-mode
                         use atomic mode setting
+  --triple-buffer, --no-triple-buffer
+                        use triple buffering (render the next frame while the
+                        page flip is pending)
   -C CONNECTOR, --connector CONNECTOR
                         the DRM connector
   -D DEVICE, --device DEVICE
@@ -180,6 +183,18 @@ Mouse and keyboard devices are automatically detected.
 Touchscreen and trackpad devices require explicit uniform mapping via the `--touchscreen` and `--trackpad` options.
 
 Input devices are hot-pluggable: connecting or disconnecting a device at runtime is handled automatically.
+
+### Triple buffering
+
+By default, each frame is rendered, a page flip to it is queued, and the flip, which happens at the next vertical blank (vblank), is waited for before the next frame is rendered.
+A frame that takes slightly longer than the refresh interval then waits for the following vblank, so the frame rate drops to the next divisor of the refresh rate, e.g., from 60 to 30 fps.
+
+With the `--triple-buffer` option, the next frame is rendered into a third buffer while the page flip is pending.
+Page flips remain synchronized to vblank, so there is no tearing, and frames that take slightly longer than the refresh interval only lower the frame rate slightly: some of them stay on screen for two refresh intervals.
+
+It is not the default, as it can add up to one refresh interval of latency between input and display.
+In particular, frames that render faster than the refresh rate are all displayed one refresh interval later.
+The `--async-page-flip` option, which does not wait for vblank at all, at the cost of tearing, takes precedence over it.
 
 ## Library
 

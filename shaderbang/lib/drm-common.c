@@ -24,6 +24,8 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -150,6 +152,251 @@ int drm_wait_flip(const struct drm *drm, int *waiting_for_flip, drmEventContext 
 	}
 
 	return 0;
+}
+
+bool drm_triple_buffer(const struct options *options)
+{
+	if (!options->triple_buffer)
+		return false;
+
+	if (options->async_page_flip) {
+		printf("triple buffering disabled: superseded by async page flips\n");
+		return false;
+	}
+	if (options->surfaceless) {
+		printf("triple buffering disabled: not supported in surfaceless mode\n");
+		return false;
+	}
+
+	printf("Using triple buffering\n");
+
+	return true;
+}
+
+/* State of the triple-buffered render loop. It is passed by address to
+ * the pthread cleanup handler, which reads it when the render thread
+ * gets cancelled. */
+struct triple {
+	const struct drm *drm;
+	struct gbm_surface *surface;
+	drmEventContext evctx;
+	/* set when a flip is queued, cleared by its completion event: */
+	int waiting_for_flip;
+	/* the buffer on scan-out (NULL as long as the flip that sets the
+	 * mode has not completed), and the buffer the pending flip moves
+	 * scan-out to: */
+	struct gbm_bo *bo;
+	struct gbm_bo *pending_bo;
+	uint32_t frame;
+	uint64_t start_time, report_time;
+};
+
+static void triple_flip_handler(int fd, unsigned int frame,
+                                unsigned int sec, unsigned int usec, void *data)
+{
+	/* suppress 'unused parameter' warnings */
+	(void) fd, (void) frame, (void) sec, (void) usec;
+
+	int *waiting_for_flip = data;
+	*waiting_for_flip = 0;
+}
+
+/* The pending flip has completed: scan-out has moved to its buffer, and
+ * the buffer that was on scan-out goes back to the surface. */
+static void triple_retire(struct triple *t)
+{
+	if (t->bo)
+		gbm_surface_release_buffer(t->surface, t->bo);
+	t->bo = t->pending_bo;
+	t->pending_bo = NULL;
+}
+
+/* Returns 0 once the pending flip has completed, 1 on user input on
+ * stdin, and a negative value on error. */
+static int triple_wait(struct triple *t)
+{
+	int ret = drm_wait_flip(t->drm, &t->waiting_for_flip, &t->evctx);
+
+	if (ret == 0)
+		triple_retire(t);
+
+	return ret;
+}
+
+/* pthread cleanup handler, run when the loop ends and when the render
+ * thread gets cancelled: give the pending flip, if any, a bounded time to
+ * complete, so that it does not outlive the loop.
+ * It only reads the DRM file descriptor. Upon cancellation, the thread
+ * may have been stopped inside the GL, EGL or GBM libraries, which must
+ * not be called again from here. */
+static void triple_drain(void *data)
+{
+	struct triple *t = data;
+	/* A flip normally completes at the next vblank. The bound keeps
+	 * a lost event from hanging the shutdown: */
+	const uint64_t deadline = get_time_ns() + NSEC_PER_SEC;
+	int oldstate;
+
+	/* At the end of the loop, this handler runs with cancellation
+	 * enabled: a cancellation requested then must not cut the drain
+	 * short at the cancellation points below. */
+	pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &oldstate);
+
+	while (t->waiting_for_flip) {
+		struct pollfd pfd = {.fd = t->drm->fd, .events = POLLIN};
+		const uint64_t now = get_time_ns();
+		int ret;
+
+		if (now >= deadline)
+			break;
+
+		ret = poll(&pfd, 1, (int) ((deadline - now) / 1000000) + 1);
+		if (ret < 0 && errno == EINTR)
+			continue;
+		if (ret <= 0 || !(pfd.revents & POLLIN))
+			break;
+
+		drmHandleEvent(t->drm->fd, &t->evctx);
+	}
+
+	pthread_setcancelstate(oldstate, NULL);
+}
+
+static int triple_loop(struct triple *t, const struct egl *egl,
+                       int (*render)(uint64_t start_time, uint frame),
+                       drm_queue_flip_fn queue_flip)
+{
+	struct gbm_bo *next_bo;
+	struct drm_fb *fb;
+	uint64_t cur_time;
+	int ret;
+
+	while (t->drm->frames == 0 || t->frame < t->drm->frames) {
+		/* Start fps measuring on second frame, to remove the time spent
+		 * compiling shader, etc, from the fps:
+		 */
+		if (t->frame == 1) {
+			t->start_time = t->report_time = get_time_ns();
+		}
+
+		/* The flip to the previous frame may still be pending here.
+		 * Two buffers of the surface are then locked, the one on
+		 * scan-out and the one the pending flip moves scan-out to,
+		 * so the surface has to provide a third one to render into.
+		 * Mesa's GBM surfaces have four buffers, and NVIDIA's were
+		 * measured, off screen, to cycle through three already in
+		 * the order of the default loops (driver 575.57.08).
+		 *
+		 * GBM documents that gbm_surface_has_free_buffers() is to be
+		 * checked before rendering once buffers are locked. It is not
+		 * checked here: NVIDIA's GBM answers that no buffer is free
+		 * as soon as two are locked, while it still provides the
+		 * third one, so that waiting on it would never render ahead.
+		 */
+		ret = render(t->start_time, t->frame++);
+		if (ret) {
+			return -1;
+		}
+
+		/* Block until all the buffered GL operations are completed.
+		 * This is required on NVIDIA GPUs, for which the DRM drivers
+		 * do not wait for the rendering to complete, upon executing
+		 * page flipping operations.
+		 */
+		glFinish();
+
+		/* Only one flip can be pending at a time: wait for the
+		 * previous one before queueing the next one. It also gives
+		 * the previous scan-out buffer back to the surface before
+		 * the new frame gets locked, so that no more than two
+		 * buffers are locked at any time.
+		 */
+		if (t->waiting_for_flip) {
+			ret = triple_wait(t);
+			if (ret)
+				return ret < 0 ? ret : 0;
+		}
+
+		if (!eglSwapBuffers(egl->display, egl->surface)) {
+			fprintf(stderr, "Failed to swap buffers: 0x%x\n", eglGetError());
+			return -1;
+		}
+		next_bo = gbm_surface_lock_front_buffer(t->surface);
+		if (!next_bo) {
+			fprintf(stderr, "Failed to lock front buffer\n");
+			return -1;
+		}
+		fb = drm_fb_get_from_bo(next_bo);
+		if (!fb) {
+			fprintf(stderr, "Failed to get a new framebuffer BO\n");
+			gbm_surface_release_buffer(t->surface, next_bo);
+			return -1;
+		}
+
+		/*
+		 * Here you could also update drm plane layers if you want
+		 * hw composition
+		 */
+
+		/* As long as nothing is on scan-out, the flip also has to set
+		 * the mode: */
+		ret = queue_flip(fb->fb_id, t->bo == NULL, &t->waiting_for_flip);
+		if (ret) {
+			gbm_surface_release_buffer(t->surface, next_bo);
+			return -1;
+		}
+		t->waiting_for_flip = 1;
+		t->pending_bo = next_bo;
+
+		cur_time = get_time_ns();
+		if (cur_time > (t->report_time + 2 * NSEC_PER_SEC)) {
+			double elapsed_time = cur_time - t->start_time;
+			double secs = elapsed_time / (double) NSEC_PER_SEC;
+			unsigned frames = t->frame - 1;  /* first frame ignored */
+			printf("Rendered %u frames in %f sec (%f fps)\n",
+			       frames, secs, (double) frames / secs);
+			t->report_time = cur_time;
+		}
+	}
+
+	return 0;
+}
+
+int drm_run_triple(const struct drm *drm, const struct gbm *gbm, const struct egl *egl,
+                   int (*render)(uint64_t start_time, uint frame),
+                   struct gbm_bo *bo, drm_queue_flip_fn queue_flip)
+{
+	struct triple t = {
+			.drm = drm,
+			.surface = gbm->surface,
+			.evctx = {
+					.version = 2,
+					.page_flip_handler = triple_flip_handler,
+			},
+			.bo = bo,
+	};
+	int err;
+
+	t.start_time = t.report_time = get_time_ns();
+
+	/* The pending flip must not outlive the loop, in particular when
+	 * the render thread gets cancelled: */
+	pthread_cleanup_push(triple_drain, &t);
+	err = triple_loop(&t, egl, render, queue_flip);
+	/* wait for the last flip, if any, before returning: */
+	pthread_cleanup_pop(1);
+
+	if (t.pending_bo && !t.waiting_for_flip)
+		triple_retire(&t);
+
+	uint64_t cur_time = get_time_ns();
+	double elapsed_time = cur_time - t.start_time;
+	double secs = elapsed_time / (double) NSEC_PER_SEC;
+	unsigned frames = t.frame - 1;  /* first frame ignored */
+	printf("Rendered %u frames in %f sec (%f fps)\n",
+	       frames, secs, (double) frames / secs);
+
+	return err;
 }
 
 static int32_t find_crtc_for_encoder(const drmModeRes *resources,
