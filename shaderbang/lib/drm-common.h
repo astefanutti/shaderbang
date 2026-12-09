@@ -63,6 +63,10 @@ struct drm {
 
 	bool async_page_flip;
 
+	// Whether stdin is watched for a request to stop the render loops, as
+	// decided once by init_drm(), see drm_user_interrupted()
+	bool watch_stdin;
+
 	// Number of frames to run for
 	unsigned int frames;
 
@@ -76,10 +80,28 @@ struct drm_fb {
 
 struct drm_fb * drm_fb_get_from_bo(struct gbm_bo *bo);
 
+/* Whether the user asked to stop the render loops through stdin, i.e. whether
+ * stdin, when it is watched, can be read from. It does not block.
+ *
+ * stdin is watched when a request to stop can come from it, which init_drm()
+ * decides once:
+ * - a terminal: a line or Ctrl-D typed on it (any key, when it is not in line
+ *   mode), or its hang-up, stops the loops;
+ * - a pipe or a socket whose other end is open when init_drm() runs, e.g.,
+ *   that of an SSH session without a terminal: input, or the other end being
+ *   closed, stops the loops.
+ * Anything else is not watched: /dev/null, a file, a terminal that has
+ * already hung up, and a pipe or a socket whose other end is already closed
+ * can always be read from, which is no request to stop, and no request to
+ * stop is expected from any other kind of stdin.
+ *
+ * The legacy loop with asynchronous page flips never looks at stdin. */
+bool drm_user_interrupted(const struct drm *drm);
+
 /* Block until the pending page flip event has been handled, i.e. until
  * *waiting_for_flip is cleared by the page flip handler.
- * Returns 0 once the flip completed, 1 on user input on stdin, and a
- * negative value on error. */
+ * Returns 0 once the flip completed, 1 when the user asked to stop (see
+ * drm_user_interrupted()), and a negative value on error. */
 int drm_wait_flip(const struct drm *drm, int *waiting_for_flip, drmEventContext *evctx);
 
 /* Whether the triple-buffered render loop is requested, and usable with

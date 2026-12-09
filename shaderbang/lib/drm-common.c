@@ -22,6 +22,10 @@
  * DEALINGS IN THE SOFTWARE.
  */
 
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE /* POLLRDHUP */
+#endif
+
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -29,7 +33,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/select.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "common.h"
@@ -125,28 +129,57 @@ struct drm_fb * drm_fb_get_from_bo(struct gbm_bo *bo)
 	return fb;
 }
 
+/* Whether a request to stop the render loops can come from stdin, see
+ * drm_user_interrupted(). */
+static bool stdin_is_watched(void)
+{
+	struct pollfd pfd = {.fd = STDIN_FILENO, .events = POLLIN | POLLRDHUP};
+	struct stat st;
+
+	if (isatty(STDIN_FILENO) == 1)
+		return true;
+
+	if (fstat(STDIN_FILENO, &st) || !(S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode)))
+		return false;
+
+	/* A pipe or a socket: only while its other end is open. Once it is
+	 * closed, stdin can be read from forever, and nobody is left to ask. */
+	while (poll(&pfd, 1, 0) < 0)
+		if (errno != EINTR)
+			return false;
+
+	return !(pfd.revents & (POLLHUP | POLLRDHUP | POLLERR | POLLNVAL));
+}
+
+bool drm_user_interrupted(const struct drm *drm)
+{
+	struct pollfd pfd = {.fd = STDIN_FILENO, .events = POLLIN};
+
+	return drm->watch_stdin && poll(&pfd, 1, 0) > 0;
+}
+
 int drm_wait_flip(const struct drm *drm, int *waiting_for_flip, drmEventContext *evctx)
 {
-	fd_set fds;
+	struct pollfd fds[] = {
+			{.fd = drm->fd, .events = POLLIN},
+			/* poll() ignores a negative file descriptor: */
+			{.fd = drm->watch_stdin ? STDIN_FILENO : -1, .events = POLLIN},
+	};
 	int ret;
 
 	while (*waiting_for_flip) {
-		FD_ZERO(&fds);
-		FD_SET(0, &fds);
-		FD_SET(drm->fd, &fds);
-
-		ret = select(drm->fd + 1, &fds, NULL, NULL, NULL);
+		ret = poll(fds, ARRAY_SIZE(fds), -1);
 		if (ret < 0) {
-			printf("select err: %s\n", strerror(errno));
+			printf("poll err: %s\n", strerror(errno));
 			return ret;
 		}
-		if (ret == 0) {
-			printf("select timeout!\n");
-			return -1;
-		}
-		if (FD_ISSET(0, &fds)) {
+		if (fds[1].revents) {
 			printf("user interrupted!\n");
 			return 1;
+		}
+		if (fds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+			printf("poll err: DRM device not readable\n");
+			return -1;
 		}
 		drmHandleEvent(drm->fd, evctx);
 	}
@@ -211,8 +244,8 @@ static void triple_retire(struct triple *t)
 	t->pending_bo = NULL;
 }
 
-/* Returns 0 once the pending flip has completed, 1 on user input on
- * stdin, and a negative value on error. */
+/* Returns 0 once the pending flip has completed, 1 when the user asked to
+ * stop (see drm_user_interrupted()), and a negative value on error. */
 static int triple_wait(struct triple *t)
 {
 	int ret = drm_wait_flip(t->drm, &t->waiting_for_flip, &t->evctx);
@@ -690,6 +723,7 @@ int init_drm(struct drm *drm, const int fd, const struct options *options)
 
 	drm->fd = fd;
 	drm->async_page_flip = options->async_page_flip;
+	drm->watch_stdin = stdin_is_watched();
 	drm->frames = options->frames;
 
 	get_resources(drm->fd, &resources);
