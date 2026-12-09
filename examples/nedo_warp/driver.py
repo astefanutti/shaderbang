@@ -1,0 +1,237 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Frame-level driving of the NeDO solver for an interactive application.
+
+The application keeps positions and inverse masses in host arrays that it may edit between frames (a
+vertex with inverse mass 0 is held), names the patches of cloth its pointers pull, with where each pointer
+is, and moves the colliders. :class:`ClothDriver` turns that into the device state the solver reads, runs the
+frame from one CUDA graph and hands the positions back.
+
+A new position written for a held vertex is where the frame takes it, through the same truncation as any
+other motion: it stops short of cloth in its way, and the application then writes the position again. A new
+position written for a free vertex is taken as it is: it must leave the cloth clear of itself and of the
+colliders. A position that is not finite is ignored. To place the whole cloth anew, held vertices included,
+call :meth:`ClothDriver.reset` with the positions.
+"""
+
+import os
+
+import numpy as np
+import warp as wp
+
+from .model import ClothModel, Material
+from .solver import NedoSolver, SolverConfig
+from .weights import load_nedw
+
+DEFAULT_WEIGHTS = os.path.join(os.path.dirname(__file__), "weights", "nedo_2026-12-05.nedw")
+
+
+@wp.kernel(enable_backward=False)
+def _adopt(host: wp.array[wp.vec3], inverse_mass: wp.array[float], last: wp.array[wp.vec3],
+           positions: wp.array[wp.vec3], free: wp.array[wp.int32], target_start: wp.array[wp.vec3],
+           target_end: wp.array[wp.vec3], refresh: wp.array[wp.int32]):
+    """Take the host's positions and pins.
+
+    A free vertex is where the host has it; a position that is not the one the last frame ended on asks for a
+    new detection: the pairs and the balls of the last detection say nothing about a vertex moved from
+    outside. A held vertex that the host moved stays where the last frame left it, and the host's position is
+    where the frame takes it. A position that is not finite is not taken.
+    """
+    i = wp.tid()
+    p = host[i]
+    q = last[i]
+    if not wp.isfinite(p):
+        p = q
+    held = inverse_mass[i] == 0.0
+    free[i] = wp.where(held, 0, 1)
+    target_end[i] = p  # a held vertex that nobody moves stays where it is
+    if held and wp.isfinite(q):
+        p = q
+    elif p[0] != q[0] or p[1] != q[1] or p[2] != q[2]:
+        wp.atomic_max(refresh, 0, 1)
+    positions[i] = p
+    target_start[i] = p
+
+
+@wp.kernel(enable_backward=False)
+def _pull(count: wp.array[wp.int32], ids: wp.array[wp.int32], owner: wp.array[wp.int32],
+          offset: wp.array[wp.vec3], stiffness: wp.array[float], start: wp.array[wp.vec3],
+          end: wp.array[wp.vec3], free: wp.array[wp.int32], target_start: wp.array[wp.vec3],
+          target_end: wp.array[wp.vec3], attach_stiffness: wp.array[float]):
+    """Springs of the pulled vertices: each one toward its place around the pointer, over the frame. A held
+    vertex is not pulled: it keeps the target the host gave it."""
+    k = wp.tid()
+    if k < count[0]:
+        i = ids[k]
+        if free[i] == 0:
+            return
+        g = owner[k]
+        target_start[i] = start[g] + offset[k]
+        target_end[i] = end[g] + offset[k]
+        attach_stiffness[i] = stiffness[k]
+
+
+class ClothDriver:
+    """A cloth, its NeDO solver and the per-frame exchange with the application.
+
+    Args:
+        rest: rest positions, float [N, 3].
+        triangles: int [T, 3].
+        steps: time steps per frame; the time step is ``frame_dt / steps``.
+        iterations: network iterations per time step.
+        frame_dt: duration of a frame [s].
+        material: a :class:`~nedo_warp.model.Material`.
+        weights: path of a NEDW weight file (default: the converted release checkpoint).
+        pull_stiffness: stiffness per area of the springs between a pointer and the cloth it pulls [N/m^3].
+            A vertex of the patch gets this times its area.
+        pull_reach: farthest a pointer leads the patch it pulls [m]. With the stiffness, this bounds the force
+            of a pull: ``pull_stiffness * patch area * pull_reach``. Keep that force within a few times
+            ``material.tri_ke`` times the length of the patch's rim: beyond, the cloth around the patch is
+            stretched tens of times its length and takes seconds to recover.
+        max_grabs, max_members: largest number of pointers, and of patch vertices over all of them.
+        config: other fields of :class:`~nedo_warp.solver.SolverConfig`.
+
+    ``positions`` and ``velocity`` are the solver's device arrays.
+    """
+
+    def __init__(self, rest, triangles, *, steps: int = 5, iterations: int = 5, frame_dt: float = 1.0 / 30.0,
+                 material: Material | None = None, weights: str | None = None, pull_stiffness: float = 6.0e4,
+                 pull_reach: float = 0.22, max_grabs: int = 16, max_members: int = 4096, device=None, **config):
+        self.model = ClothModel(np.asarray(rest, dtype=np.float32), np.asarray(triangles, dtype=np.int32),
+                                material, device=device)
+        self.steps = int(steps)
+        self.config = SolverConfig(dt=frame_dt / self.steps, iterations=int(iterations), **config)
+        tensors, _ = load_nedw(weights or DEFAULT_WEIGHTS)
+        self.solver = s = NedoSolver(self.model, tensors, self.config, max_steps=self.steps)
+        d, n = s.device, s.vertex_count
+        self.positions, self.velocity = s.positions, s.velocity
+        self.inverse_mass = wp.ones(n, dtype=float, device=d)
+        self.pull_stiffness, self.pull_reach = float(pull_stiffness), float(pull_reach)
+        self._host = wp.clone(s.positions)
+        self._last = wp.clone(s.positions)
+        self.max_grabs, self.max_members = int(max_grabs), int(max_members)
+        self._start = wp.zeros(self.max_grabs, dtype=wp.vec3, device=d)
+        self._end = wp.zeros(self.max_grabs, dtype=wp.vec3, device=d)
+        self._member_count = wp.zeros(1, dtype=wp.int32, device=d)
+        self._member_ids = wp.zeros(self.max_members, dtype=wp.int32, device=d)
+        self._member_owner = wp.zeros(self.max_members, dtype=wp.int32, device=d)
+        self._member_offset = wp.zeros(self.max_members, dtype=wp.vec3, device=d)
+        self._member_stiffness = wp.zeros(self.max_members, dtype=float, device=d)
+        self._pulling = False
+        self._led = {}
+        self._collider_keys = [None] * self.steps
+        self.dropped_members = 0
+        self.grown = 0
+        """Number of times the pair lists had to grow."""
+        self.stalled = False
+        """The pair lists are at their limit and still too short: the cloth stands still (reset it). As of the
+        start of the last frame."""
+
+    def set_colliders(self, step: int, colliders, key=None):
+        """Colliders of time step ``step`` of the next frames. With a ``key``, an unchanged key skips the upload."""
+        step = self.solver.step_index(step)
+        if key is not None and self._collider_keys[step] == key:
+            return
+        self.solver.set_colliders(colliders, step, stacklevel=3)
+        self._collider_keys[step] = key  # after the solver took them: it can refuse a list
+
+    def reset(self, positions=None):
+        """Restart from ``positions`` (default: the rest shape) at rest, with a cleared optimiser history.
+
+        The next frame reads the host array again: write the same positions into it.
+        """
+        self.solver.reset(positions)
+        wp.copy(self._last, self.solver.positions)
+        self._led = {}
+        self.stalled = False
+
+    def _pull_patches(self, grabs, positions):
+        """Springs from each pointer to its patch. Nothing is held: a pull is a force, and it is bounded."""
+        s, d = self.solver, self.solver.device
+        if self._pulling:
+            s.attach_stiffness.zero_()
+            self._pulling = False
+        led = {}
+        if not grabs:
+            self._led = led
+            return
+        start = np.zeros((self.max_grabs, 3), dtype=np.float32)
+        end = np.zeros((self.max_grabs, 3), dtype=np.float32)
+        ids = np.zeros(self.max_members, dtype=np.int32)
+        owner = np.zeros(self.max_members, dtype=np.int32)
+        offset = np.zeros((self.max_members, 3), dtype=np.float32)
+        stiffness = np.zeros(self.max_members, dtype=np.float32)
+        taken = set()
+        members = 0
+        for g, (goal, group, offsets) in enumerate(grabs):
+            group = np.asarray(group, dtype=np.int32)
+            offsets = np.asarray(offsets, dtype=np.float64).reshape(-1, 3)
+            where = np.asarray(positions[group], dtype=np.float64)
+            known = np.isfinite(where).all(axis=1)  # a host position that is not finite is not adopted either
+            if not (np.isfinite(np.asarray(goal, dtype=np.float64)).all() and np.isfinite(offsets).all()
+                    and known.any()):
+                continue  # a pointer that is nowhere pulls nothing
+            # Where the patch is: the pointer position its vertices are, on average, in place around.
+            here = (where[known] - offsets[known]).mean(axis=0)
+            lead = np.asarray(goal, dtype=np.float64) - here
+            length = float(np.linalg.norm(lead))
+            if length > self.pull_reach:
+                lead *= self.pull_reach / length
+            key = int(group[0])
+            end[g] = here + lead
+            start[g] = self._led.get(key, end[g])
+            led[key] = end[g].copy()
+            fresh = np.array([int(v) not in taken for v in group], dtype=bool)  # a vertex follows one pointer
+            k = min(int(fresh.sum()), self.max_members - members)
+            self.dropped_members += int(fresh.sum()) - k
+            chosen = group[fresh][:k]
+            taken.update(int(v) for v in chosen)
+            ids[members:members + k] = chosen
+            owner[members:members + k] = g
+            offset[members:members + k] = offsets[fresh][:k]
+            stiffness[members:members + k] = self.pull_stiffness * self.model.vertex_area[chosen]
+            members += k
+        wp.copy(self._start, wp.array(start, dtype=wp.vec3, device=d))
+        wp.copy(self._end, wp.array(end, dtype=wp.vec3, device=d))
+        wp.copy(self._member_ids, wp.array(ids, dtype=wp.int32, device=d))
+        wp.copy(self._member_owner, wp.array(owner, dtype=wp.int32, device=d))
+        wp.copy(self._member_offset, wp.array(offset, dtype=wp.vec3, device=d))
+        wp.copy(self._member_stiffness, wp.array(stiffness, dtype=float, device=d))
+        self._member_count.fill_(members)
+        wp.launch(_pull, dim=self.max_members,
+                  inputs=[self._member_count, self._member_ids, self._member_owner, self._member_offset,
+                          self._member_stiffness, self._start, self._end, s.free, s.target_start,
+                          s.target_end, s.attach_stiffness], device=d)
+        self._pulling = True
+        self._led = led
+
+    def frame(self, host_positions: wp.array, host_inverse_mass: wp.array, grabs=(), steps: int | None = None):
+        """Advance by one frame.
+
+        Args:
+            host_positions: ``wp.vec3`` [N] on the host: read at the start, overwritten with the result. The copy
+                back is asynchronous for a pinned array: wait for the device before reading it.
+            host_inverse_mass: float [N] on the host; 0 holds a vertex.
+            grabs: ``(pointer, ids, offsets)`` per pointer: where it is at the end of the frame, and the
+                vertices it pulls, each toward the point ``offsets[k]`` away from the pointer. ``ids[0]``
+                names the grab from frame to frame: its pull starts from where the last frame left it.
+            steps: time steps to run (default: a whole frame).
+        """
+        s, n = self.solver, self.solver.vertex_count
+        steps = self.steps if steps is None else min(int(steps), self.steps)
+        if s.broadphase is not None:
+            if int(s.starved.numpy()[0]) and s.grow_pairs():
+                # The last frame ran out of room for its pairs and stood still from there: there is room now.
+                self.grown += 1
+            self.stalled = int(s.incomplete.numpy()[0]) != 0
+        elif grabs:
+            # The host array may still be receiving the result of the last frame (the reads above wait for it).
+            wp.synchronize_device(s.device)
+        wp.copy(self._host, host_positions)
+        wp.copy(self.inverse_mass, host_inverse_mass)
+        wp.launch(_adopt, dim=n,
+                  inputs=[self._host, self.inverse_mass, self._last, s.positions, s.free, s.target_start,
+                          s.target_end, s.refresh], device=s.device)
+        self._pull_patches(list(grabs)[:self.max_grabs], host_positions.numpy() if grabs else None)
+        s.simulate(steps)
+        wp.copy(self._last, s.positions)
+        wp.copy(host_positions, s.positions)

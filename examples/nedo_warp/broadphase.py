@@ -1,0 +1,948 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Exact detection of the vertex-triangle and edge-edge contact pairs within the
+# query radius, for the NeDO solver.
+#
+# The pair definition is adapted from NeDO (https://github.com/zhojyu/nedo,
+# Apache-2.0), files nedo/collision/hash_kernels.py (segment_distance, the
+# order of the tests in query_contacts), nedo/collision/hash.py (one undirected
+# EE pair per couple of edges, stored as (min, max)) and
+# nedo/collision/topology.py (contact_filter_keys: the topological filter).
+# Changes: a new implementation in Warp kernels instead of Triton and PyTorch.
+# The release bins every primitive by the centre of its box into cells as wide
+# as the largest primitive, in a 64^3 periodic hash; here every primitive is
+# inserted in each cell its box overlaps (cells sized from the rest mesh, a
+# hashed table without periodic aliasing), queries report each pair once by a
+# reference-cell rule, unusually large primitives go to a separate list that
+# every query scans, and the pair lists are flat arrays with a device count
+# that saturates instead of wrapping. segment_distance also takes the minimum
+# with the four endpoint-to-segment distances (nearly parallel edges).
+
+"""Vertex-triangle (VT) and edge-edge (EE) pair detection within a query radius.
+
+The pair set is exactly:
+
+- VT ``(v, f)``: ``v`` is not a vertex of face ``f``, the distance from ``v`` to the triangle is below the query
+  radius, and no vertex of ``f`` lies within ``rings - 1`` edge hops of ``v``.
+- EE ``(e1, e2)`` with ``e1 < e2``, each unordered couple once: the edges share no vertex, the segment distance is
+  below the query radius (an edge whose squared length is at most ``edge_epsilon`` is replaced by its first
+  vertex, as ``segment_distance`` of the release does), and no endpoint of ``e1`` lies within ``rings - 1`` hops of
+  an endpoint of ``e2``.
+- A primitive with a non-finite coordinate, or one above ``1e4`` in magnitude, takes no part.
+
+Method, all in Warp kernels with fixed launch dimensions (the whole :meth:`Broadphase.detect` can be captured in a
+CUDA graph):
+
+1. Each face and each edge gets its axis-aligned box. A primitive whose box spans at most ``max_span`` cells along
+   every axis is inserted in every cell its box overlaps (a counting sort into a hashed table of buckets); a larger
+   one goes to an "oversized" list. The cell size comes from the rest mesh and the query radius, so a stretched
+   primitive never enlarges the cells of the others.
+2. A query (a vertex for VT, an edge for EE) visits the cells overlapped by its own box inflated by the radius.
+   A candidate primitive is examined only in the cell that contains the lowest corner of the intersection of the
+   two boxes: that cell is overlapped by both boxes, so the candidate is examined exactly once. Two cells that share
+   a bucket only cost extra reads. Each query also scans the oversized list.
+3. Candidates pass the box gap test, the incidence test, the topological filter and the exact distance test, in
+   this order. Survivors are appended to flat pair lists through a device counter.
+
+Every capacity that can overflow is counted on the device (:attr:`Broadphase.pair_counts`,
+:attr:`Broadphase.overflow`, :attr:`Broadphase.incomplete`): nothing is dropped silently.
+"""
+
+import math
+
+import numpy as np
+import warp as wp
+
+from .geometry import in_closed_ring, triangle_offset
+
+wp.set_module_options({"enable_backward": False})
+
+BLOCK_DIM = 256
+"""Block dimension of every kernel of this module. One value for all: in Warp 1.17 a module launched with two block
+dimensions can fail on a fresh compile."""
+
+_SCAN_TILE = 4096
+"""Elements per block of the prefix sum; the table may hold up to ``_SCAN_TILE ** 2`` buckets."""
+
+_PAIR_BUFFER = 16
+"""Pairs a query thread gathers before it reserves room in the list with one atomic add."""
+
+COORDINATE_LIMIT = wp.constant(1.0e4)
+"""Primitives with a coordinate above this magnitude (or not finite) take no part in the detection."""
+
+_ROUNDING = wp.constant(4.8e-7)
+"""Relative widening of the query boxes, four float32 ulps: the box tests must never reject a pair that the exact
+distance test would accept."""
+
+_vec_buffer = wp.types.vector(length=_PAIR_BUFFER, dtype=wp.int32)
+
+_RING = 16
+"""Vertices of the closed near lists a query keeps in registers for the topological filter."""
+
+_vec_ring = wp.types.vector(length=_RING, dtype=wp.int32)
+
+COUNT_LIMIT = 1 << 30
+"""Pair counts saturate here (a sheet collapsed to a point has more than 2^31 EE pairs at 150 x 150 vertices; an
+int32 count would wrap and the negative slots would be written out of bounds). Capacities must stay below it, so a
+saturated count always raises ``incomplete``."""
+
+_COUNT_LIMIT = wp.constant(COUNT_LIMIT)
+
+_MIN_CELL = 2.0 * 1.0e4 / float(1 << 30)
+"""Smallest cell edge [m]: the cell coordinates of points within the coordinate limit must fit in int32."""
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Geometry
+# ---------------------------------------------------------------------------------------------------------------------
+
+
+@wp.func
+def _point_segment_sq(p: wp.vec3, a: wp.vec3, b: wp.vec3):
+    """Squared distance from ``p`` to the segment ``ab``, in coordinates local to ``a``."""
+    w = p - a
+    ab = b - a
+    length_sq = wp.dot(ab, ab)
+    t = float(0.0)
+    if length_sq > 0.0:
+        t = wp.clamp(wp.dot(w, ab) / length_sq, 0.0, 1.0)
+    x = w - t * ab
+    return wp.dot(x, x)
+
+
+_PARALLEL = wp.constant(1.0e-3)
+"""``sin^2`` of the angle between two segments (``(a e - b^2) / (a e)``) at or below which Ericson's parameters may be
+wrong in float32. Above it the plain formula is within 1e-8 m of float64 for segments up to 0.1 m."""
+
+_PARALLEL_SLACK = wp.constant(0.04)
+"""Bound of ``sin`` of that angle (``sqrt(1e-3) = 0.032`` plus rounding): Ericson's result then overestimates the
+distance by at most ``_PARALLEL_SLACK`` times the longer segment."""
+
+
+@wp.func
+def _ericson(p: wp.vec3, q: wp.vec3, c: wp.vec3, d: wp.vec3, epsilon: float):
+    """Port of ``segment_distance`` of the release (Ericson's clamped closest points), squared.
+
+    Also returns whether both segments were kept and are nearly parallel (the result may then overestimate).
+    """
+    u = q - p
+    v = d - c
+    r = p - c
+    a = wp.dot(u, u)
+    e = wp.dot(v, v)
+    f = wp.dot(v, r)
+    cr = wp.dot(u, r)
+    s = float(0.0)
+    t = float(0.0)
+    loose = False
+    if a <= epsilon:
+        if e > epsilon:
+            t = wp.clamp(f / e, 0.0, 1.0)
+    elif e <= epsilon:
+        s = wp.clamp(-cr / a, 0.0, 1.0)
+    else:
+        b = wp.dot(u, v)
+        denom = a * e - b * b
+        loose = denom <= _PARALLEL * (a * e)
+        if denom > 0.0:
+            s = wp.clamp((b * f - cr * e) / denom, 0.0, 1.0)
+        t = (b * s + f) / e
+        if t < 0.0:
+            s = wp.clamp(-cr / a, 0.0, 1.0)
+            t = 0.0
+        elif t > 1.0:
+            s = wp.clamp((b - cr) / a, 0.0, 1.0)
+            t = 1.0
+    # Edge-local coordinates avoid cancellation far from the origin.
+    x = t * v - s * u - r
+    return wp.dot(x, x), loose
+
+
+@wp.func
+def _endpoint_distance_sq(p: wp.vec3, q: wp.vec3, c: wp.vec3, d: wp.vec3):
+    """Smallest squared distance from an endpoint of one segment to the other segment."""
+    return wp.min(wp.min(_point_segment_sq(p, c, d), _point_segment_sq(q, c, d)),
+                  wp.min(_point_segment_sq(c, p, q), _point_segment_sq(d, p, q)))
+
+
+@wp.func
+def segment_distance_sq(p: wp.vec3, q: wp.vec3, c: wp.vec3, d: wp.vec3, epsilon: float):
+    """Squared distance between the segments ``pq`` and ``cd``.
+
+    Port of ``segment_distance`` of the release (Ericson's clamped closest points). A segment whose squared length is
+    at most ``epsilon`` is replaced by its first point (``p`` or ``c``).
+
+    Change: for nearly parallel segments (``sin^2`` of the angle at most ``_PARALLEL``) the result is also the minimum
+    with the four endpoint-to-segment distances. There the float32 ``a e - b^2`` is noise, Ericson's parameters can
+    stop at a point pair that is not the closest, and the distance came out up to ``length * angle`` too large
+    (5.6e-6 m for 15 mm edges, 4e-4 m for 1 m edges; the release's float32 formula does the same). Every candidate is
+    a pair of points of the two segments, so the minimum never undershoots; when the true minimum is on the boundary
+    of the parameter square it is one of the four endpoint distances, which are well conditioned, and when it is
+    inside, nearly parallel segments keep the boundary within ``length^2 sin^2 / (2 d)`` of it.
+    """
+    distance_sq, loose = _ericson(p, q, c, d, epsilon)
+    if loose:
+        distance_sq = wp.min(distance_sq, _endpoint_distance_sq(p, q, c, d))
+    return distance_sq
+
+
+@wp.func
+def _segments_within(p: wp.vec3, q: wp.vec3, c: wp.vec3, d: wp.vec3, epsilon: float, radius: float,
+                     radius_sq: float):
+    """``segment_distance_sq(p, q, c, d, epsilon) < radius_sq``, with the endpoint distances computed only when they
+    can change the answer: Ericson rejected a nearly parallel pair by less than its error bound.
+
+    On the valley ``t = t_opt(s)`` the distance changes by at most ``|u| sin(angle)`` per unit of ``s``, so a wrong
+    ``s`` costs at most the longer length times ``sin(angle) <= _PARALLEL_SLACK``; the clamped branches of Ericson
+    return the minimum over one side of the parameter square, which keeps the same bound. The test
+    ``test_segment_distance_near_parallel`` checks the bound on random nearly parallel segments up to 1 m.
+    """
+    distance_sq, loose = _ericson(p, q, c, d, epsilon)
+    if distance_sq < radius_sq:
+        return True
+    if not loose:
+        return False
+    reach = radius + _PARALLEL_SLACK * wp.sqrt(wp.max(wp.length_sq(q - p), wp.length_sq(d - c)))
+    if distance_sq >= reach * reach:
+        return False
+    return _endpoint_distance_sq(p, q, c, d) < radius_sq
+
+
+@wp.func
+def _valid_point(p: wp.vec3):
+    """Finite and within the coordinate limit (a NaN fails every comparison)."""
+    return wp.abs(p[0]) <= COORDINATE_LIMIT and wp.abs(p[1]) <= COORDINATE_LIMIT and wp.abs(p[2]) <= COORDINATE_LIMIT
+
+
+@wp.func
+def _max_abs(lo: wp.vec3, hi: wp.vec3):
+    return wp.max(1.0, wp.max(wp.max(wp.abs(lo)), wp.max(wp.abs(hi))))
+
+
+@wp.func
+def _cell(p: wp.vec3, inv_cell: float):
+    return wp.vec3i(int(wp.floor(p[0] * inv_cell)), int(wp.floor(p[1] * inv_cell)), int(wp.floor(p[2] * inv_cell)))
+
+
+@wp.func
+def _bucket(ix: int, iy: int, iz: int, mask: wp.uint32):
+    """Bucket of a cell: a multiplicative hash with a murmur-style finaliser, masked to the table size."""
+    h = (wp.uint32(ix) * wp.uint32(0x8DA6B343) + wp.uint32(iy) * wp.uint32(0xD8163841)
+         + wp.uint32(iz) * wp.uint32(0xCB1AB31F))
+    h = h ^ (h >> wp.uint32(16))
+    h = h * wp.uint32(0x85EBCA6B)
+    h = h ^ (h >> wp.uint32(13))
+    return int(h & mask)
+
+
+@wp.func
+def _first_in_box(c0: wp.vec3i, span: wp.vec3i, n: int, bucket: int, mask: wp.uint32):
+    """Whether no cell before the ``n``-th one of the box (x fastest) falls in the same bucket.
+
+    A primitive is stored once per bucket, so a query never sees it twice in one bucket.
+    """
+    for m in range(n):
+        mx = m % span[0]
+        my = (m // span[0]) % span[1]
+        mz = m // (span[0] * span[1])
+        if _bucket(c0[0] + mx, c0[1] + my, c0[2] + mz, mask) == bucket:
+            return False
+    return True
+
+
+@wp.func
+def _box_gap_sq(lo: wp.vec3, hi: wp.vec3, other_lo: wp.vec3, other_hi: wp.vec3):
+    g = wp.max(wp.max(lo - other_hi, other_lo - hi), wp.vec3(0.0))
+    return wp.dot(g, g)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Binning: boxes, counting sort into the buckets
+# ---------------------------------------------------------------------------------------------------------------------
+
+
+@wp.func
+def _classify(lo: wp.vec3, hi: wp.vec3, valid: bool, inv_cell: float, max_span: int, prim: int,
+              prim_lo: wp.array(dtype=wp.vec3), prim_hi: wp.array(dtype=wp.vec3),
+              status: wp.array(dtype=wp.int32), over_list: wp.array(dtype=wp.int32),
+              over_count: wp.array(dtype=wp.int32), kind: int, over_capacity: int,
+              overflow: wp.array(dtype=wp.int32)):
+    """Store the box and the status (0 skipped, 1 in the grid, 2 oversized) of a primitive."""
+    prim_lo[prim] = lo
+    prim_hi[prim] = hi
+    if not valid:
+        status[prim] = 0
+        return 0
+    span = _cell(hi, inv_cell) - _cell(lo, inv_cell) + wp.vec3i(1)
+    if span[0] > max_span or span[1] > max_span or span[2] > max_span:
+        status[prim] = 2
+        slot = wp.atomic_add(over_count, kind, 1)
+        if slot < over_capacity:
+            over_list[kind * over_capacity + slot] = prim
+        else:
+            wp.atomic_add(overflow, 2 + kind, 1)
+        return 2
+    status[prim] = 1
+    return 1
+
+
+@wp.func
+def _count_cells(lo: wp.vec3, hi: wp.vec3, inv_cell: float, mask: wp.uint32, table_offset: int,
+                 bucket_count: wp.array(dtype=wp.int32)):
+    c0 = _cell(lo, inv_cell)
+    span = _cell(hi, inv_cell) - c0 + wp.vec3i(1)
+    n = int(0)
+    for iz in range(span[2]):
+        for iy in range(span[1]):
+            for ix in range(span[0]):
+                b = _bucket(c0[0] + ix, c0[1] + iy, c0[2] + iz, mask)
+                if _first_in_box(c0, span, n, b, mask):
+                    wp.atomic_add(bucket_count, table_offset + b, 1)
+                n += 1
+
+
+@wp.func
+def _scatter_cells(prim: int, lo: wp.vec3, hi: wp.vec3, inv_cell: float, mask: wp.uint32, table_offset: int,
+                   kind: int, bucket_start: wp.array(dtype=wp.int32), bucket_count: wp.array(dtype=wp.int32),
+                   entries: wp.array(dtype=wp.int32), entry_capacity: int, overflow: wp.array(dtype=wp.int32)):
+    c0 = _cell(lo, inv_cell)
+    span = _cell(hi, inv_cell) - c0 + wp.vec3i(1)
+    n = int(0)
+    for iz in range(span[2]):
+        for iy in range(span[1]):
+            for ix in range(span[0]):
+                b = _bucket(c0[0] + ix, c0[1] + iy, c0[2] + iz, mask)
+                if _first_in_box(c0, span, n, b, mask):
+                    slot = bucket_start[table_offset + b] + wp.atomic_sub(bucket_count, table_offset + b, 1) - 1
+                    if slot < entry_capacity:
+                        entries[slot] = prim
+                    else:
+                        wp.atomic_add(overflow, kind, 1)
+                n += 1
+
+
+@wp.kernel
+def _bin_faces(positions: wp.array(dtype=wp.vec3), faces: wp.array2d(dtype=wp.int32), inv_cell: float,
+               mask: wp.uint32, max_span: int, face_lo: wp.array(dtype=wp.vec3), face_hi: wp.array(dtype=wp.vec3),
+               face_status: wp.array(dtype=wp.int32), over_list: wp.array(dtype=wp.int32),
+               over_count: wp.array(dtype=wp.int32), over_capacity: int, overflow: wp.array(dtype=wp.int32),
+               bucket_count: wp.array(dtype=wp.int32)):
+    f = wp.tid()
+    a = positions[faces[f, 0]]
+    b = positions[faces[f, 1]]
+    c = positions[faces[f, 2]]
+    lo = wp.min(wp.min(a, b), c)
+    hi = wp.max(wp.max(a, b), c)
+    valid = _valid_point(a) and _valid_point(b) and _valid_point(c)
+    state = _classify(lo, hi, valid, inv_cell, max_span, f, face_lo, face_hi, face_status, over_list, over_count, 0,
+                      over_capacity, overflow)
+    if state == 1:
+        _count_cells(lo, hi, inv_cell, mask, 0, bucket_count)
+
+
+@wp.kernel
+def _bin_edges(positions: wp.array(dtype=wp.vec3), edges: wp.array2d(dtype=wp.int32), inv_cell: float,
+               mask: wp.uint32, max_span: int, table_offset: int, edge_lo: wp.array(dtype=wp.vec3),
+               edge_hi: wp.array(dtype=wp.vec3), edge_status: wp.array(dtype=wp.int32),
+               over_list: wp.array(dtype=wp.int32), over_count: wp.array(dtype=wp.int32), over_capacity: int,
+               overflow: wp.array(dtype=wp.int32), bucket_count: wp.array(dtype=wp.int32)):
+    e = wp.tid()
+    a = positions[edges[e, 0]]
+    b = positions[edges[e, 1]]
+    lo = wp.min(a, b)
+    hi = wp.max(a, b)
+    valid = _valid_point(a) and _valid_point(b)
+    state = _classify(lo, hi, valid, inv_cell, max_span, e, edge_lo, edge_hi, edge_status, over_list, over_count, 1,
+                      over_capacity, overflow)
+    if state == 1:
+        _count_cells(lo, hi, inv_cell, mask, table_offset, bucket_count)
+
+
+@wp.kernel
+def _scatter(prim_lo: wp.array(dtype=wp.vec3), prim_hi: wp.array(dtype=wp.vec3), status: wp.array(dtype=wp.int32),
+             inv_cell: float, mask: wp.uint32, table_offset: int, kind: int, bucket_start: wp.array(dtype=wp.int32),
+             bucket_count: wp.array(dtype=wp.int32), entries: wp.array(dtype=wp.int32), entry_capacity: int,
+             overflow: wp.array(dtype=wp.int32)):
+    prim = wp.tid()
+    if status[prim] != 1:
+        return
+    _scatter_cells(prim, prim_lo[prim], prim_hi[prim], inv_cell, mask, table_offset, kind, bucket_start,
+                   bucket_count, entries, entry_capacity, overflow)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Prefix sum (block scans, a scan of the block sums in one block, then a per-element fix-up)
+# ---------------------------------------------------------------------------------------------------------------------
+
+
+@wp.kernel
+def _scan_blocks(values: wp.array(dtype=wp.int32), out: wp.array(dtype=wp.int32), sums: wp.array(dtype=wp.int32)):
+    block = wp.tid()
+    t = wp.tile_load(values, shape=_SCAN_TILE, offset=block * _SCAN_TILE)
+    wp.tile_store(out, wp.tile_scan_exclusive(t), offset=block * _SCAN_TILE)
+    wp.tile_store(sums, wp.tile_sum(t), offset=block)
+
+
+@wp.kernel
+def _scan_sums(sums: wp.array(dtype=wp.int32), out: wp.array(dtype=wp.int32)):
+    t = wp.tile_load(sums, shape=_SCAN_TILE)
+    wp.tile_store(out, wp.tile_scan_exclusive(t))
+
+
+@wp.kernel
+def _scan_add(out: wp.array(dtype=wp.int32), block_offsets: wp.array(dtype=wp.int32)):
+    i = wp.tid()
+    out[i] = out[i] + block_offsets[i // _SCAN_TILE]
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Queries
+# ---------------------------------------------------------------------------------------------------------------------
+
+
+@wp.func
+def _reserve(pair_counts: wp.array(dtype=wp.int32), kind: int, n: int):
+    """First slot of ``n`` new pairs, or -1 once the count has reached ``COUNT_LIMIT`` (the reservation is undone).
+
+    The first refused reservation saw only successful ones before it, so the final count is at least the limit. Each
+    thread holds at most one pending reservation of at most ``_PAIR_BUFFER``, so the counter stays far below 2^31
+    (an int32 count that wraps gives negative slots, written out of bounds).
+    """
+    base = wp.atomic_add(pair_counts, kind, n)
+    if base >= _COUNT_LIMIT:
+        wp.atomic_sub(pair_counts, kind, n)
+        return -1
+    return base
+
+
+@wp.func
+def _flush_vt(v: int, buffer: _vec_buffer, n: int, vt_vertex: wp.array(dtype=wp.int32),
+              vt_face: wp.array(dtype=wp.int32), pair_counts: wp.array(dtype=wp.int32), capacity: int):
+    """Store the buffered pairs (nothing once the count is saturated)."""
+    base = _reserve(pair_counts, 0, n)
+    if base >= 0:
+        for j in range(n):
+            slot = base + j
+            if slot < capacity:
+                vt_vertex[slot] = v
+                vt_face[slot] = buffer[j]
+
+
+@wp.func
+def _flush_ee(e: int, buffer: _vec_buffer, n: int, ee_first: wp.array(dtype=wp.int32),
+              ee_second: wp.array(dtype=wp.int32), pair_counts: wp.array(dtype=wp.int32), capacity: int):
+    """Store the buffered pairs as (min, max) (nothing once the count is saturated)."""
+    base = _reserve(pair_counts, 1, n)
+    if base >= 0:
+        for j in range(n):
+            slot = base + j
+            if slot < capacity:
+                other = buffer[j]
+                ee_first[slot] = wp.min(e, other)
+                ee_second[slot] = wp.max(e, other)
+
+
+@wp.func
+def _closed_rings(a: int, b: int, offsets: wp.array(dtype=wp.int32), near: wp.array(dtype=wp.int32)):
+    """``a``, its near list, ``b`` and its near list in one register vector padded with -1, and whether they fit.
+
+    The loop has a constant trip count, so it is unrolled and every index is static: the vector stays in registers.
+    """
+    start_a = offsets[a]
+    count_a = offsets[a + 1] - start_a
+    start_b = offsets[b]
+    count_b = offsets[b + 1] - start_b
+    ring = _vec_ring()
+    for k in range(_RING):
+        value = int(-1)
+        if k == 0:
+            value = a
+        elif k <= count_a:
+            value = near[start_a + k - 1]
+        elif k == count_a + 1:
+            value = b
+        elif k <= count_a + count_b + 1:
+            value = near[start_b + k - count_a - 2]
+        ring[k] = value
+    return ring, count_a + count_b + 2 <= _RING
+
+
+@wp.func
+def _closed_ring(a: int, offsets: wp.array(dtype=wp.int32), near: wp.array(dtype=wp.int32)):
+    """``a`` and its near list in one register vector padded with -1, and whether they fit."""
+    start = offsets[a]
+    count = offsets[a + 1] - start
+    ring = _vec_ring()
+    for k in range(_RING):
+        value = int(-1)
+        if k == 0:
+            value = a
+        elif k <= count:
+            value = near[start + k - 1]
+        ring[k] = value
+    return ring, count + 1 <= _RING
+
+
+@wp.func
+def _in_ring(x: int, ring: _vec_ring):
+    hit = False
+    for k in range(_RING):
+        if ring[k] == x:
+            hit = True
+    return hit
+
+
+@wp.func
+def _accept_vt(v: int, p: wp.vec3, f: int, positions: wp.array(dtype=wp.vec3), faces: wp.array2d(dtype=wp.int32),
+               use_filter: int, ring: _vec_ring, cached: bool, near_offsets: wp.array(dtype=wp.int32),
+               near: wp.array(dtype=wp.int32), radius_sq: float):
+    """Incidence, topological filter and exact distance of a VT candidate whose boxes are close.
+
+    ``ring`` holds the closed near list of ``v`` when ``cached``; otherwise the filter reads the CSR lists.
+    """
+    i0 = faces[f, 0]
+    i1 = faces[f, 1]
+    i2 = faces[f, 2]
+    if v == i0 or v == i1 or v == i2:
+        return False
+    if use_filter != 0:
+        if cached:
+            if _in_ring(i0, ring) or _in_ring(i1, ring) or _in_ring(i2, ring):
+                return False
+        elif (in_closed_ring(v, i0, near_offsets, near) or in_closed_ring(v, i1, near_offsets, near)
+                or in_closed_ring(v, i2, near_offsets, near)):
+            return False
+    offset, bary = triangle_offset(positions[i0], positions[i1], positions[i2], p)
+    return wp.length_sq(offset) < radius_sq
+
+
+@wp.func
+def _accept_ee(a: int, b: int, p: wp.vec3, q: wp.vec3, e2: int, positions: wp.array(dtype=wp.vec3),
+               edges: wp.array2d(dtype=wp.int32), use_filter: int, ring: _vec_ring, cached: bool,
+               near_offsets: wp.array(dtype=wp.int32), near: wp.array(dtype=wp.int32), radius: float,
+               radius_sq: float, epsilon: float):
+    """Incidence, topological filter and exact distance of an EE candidate whose boxes are close.
+
+    ``ring`` holds the union of the closed near lists of ``a`` and ``b`` when ``cached``.
+    """
+    c = edges[e2, 0]
+    d = edges[e2, 1]
+    if a == c or a == d or b == c or b == d:
+        return False
+    if use_filter != 0:
+        if cached:
+            if _in_ring(c, ring) or _in_ring(d, ring):
+                return False
+        elif (in_closed_ring(a, c, near_offsets, near) or in_closed_ring(a, d, near_offsets, near)
+                or in_closed_ring(b, c, near_offsets, near) or in_closed_ring(b, d, near_offsets, near)):
+            return False
+    return _segments_within(p, q, positions[c], positions[d], epsilon, radius, radius_sq)
+
+
+@wp.kernel
+def _query_vt(positions: wp.array(dtype=wp.vec3), faces: wp.array2d(dtype=wp.int32),
+              face_lo: wp.array(dtype=wp.vec3), face_hi: wp.array(dtype=wp.vec3),
+              bucket_start: wp.array(dtype=wp.int32), entries: wp.array(dtype=wp.int32), entry_capacity: int,
+              inv_cell: float, mask: wp.uint32, radius: float, pad: float,
+              over_list: wp.array(dtype=wp.int32), over_count: wp.array(dtype=wp.int32), over_capacity: int,
+              use_filter: int, near_offsets: wp.array(dtype=wp.int32), near: wp.array(dtype=wp.int32),
+              vt_vertex: wp.array(dtype=wp.int32), vt_face: wp.array(dtype=wp.int32),
+              pair_counts: wp.array(dtype=wp.int32), vt_capacity: int):
+    v = wp.tid()
+    p = positions[v]
+    # Once the count is saturated the result is incomplete anyway: later threads skip their work.
+    if not _valid_point(p) or pair_counts[0] >= _COUNT_LIMIT:
+        return
+    radius_sq = radius * radius
+    reach = pad + _ROUNDING * _max_abs(p, p)
+    reach_sq = reach * reach
+    qlo = p - wp.vec3(reach)
+    qhi = p + wp.vec3(reach)
+    c0 = _cell(qlo, inv_cell)
+    c1 = _cell(qhi, inv_cell)
+    ring = _vec_ring()
+    cached = False
+    if use_filter != 0:
+        ring, cached = _closed_ring(v, near_offsets, near)
+    buffer = _vec_buffer()
+    n = int(0)
+    for iz in range(c0[2], c1[2] + 1):
+        for iy in range(c0[1], c1[1] + 1):
+            for ix in range(c0[0], c1[0] + 1):
+                b = _bucket(ix, iy, iz, mask)
+                begin = wp.min(bucket_start[b], entry_capacity)
+                end = wp.min(bucket_start[b + 1], entry_capacity)
+                for k in range(begin, end):
+                    f = entries[k]
+                    flo = face_lo[f]
+                    fhi = face_hi[f]
+                    # The candidate is examined only in the cell holding the lowest corner of the box intersection.
+                    corner = wp.max(qlo, flo)
+                    upper = wp.min(qhi, fhi)
+                    if corner[0] > upper[0] or corner[1] > upper[1] or corner[2] > upper[2]:
+                        continue
+                    rc = _cell(corner, inv_cell)
+                    if rc[0] != ix or rc[1] != iy or rc[2] != iz:
+                        continue
+                    if _box_gap_sq(p, p, flo, fhi) >= reach_sq:
+                        continue
+                    if _accept_vt(v, p, f, positions, faces, use_filter, ring, cached, near_offsets, near, radius_sq):
+                        buffer[n] = f
+                        n += 1
+                        if n == _PAIR_BUFFER:
+                            _flush_vt(v, buffer, n, vt_vertex, vt_face, pair_counts, vt_capacity)
+                            n = 0
+    for k in range(wp.min(over_count[0], over_capacity)):
+        f = over_list[k]
+        if _box_gap_sq(p, p, face_lo[f], face_hi[f]) >= reach_sq:
+            continue
+        if _accept_vt(v, p, f, positions, faces, use_filter, ring, cached, near_offsets, near, radius_sq):
+            buffer[n] = f
+            n += 1
+            if n == _PAIR_BUFFER:
+                _flush_vt(v, buffer, n, vt_vertex, vt_face, pair_counts, vt_capacity)
+                n = 0
+    if n > 0:
+        _flush_vt(v, buffer, n, vt_vertex, vt_face, pair_counts, vt_capacity)
+
+
+@wp.kernel
+def _query_ee(positions: wp.array(dtype=wp.vec3), edges: wp.array2d(dtype=wp.int32),
+              edge_lo: wp.array(dtype=wp.vec3), edge_hi: wp.array(dtype=wp.vec3),
+              edge_status: wp.array(dtype=wp.int32), bucket_start: wp.array(dtype=wp.int32),
+              entries: wp.array(dtype=wp.int32), entry_capacity: int, table_offset: int, inv_cell: float,
+              mask: wp.uint32, radius: float, pad: float, epsilon: float,
+              over_list: wp.array(dtype=wp.int32), over_count: wp.array(dtype=wp.int32), over_capacity: int,
+              use_filter: int, near_offsets: wp.array(dtype=wp.int32), near: wp.array(dtype=wp.int32),
+              ee_first: wp.array(dtype=wp.int32), ee_second: wp.array(dtype=wp.int32),
+              pair_counts: wp.array(dtype=wp.int32), ee_capacity: int):
+    e = wp.tid()
+    state = edge_status[e]
+    if state == 0 or pair_counts[1] >= _COUNT_LIMIT:
+        return
+    a = edges[e, 0]
+    b = edges[e, 1]
+    p = positions[a]
+    q = positions[b]
+    lo = edge_lo[e]
+    hi = edge_hi[e]
+    radius_sq = radius * radius
+    reach = pad + _ROUNDING * _max_abs(lo, hi)
+    reach_sq = reach * reach
+    qlo = lo - wp.vec3(reach)
+    qhi = hi + wp.vec3(reach)
+    ring = _vec_ring()
+    cached = False
+    if use_filter != 0:
+        ring, cached = _closed_rings(a, b, near_offsets, near)
+    buffer = _vec_buffer()
+    n = int(0)
+    if state == 1:
+        # Grid edges: the other grid edges with a larger id, through the cells.
+        c0 = _cell(qlo, inv_cell)
+        c1 = _cell(qhi, inv_cell)
+        for iz in range(c0[2], c1[2] + 1):
+            for iy in range(c0[1], c1[1] + 1):
+                for ix in range(c0[0], c1[0] + 1):
+                    bucket = table_offset + _bucket(ix, iy, iz, mask)
+                    begin = wp.min(bucket_start[bucket], entry_capacity)
+                    end = wp.min(bucket_start[bucket + 1], entry_capacity)
+                    for k in range(begin, end):
+                        e2 = entries[k]
+                        if e2 <= e:
+                            continue
+                        lo2 = edge_lo[e2]
+                        hi2 = edge_hi[e2]
+                        corner = wp.max(qlo, lo2)
+                        upper = wp.min(qhi, hi2)
+                        if corner[0] > upper[0] or corner[1] > upper[1] or corner[2] > upper[2]:
+                            continue
+                        rc = _cell(corner, inv_cell)
+                        if rc[0] != ix or rc[1] != iy or rc[2] != iz:
+                            continue
+                        if _box_gap_sq(lo, hi, lo2, hi2) >= reach_sq:
+                            continue
+                        if _accept_ee(a, b, p, q, e2, positions, edges, use_filter, ring, cached, near_offsets,
+                                      near, radius, radius_sq, epsilon):
+                            buffer[n] = e2
+                            n += 1
+                            if n == _PAIR_BUFFER:
+                                _flush_ee(e, buffer, n, ee_first, ee_second, pair_counts, ee_capacity)
+                                n = 0
+    # Oversized edges: every one for a grid edge; only those with a larger id for an oversized edge.
+    for k in range(wp.min(over_count[1], over_capacity)):
+        e2 = over_list[over_capacity + k]
+        if state == 2 and e2 <= e:
+            continue
+        if _box_gap_sq(lo, hi, edge_lo[e2], edge_hi[e2]) >= reach_sq:
+            continue
+        if _accept_ee(a, b, p, q, e2, positions, edges, use_filter, ring, cached, near_offsets, near,
+                      radius, radius_sq, epsilon):
+            buffer[n] = e2
+            n += 1
+            if n == _PAIR_BUFFER:
+                _flush_ee(e, buffer, n, ee_first, ee_second, pair_counts, ee_capacity)
+                n = 0
+    if n > 0:
+        _flush_ee(e, buffer, n, ee_first, ee_second, pair_counts, ee_capacity)
+
+
+@wp.kernel
+def _finish(pair_counts: wp.array(dtype=wp.int32), vt_capacity: int, ee_capacity: int,
+            overflow: wp.array(dtype=wp.int32), incomplete: wp.array(dtype=wp.int32)):
+    flag = int(0)
+    if pair_counts[0] > vt_capacity or pair_counts[1] > ee_capacity:
+        flag = 1
+    for k in range(4):
+        if overflow[k] > 0:
+            flag = 1
+    incomplete[0] = flag
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Host side
+# ---------------------------------------------------------------------------------------------------------------------
+
+
+def near_lists(adjacency_offsets: np.ndarray, adjacency: np.ndarray, hops: int):
+    """For each vertex, the sorted vertices at 1 to ``hops`` edge hops (the vertex itself excluded), in CSR form.
+
+    ``hops = 1`` returns the 1-ring itself.
+    """
+    offsets = np.asarray(adjacency_offsets, dtype=np.int64)
+    adjacency = np.asarray(adjacency, dtype=np.int64)
+    count = len(offsets) - 1
+    degree = np.diff(offsets)
+    source = np.repeat(np.arange(count, dtype=np.int64), degree)
+    keys = np.unique(source * count + adjacency)
+    for _ in range(hops - 1):
+        first, middle = keys // count, keys % count
+        reach = degree[middle]
+        total = int(reach.sum())
+        starts = np.repeat(offsets[middle], reach)
+        local = np.arange(total, dtype=np.int64) - np.repeat(np.cumsum(reach) - reach, reach)
+        last = adjacency[starts + local]
+        extended = np.repeat(first, reach) * count + last
+        keys = np.unique(np.concatenate((keys, extended[np.repeat(first, reach) != last])))
+    first, second = keys // count, keys % count
+    near_offsets = np.zeros(count + 1, dtype=np.int64)
+    np.cumsum(np.bincount(first, minlength=count), out=near_offsets[1:])
+    return near_offsets.astype(np.int32), second.astype(np.int32)
+
+
+def _next_pow2(value: int) -> int:
+    return 1 << max(0, int(math.ceil(math.log2(max(1, value)))))
+
+
+class Broadphase:
+    """Exact VT and EE pair detection within ``query_radius``; capturable in a CUDA graph.
+
+    Args:
+        model: a :class:`~nedo_warp.model.ClothModel`.
+        query_radius: pairs closer than this are listed [m].
+        rings: topological filter. A pair is dropped when a vertex of one primitive lies within ``rings - 1`` edge
+            hops of a vertex of the other (``rings = 1``: only incident pairs are dropped; ``rings = 2``: the 1-ring
+            as well, the release's default). Any ``rings >= 1`` works.
+        edge_epsilon: squared length [m^2] at or below which an edge counts as its first vertex in the EE distance.
+        vt_capacity, ee_capacity: lengths of the pair lists, below ``COUNT_LIMIT``. Default: ``pair_layers`` times the
+            pairs of one extra layer of cloth lying on the whole mesh (:meth:`pair_estimate`, from the rest mesh and
+            the radius).
+        pair_layers: number of extra cloth layers the default capacities are sized for. The 401 x 401 sheet folded in
+            two (halves 5 mm apart, radius 18 mm) needs 1.09.
+        cell_size: edge of the grid cells [m], finite and at least about 1.9e-5 (cell coordinates must fit in int32).
+            Default: ``max(2 * (query_radius + 1e-6), longest rest edge)``.
+        table_size: number of hash buckets per primitive kind, a power of two (at least 1). Default: the next power of
+            two of the larger of the face and edge counts.
+        entry_capacity: total number of (cell, primitive) entries of faces and edges together. Default
+            ``4 * (faces + edges)``; a cloth near its rest shape uses about 2 per primitive.
+        max_span: a primitive whose box spans more cells than this along an axis goes to the oversized list.
+        oversized_capacity: length of the oversized list of each kind.
+
+    Device outputs (allocated once, overwritten by :meth:`detect`):
+        vt_vertex, vt_face: int32 [vt_capacity]; pair ``k`` is vertex ``vt_vertex[k]`` against face ``vt_face[k]``.
+        ee_first, ee_second: int32 [ee_capacity]; edge ids with ``ee_first[k] < ee_second[k]``, each couple once.
+        pair_counts: int32 [2], the numbers of VT and EE pairs found. They can exceed the capacities: readers use
+            ``min(count, capacity)``. A count saturates at about ``COUNT_LIMIT`` (2^30), which is always above the
+            capacity, so ``incomplete`` is raised; query threads that start after that do nothing. (A 401 x 401 sheet
+            collapsed to one point then takes about 0.9 s.)
+        overflow: int32 [4], what was dropped: face grid entries and edge grid entries beyond ``entry_capacity``
+            (one array holds both kinds, faces first), oversized faces and oversized edges beyond
+            ``oversized_capacity``. When any is nonzero some pairs may be missing.
+        oversized_counts: int32 [2], the numbers of oversized faces and edges (can exceed the capacity).
+        entry_total: int32 [1] view of the total number of grid entries (can exceed ``entry_capacity``).
+        incomplete: int32 [1], 1 when a pair list overflowed or anything was dropped, else 0.
+
+    The pair order within the lists is not deterministic.
+    """
+
+    def __init__(self, model, query_radius: float, *, rings: int = 2, edge_epsilon: float = 1.0e-5,
+                 vt_capacity: int | None = None, ee_capacity: int | None = None, pair_layers: float = 1.25,
+                 cell_size: float | None = None, table_size: int | None = None, entry_capacity: int | None = None,
+                 max_span: int = 3, oversized_capacity: int = 4096):
+        if rings < 1:
+            raise ValueError("rings must be at least 1")
+        if not (math.isfinite(query_radius) and query_radius > 0.0):
+            raise ValueError("query_radius must be positive and finite")
+        self.model = model
+        self.device = model.device
+        self.query_radius = float(query_radius)
+        self.rings = int(rings)
+        self.edge_epsilon = float(edge_epsilon)
+        self.pad = self.query_radius + 1.0e-6
+
+        rest = model.rest.astype(np.float64)
+        edge_length = np.linalg.norm(rest[model.edges[:, 1]] - rest[model.edges[:, 0]], axis=1)
+        self.cell_size = float(cell_size) if cell_size is not None else max(2.0 * self.pad, float(edge_length.max()))
+        if not (math.isfinite(self.cell_size) and self.cell_size >= _MIN_CELL):
+            # A negative cell reverses the cell ranges (nothing would be inserted); a tiny one overflows int32.
+            raise ValueError(f"cell_size must be finite and at least {_MIN_CELL:.3g} m")
+        self.max_span = int(max_span)
+
+        face_count, edge_count = model.face_count, model.edge_count
+        self.table_size = int(table_size) if table_size is not None else _next_pow2(max(face_count, edge_count, 1024))
+        if self.table_size < 1 or self.table_size & (self.table_size - 1):
+            raise ValueError("table_size must be a power of two")
+        if 2 * self.table_size + 1 > _SCAN_TILE * _SCAN_TILE:
+            raise ValueError(f"table_size above {(_SCAN_TILE * _SCAN_TILE - 1) // 2}")
+        self.entry_capacity = int(entry_capacity) if entry_capacity is not None else 4 * (face_count + edge_count)
+        self.oversized_capacity = int(oversized_capacity)
+
+        vt_estimate, ee_estimate = self.pair_estimate(model, self.query_radius)
+        self.vt_capacity = int(vt_capacity) if vt_capacity is not None else max(
+            1024, int(math.ceil(pair_layers * vt_estimate)))
+        self.ee_capacity = int(ee_capacity) if ee_capacity is not None else max(
+            1024, int(math.ceil(pair_layers * ee_estimate)))
+        for name in ("vt_capacity", "ee_capacity", "entry_capacity", "oversized_capacity"):
+            if not 0 <= getattr(self, name) < COUNT_LIMIT:
+                raise ValueError(f"{name} must be in [0, {COUNT_LIMIT})")
+
+        d = self.device
+        if self.rings <= 2:
+            # rings = 1 never reads them (the filter is off); rings = 2 filters the closed 1-ring.
+            self.near_offsets_wp = model.adjacency_offsets_wp
+            self.near_wp = model.adjacency_wp
+        else:
+            offsets, near = near_lists(model.adjacency_offsets, model.adjacency, self.rings - 1)
+            self.near_offsets_wp = wp.array(offsets, dtype=wp.int32, device=d)
+            self.near_wp = wp.array(near, dtype=wp.int32, device=d)
+
+        self.vt_vertex = wp.zeros(self.vt_capacity, dtype=wp.int32, device=d)
+        self.vt_face = wp.zeros(self.vt_capacity, dtype=wp.int32, device=d)
+        self.ee_first = wp.zeros(self.ee_capacity, dtype=wp.int32, device=d)
+        self.ee_second = wp.zeros(self.ee_capacity, dtype=wp.int32, device=d)
+        self.pair_counts = wp.zeros(2, dtype=wp.int32, device=d)
+        self.overflow = wp.zeros(4, dtype=wp.int32, device=d)
+        self.oversized_counts = wp.zeros(2, dtype=wp.int32, device=d)
+        self.incomplete = wp.zeros(1, dtype=wp.int32, device=d)
+
+        self.face_lo = wp.zeros(face_count, dtype=wp.vec3, device=d)
+        self.face_hi = wp.zeros(face_count, dtype=wp.vec3, device=d)
+        self.face_status = wp.zeros(face_count, dtype=wp.int32, device=d)
+        self.edge_lo = wp.zeros(edge_count, dtype=wp.vec3, device=d)
+        self.edge_hi = wp.zeros(edge_count, dtype=wp.vec3, device=d)
+        self.edge_status = wp.zeros(edge_count, dtype=wp.int32, device=d)
+        self.oversized = wp.zeros(2 * self.oversized_capacity, dtype=wp.int32, device=d)
+
+        table_length = 2 * self.table_size + 1
+        self._scan_blocks = (table_length + _SCAN_TILE - 1) // _SCAN_TILE
+        self.bucket_count = wp.zeros(table_length, dtype=wp.int32, device=d)
+        self.bucket_start = wp.zeros(table_length, dtype=wp.int32, device=d)
+        self._block_sums = wp.zeros(self._scan_blocks, dtype=wp.int32, device=d)
+        self._block_offsets = wp.zeros(self._scan_blocks, dtype=wp.int32, device=d)
+        self.entry_total = self.bucket_start[table_length - 1:]
+        self.entries = wp.zeros(max(1, self.entry_capacity), dtype=wp.int32, device=d)
+
+    @staticmethod
+    def pair_estimate(model, query_radius: float):
+        """Pairs expected when one extra layer of cloth lies on the whole mesh at zero distance.
+
+        VT: every vertex meets the faces whose Minkowski sum with the disk of radius ``r`` covers it, i.e.
+        ``N * (1 + P r / A + pi r^2 / A)`` with ``A`` and ``P`` the mean face area and perimeter. EE: two segments of
+        lengths ``l1``, ``l2`` at angle ``theta`` meet within ``r`` over an area
+        ``l1 l2 |sin theta| + 2 r (l1 + l2) + pi r^2``, with a mean ``|sin theta|`` of 2/pi.
+        """
+        rest = model.rest.astype(np.float64)
+        corner = rest[model.faces]
+        sides = np.linalg.norm(corner[:, (1, 2, 0)] - corner, axis=2)
+        area = float(np.mean(model.area))
+        perimeter = float(sides.sum(axis=1).mean())
+        r = float(query_radius)
+        vt = model.vertex_count * (1.0 + perimeter * r / area + math.pi * r * r / area)
+        length = float(np.linalg.norm(rest[model.edges[:, 1]] - rest[model.edges[:, 0]], axis=1).mean())
+        density = model.edge_count / float(np.sum(model.area))
+        ee = 0.5 * model.edge_count * density * (
+            length * length * 2.0 / math.pi + 4.0 * r * length + math.pi * r * r)
+        return vt, ee
+
+    def detect(self, positions: wp.array):
+        """Fill the pair lists for ``positions`` (wp.array of vec3, length N). Capturable in a CUDA graph."""
+        if positions.shape[0] != self.model.vertex_count:
+            raise ValueError(f"expected {self.model.vertex_count} positions, got {positions.shape[0]}")
+        d = self.device
+        mask = wp.uint32(self.table_size - 1)
+        inv_cell = 1.0 / self.cell_size
+        use_filter = 1 if self.rings >= 2 else 0
+        faces, edges = self.model.faces_wp, self.model.edges_wp
+        cap = self.oversized_capacity
+
+        self.bucket_count.zero_()
+        self.pair_counts.zero_()
+        self.overflow.zero_()
+        self.oversized_counts.zero_()
+
+        wp.launch(_bin_faces, dim=self.model.face_count, block_dim=BLOCK_DIM, device=d,
+                  inputs=[positions, faces, inv_cell, mask, self.max_span, self.face_lo, self.face_hi,
+                          self.face_status, self.oversized, self.oversized_counts, cap, self.overflow,
+                          self.bucket_count])
+        wp.launch(_bin_edges, dim=self.model.edge_count, block_dim=BLOCK_DIM, device=d,
+                  inputs=[positions, edges, inv_cell, mask, self.max_span, self.table_size, self.edge_lo,
+                          self.edge_hi, self.edge_status, self.oversized, self.oversized_counts, cap, self.overflow,
+                          self.bucket_count])
+
+        wp.launch_tiled(_scan_blocks, dim=[self._scan_blocks], block_dim=BLOCK_DIM, device=d,
+                        inputs=[self.bucket_count, self.bucket_start, self._block_sums])
+        wp.launch_tiled(_scan_sums, dim=[1], block_dim=BLOCK_DIM, device=d,
+                        inputs=[self._block_sums, self._block_offsets])
+        wp.launch(_scan_add, dim=self.bucket_start.shape[0], block_dim=BLOCK_DIM, device=d,
+                  inputs=[self.bucket_start, self._block_offsets])
+
+        wp.launch(_scatter, dim=self.model.face_count, block_dim=BLOCK_DIM, device=d,
+                  inputs=[self.face_lo, self.face_hi, self.face_status, inv_cell, mask, 0, 0, self.bucket_start,
+                          self.bucket_count, self.entries, self.entry_capacity, self.overflow])
+        wp.launch(_scatter, dim=self.model.edge_count, block_dim=BLOCK_DIM, device=d,
+                  inputs=[self.edge_lo, self.edge_hi, self.edge_status, inv_cell, mask, self.table_size, 1,
+                          self.bucket_start, self.bucket_count, self.entries, self.entry_capacity, self.overflow])
+
+        wp.launch(_query_vt, dim=self.model.vertex_count, block_dim=BLOCK_DIM, device=d,
+                  inputs=[positions, faces, self.face_lo, self.face_hi, self.bucket_start, self.entries,
+                          self.entry_capacity, inv_cell, mask, self.query_radius, self.pad, self.oversized,
+                          self.oversized_counts, cap, use_filter, self.near_offsets_wp, self.near_wp,
+                          self.vt_vertex, self.vt_face, self.pair_counts, self.vt_capacity])
+        wp.launch(_query_ee, dim=self.model.edge_count, block_dim=BLOCK_DIM, device=d,
+                  inputs=[positions, edges, self.edge_lo, self.edge_hi, self.edge_status, self.bucket_start,
+                          self.entries, self.entry_capacity, self.table_size, inv_cell, mask, self.query_radius,
+                          self.pad, self.edge_epsilon, self.oversized, self.oversized_counts, cap, use_filter,
+                          self.near_offsets_wp, self.near_wp, self.ee_first, self.ee_second, self.pair_counts,
+                          self.ee_capacity])
+        wp.launch(_finish, dim=1, block_dim=BLOCK_DIM, device=d,
+                  inputs=[self.pair_counts, self.vt_capacity, self.ee_capacity, self.overflow, self.incomplete])
+
+    def summary(self) -> dict:
+        """Host copy of the counters of the last detection (synchronises; not for the hot path)."""
+        counts = self.pair_counts.numpy()
+        return {
+            "vt": int(counts[0]), "ee": int(counts[1]),
+            "vt_capacity": self.vt_capacity, "ee_capacity": self.ee_capacity,
+            "entries": int(self.entry_total.numpy()[0]), "entry_capacity": self.entry_capacity,
+            "oversized": tuple(int(x) for x in self.oversized_counts.numpy()),
+            "overflow": tuple(int(x) for x in self.overflow.numpy()),
+            "incomplete": bool(self.incomplete.numpy()[0]),
+        }
+
+    def pairs(self):
+        """Host copies ``(vt [k, 2], ee [k, 2])`` of the stored pairs (synchronises; for tests and tools)."""
+        vt_count, ee_count = (int(x) for x in self.pair_counts.numpy())
+        vt_count, ee_count = min(vt_count, self.vt_capacity), min(ee_count, self.ee_capacity)
+        vt = np.stack((self.vt_vertex.numpy()[:vt_count], self.vt_face.numpy()[:vt_count]), axis=1)
+        ee = np.stack((self.ee_first.numpy()[:ee_count], self.ee_second.numpy()[:ee_count]), axis=1)
+        return vt, ee
