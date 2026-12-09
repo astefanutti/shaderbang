@@ -27,6 +27,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/select.h>
 #include <unistd.h>
 
 #include "common.h"
@@ -120,6 +121,35 @@ struct drm_fb * drm_fb_get_from_bo(struct gbm_bo *bo)
 	gbm_bo_set_user_data(bo, fb, drm_fb_destroy_callback);
 
 	return fb;
+}
+
+int drm_wait_flip(const struct drm *drm, int *waiting_for_flip, drmEventContext *evctx)
+{
+	fd_set fds;
+	int ret;
+
+	while (*waiting_for_flip) {
+		FD_ZERO(&fds);
+		FD_SET(0, &fds);
+		FD_SET(drm->fd, &fds);
+
+		ret = select(drm->fd + 1, &fds, NULL, NULL, NULL);
+		if (ret < 0) {
+			printf("select err: %s\n", strerror(errno));
+			return ret;
+		}
+		if (ret == 0) {
+			printf("select timeout!\n");
+			return -1;
+		}
+		if (FD_ISSET(0, &fds)) {
+			printf("user interrupted!\n");
+			return 1;
+		}
+		drmHandleEvent(drm->fd, evctx);
+	}
+
+	return 0;
 }
 
 static int32_t find_crtc_for_encoder(const drmModeRes *resources,

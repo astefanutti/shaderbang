@@ -76,6 +76,12 @@ struct drm_fb {
 
 struct drm_fb * drm_fb_get_from_bo(struct gbm_bo *bo);
 
+/* Block until the pending page flip event has been handled, i.e. until
+ * *waiting_for_flip is cleared by the page flip handler.
+ * Returns 0 once the flip completed, 1 on user input on stdin, and a
+ * negative value on error. */
+int drm_wait_flip(const struct drm *drm, int *waiting_for_flip, drmEventContext *evctx);
+
 int find_drm_device();
 
 int find_plane_prop(const struct drm *drm, const char *name, unsigned int *prop_idx);

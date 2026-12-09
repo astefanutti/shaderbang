@@ -25,7 +25,6 @@
 #include <errno.h>
 #include <stdio.h>
 #include <string.h>
-#include <sys/select.h>
 
 #include "common.h"
 #include "drm-common.h"
@@ -44,7 +43,6 @@ static void page_flip_handler(int fd, unsigned int frame,
 
 static int legacy_run(const struct gbm *gbm, const struct egl *egl, int (*render)(uint64_t start_time, uint frame))
 {
-	fd_set fds;
 	drmEventContext evctx = {
 			.version = 2,
 			.page_flip_handler = page_flip_handler,
@@ -138,26 +136,11 @@ static int legacy_run(const struct gbm *gbm, const struct egl *egl, int (*render
 		}
 
 		if (!drm.async_page_flip) {
-			while (waiting_for_flip) {
-				FD_ZERO(&fds);
-				FD_SET(0, &fds);
-				FD_SET(drm.fd, &fds);
-
-				ret = select(drm.fd + 1, &fds, NULL, NULL, NULL);
-				if (ret < 0) {
-					printf("select err: %s\n", strerror(errno));
-					return ret;
-				}
-				if (ret == 0) {
-					printf("select timeout!\n");
-					return -1;
-				}
-				if (FD_ISSET(0, &fds)) {
-					printf("user interrupted!\n");
-					return 0;
-				}
-				drmHandleEvent(drm.fd, &evctx);
-			}
+			ret = drm_wait_flip(&drm, &waiting_for_flip, &evctx);
+			if (ret > 0)
+				return 0;
+			if (ret < 0)
+				return ret;
 		}
 
 		cur_time = get_time_ns();
