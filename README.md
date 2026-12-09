@@ -203,6 +203,9 @@ Shaderbang can be used as a library to build custom rendering applications.
 The `Input` class is the main extension point: subclass it to define custom rendering logic, input handling, or simulation.
 
 See [`examples/cloth.py`](examples/cloth.py) for a complete example that builds a GPU-accelerated cloth simulation using [NVIDIA Warp](https://github.com/NVIDIA/warp) on top of Shaderbang.
+[`examples/cloth_nedo.py`](examples/cloth_nedo.py) is the same scene with the cloth simulated by [NeDO](https://zhoujingyu.com/nedo/), a neural cloth solver ported to [NVIDIA Warp](https://github.com/NVIDIA/warp) in [`examples/nedo_warp`](examples/nedo_warp).
+It runs from a clone of the repository, as it imports its solver from that package, next to it.
+In both, the scene, the camera, the ground, the sphere, the cloth and the input devices are `Input` subclasses.
 
 ## Compatibility
 
@@ -223,3 +226,9 @@ It's been reported to run successfully on the following configurations:
 The DRM/KMS boilerplate code is based on [kmscube](https://gitlab.freedesktop.org/mesa/kmscube/).
 
 The shader examples are copied from the [Shadertoy](https://www.shadertoy.com) website URLs commented at the top of each file.
+
+The cloth solver in [`examples/nedo_warp`](examples/nedo_warp) is a port to [NVIDIA Warp](https://github.com/NVIDIA/warp) of [NeDO: Neural Deformable Optimizer](https://zhoujingyu.com/nedo/), from its [reference implementation](https://github.com/zhojyu/nedo), parts of which are adapted from [Newton](https://github.com/newton-physics/newton) (Copyright (c) 2025-2026 The Newton Developers).
+Its network weights are converted from the checkpoint of the NeDO release (see [`examples/nedo_warp/weights/README.md`](examples/nedo_warp/weights/README.md)).
+The package and its weights are distributed under the [Apache License 2.0](examples/nedo_warp/LICENSE-APACHE-2.0).
+
+The scene of the cloth examples and their interaction are adapted from Matthias Müller's [Ten Minute Physics](https://matthias-research.github.io/pages/tenMinutePhysics/).
