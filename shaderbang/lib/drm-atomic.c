@@ -93,7 +93,7 @@ static int add_plane_property(drmModeAtomicReq *req, uint32_t obj_id,
 	return drmModeAtomicAddProperty(req, obj_id, prop_info->prop_id, value);
 }
 
-static int drm_atomic_commit(uint32_t fb_id, uint32_t flags)
+static int drm_atomic_commit(uint32_t fb_id, uint32_t flags, void *user_data)
 {
 	drmModeAtomicReq *req;
 	uint32_t plane_id = drm.plane->plane->plane_id;
@@ -129,7 +129,7 @@ static int drm_atomic_commit(uint32_t fb_id, uint32_t flags)
 	add_plane_property(req, plane_id, "CRTC_W", drm.mode->hdisplay);
 	add_plane_property(req, plane_id, "CRTC_H", drm.mode->vdisplay);
 
-	ret = drmModeAtomicCommit(drm.fd, req, flags, NULL);
+	ret = drmModeAtomicCommit(drm.fd, req, flags, user_data);
 
 	drmModeAtomicFree(req);
 
@@ -140,8 +140,11 @@ static void page_flip_handler(int fd, unsigned int frame,
                               unsigned int sec, unsigned int usec, void *data)
 {
 	/* suppress 'unused parameter' warnings */
-	(void) fd, (void) frame, (void) sec, (void) usec, (void) data;
+	(void) fd, (void) frame, (void) sec, (void) usec;
 	//	printf("page flip event occurred: %12.6f\n", sec + (usec / 1000000.0));
+
+	int *waiting_for_flip = data;
+	*waiting_for_flip = 0;
 }
 
 static int atomic_run(const struct gbm *gbm, const struct egl *egl, int (*render)(uint64_t start_time, uint frame))
@@ -172,6 +175,7 @@ static int atomic_run(const struct gbm *gbm, const struct egl *egl, int (*render
 	while (drm.frames == 0 || i < drm.frames) {
 		unsigned frame = i;
 		struct gbm_bo *next_bo;
+		int waiting_for_flip = 1;
 
 		/* Start fps measuring on second frame, to remove the time spent
 		 * compiling shader, etc, from the fps:
@@ -239,18 +243,21 @@ static int atomic_run(const struct gbm *gbm, const struct egl *egl, int (*render
 		 * Here you could also update drm plane layers if you want
 		 * hw composition
 		 */
-		ret = drm_atomic_commit(fb->fb_id, flags);
+		ret = drm_atomic_commit(fb->fb_id, flags, &waiting_for_flip);
 		if (ret) {
 			printf("failed to commit: %s\n", strerror(errno));
 			return -1;
 		}
 
 		if (!drm.async_page_flip) {
-			ret = drmHandleEvent(drm.fd, &evctx);
-			if (ret) {
-				printf("failed to wait for page flip completion\n");
-				return -1;
-			}
+			/* The DRM device is opened non-blocking: the page flip
+			 * event has to be waited for before it can be read.
+			 */
+			ret = drm_wait_flip(&drm, &waiting_for_flip, &evctx);
+			if (ret > 0)
+				return 0;
+			if (ret < 0)
+				return ret;
 		}
 
 		/* release last buffer to render on again: */
