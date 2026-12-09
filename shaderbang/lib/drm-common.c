@@ -170,6 +170,10 @@ int drm_wait_flip(const struct drm *drm, int *waiting_for_flip, drmEventContext 
 	while (*waiting_for_flip) {
 		ret = poll(fds, ARRAY_SIZE(fds), -1);
 		if (ret < 0) {
+			/* A signal was handled by this thread: the flip is
+			 * still pending. */
+			if (errno == EINTR)
+				continue;
 			printf("poll err: %s\n", strerror(errno));
 			return ret;
 		}
