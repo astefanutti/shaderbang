@@ -279,6 +279,29 @@ static int atomic_run(const struct gbm *gbm, const struct egl *egl, int (*render
 	return ret;
 }
 
+static int atomic_queue_flip(uint32_t fb_id, bool modeset, void *user_data)
+{
+	uint32_t flags = DRM_MODE_ATOMIC_NONBLOCK | DRM_MODE_PAGE_FLIP_EVENT;
+	int ret;
+
+	/* Allow a modeset change for the first commit only. */
+	if (modeset)
+		flags |= DRM_MODE_ATOMIC_ALLOW_MODESET;
+
+	ret = drm_atomic_commit(fb_id, flags, user_data);
+	if (ret)
+		printf("failed to commit: %s\n", strerror(errno));
+
+	return ret;
+}
+
+/* Triple-buffered variant of the render loop, see drm_run_triple. */
+static int atomic_run_triple(const struct gbm *gbm, const struct egl *egl, int (*render)(uint64_t start_time, uint frame))
+{
+	/* nothing is on scan-out yet: the first commit sets the mode */
+	return drm_run_triple(&drm, gbm, egl, render, NULL, atomic_queue_flip);
+}
+
 const struct drm * init_drm_atomic(int fd, const struct options *options)
 {
 	int ret;
@@ -293,7 +316,7 @@ const struct drm * init_drm_atomic(int fd, const struct options *options)
 	if (ret)
 		return NULL;
 
-	drm.run = atomic_run;
+	drm.run = drm_triple_buffer(options) ? atomic_run_triple : atomic_run;
 
 	return &drm;
 }

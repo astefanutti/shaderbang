@@ -61,6 +61,12 @@ setup(
                 "shaderbang/lib/drm-legacy.c",
                 "shaderbang/lib/shaderbang.c",
             ],
+            depends=[
+                "shaderbang/lib/common.h",
+                "shaderbang/lib/drm-common.h",
+                "shaderbang/lib/lease.h",
+                "shaderbang/lib/shaderbang.h",
+            ],
             include_dirs=["/usr/include/libdrm"],
             libraries=[
                 "GLESv2",

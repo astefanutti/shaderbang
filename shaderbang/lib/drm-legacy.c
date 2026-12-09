@@ -170,6 +170,56 @@ static int legacy_run(const struct gbm *gbm, const struct egl *egl, int (*render
 	return 0;
 }
 
+static int legacy_queue_flip(uint32_t fb_id, bool modeset, void *user_data)
+{
+	int ret;
+
+	/* the mode is set before the loop starts, see legacy_run_triple: */
+	(void) modeset;
+
+	ret = drmModePageFlip(drm.fd, drm.crtc_id, fb_id,
+	                      DRM_MODE_PAGE_FLIP_EVENT, user_data);
+	if (ret)
+		printf("failed to queue page flip: %s\n", strerror(errno));
+
+	return ret;
+}
+
+/* Triple-buffered variant of the render loop, see drm_run_triple. */
+static int legacy_run_triple(const struct gbm *gbm, const struct egl *egl, int (*render)(uint64_t start_time, uint frame))
+{
+	struct gbm_bo *bo;
+	struct drm_fb *fb;
+	int ret;
+
+	if (!eglSwapBuffers(egl->display, egl->surface)) {
+		fprintf(stderr, "Failed to swap buffers: 0x%x\n", eglGetError());
+		return -1;
+	}
+	bo = gbm_surface_lock_front_buffer(gbm->surface);
+	if (!bo) {
+		fprintf(stderr, "Failed to lock front buffer\n");
+		return -1;
+	}
+	fb = drm_fb_get_from_bo(bo);
+	if (!fb) {
+		fprintf(stderr, "Failed to get a new framebuffer BO\n");
+		gbm_surface_release_buffer(gbm->surface, bo);
+		return -1;
+	}
+
+	/* set mode: */
+	ret = drmModeSetCrtc(drm.fd, drm.crtc_id, fb->fb_id, 0, 0,
+	                     &drm.connector_id, 1, drm.mode);
+	if (ret) {
+		printf("Failed to set mode: %s\n", strerror(errno));
+		gbm_surface_release_buffer(gbm->surface, bo);
+		return ret;
+	}
+
+	return drm_run_triple(&drm, gbm, egl, render, bo, legacy_queue_flip);
+}
+
 const struct drm * init_drm_legacy(int fd, const struct options *options)
 {
 	int ret;
@@ -184,7 +234,7 @@ const struct drm * init_drm_legacy(int fd, const struct options *options)
 	if (ret)
 		return NULL;
 
-	drm.run = legacy_run;
+	drm.run = drm_triple_buffer(options) ? legacy_run_triple : legacy_run;
 
 	return &drm;
 }
