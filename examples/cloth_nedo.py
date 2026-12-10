@@ -267,19 +267,30 @@ class Particle:
     origin: wp.vec2 = field(init=False)
     time: float = field(init=False)
     # Fingertip grab group: (particle id, world offset from the primary particle at
-    # grab time). Each is pulled toward its place around the pointer and none is
-    # held (only a locked anchor holds its patch). A grab of a fingertip-sized
-    # patch both feels natural and distributes the pull: one vertex would pull the
-    # cloth through the few edges around it.
+    # grab time, or when the drag of a locked anchor starts). Each is pulled toward
+    # its place around the pointer and none is held (only a locked anchor holds its
+    # patch). A grab of a fingertip-sized patch both feels natural and distributes
+    # the pull: one vertex would pull the cloth through the few edges around it.
     group: list = field(default_factory=list)
+    # False from a press on a locked anchor until the pointer moves (see still) or the anchor is unlocked
+    # (Delete): its patch stays held where it is meanwhile, and the pull then starts from there and goes on
+    # until the release, even if the pointer comes back (Cloth.update_anchors).
+    pulling: bool = True
+    # The world offset of the pointer's ray that takes it through the primary particle where the drag of a
+    # locked anchor started (None for a grab: its ray as it is).
+    shift: Optional[wp.vec3] = None
 
     def drag(self) -> "Particle":
         self.origin = wp.vec2(self.screen)
         self.time = time.time()
         return self
 
+    def still(self) -> bool:
+        """The pointer is where it pressed, within the pixel of a click."""
+        return wp.length(self.screen - self.origin) < 1.0
+
     def click(self) -> bool:
-        return wp.length(self.screen - self.origin) < 1.0 and time.time() - self.time < 0.5
+        return self.still() and time.time() - self.time < 0.5
 
     def drop(self):
         self.flags &= ~(AnchorFlag.ACTIVE | AnchorFlag.LOCKED)
@@ -295,9 +306,10 @@ class Cloth(Input):
       vertex's place around the pointer, and the pull is bounded: the pointer leads the patch by a limited
       distance. The patch is cloth like the rest: it stops at other cloth, at the sphere and at the ground, and
       trails the pointer when the cloth resists. Only a locked anchor holds vertices: its patch, where it was
-      when it was locked. The sphere and the ground are not held off by a lock: a sphere that is moved over a
-      locked patch pushes it out of its way and out of shape (by tens of centimetres, one vertex by up to a
-      metre), and the patch is then held as the sphere left it.
+      when it was locked, also while a pointer presses it without moving (a click leaves it there); a drag of
+      it pulls the patch from where it is. The sphere and the ground are not held off by a lock: a sphere that
+      is moved over a locked patch pushes it out of its way and out of shape (by tens of centimetres, one
+      vertex by up to a metre), and the patch is then held as the sphere left it.
     - The sphere and the ground are colliders of the solver: a penalty with friction inside the contact radius,
       and a truncation that no step of the cloth passes. A sphere that moves is another matter: the cloth gets
       out of its way in a few bounded hops per time step, so the sphere's own speed is limited (see `_attach`),
@@ -583,8 +595,8 @@ class Cloth(Input):
         # Check if the hit locked anchor is closer than the hit fabric
         if near_anchor and (particle_id < 0 or min_anchor_dist <= grab_depth):
             near_anchor.flags |= AnchorFlag.ACTIVE
-            near_anchor.depth = min_anchor_dist
             near_anchor.screen = wp.vec2(screen_x, screen_y)
+            near_anchor.pulling = False  # held where it is until the pointer moves (update_anchors)
             return near_anchor.drag()
         if particle_id < 0:
             return None
@@ -633,13 +645,19 @@ class Cloth(Input):
         self.activeGrabs = []
 
         for particle in self.anchors:
+            # A locked anchor that a pointer presses stays held, so that a click does not move it, until the
+            # pointer moves (or it is unlocked: Delete); its pull then starts from where it is.
+            if (particle.flags & AnchorFlag.ACTIVE and not particle.pulling
+                    and not (particle.flags & AnchorFlag.LOCKED and particle.still())):
+                self._pull_from_here(particle, pos)
             ids = np.array([particle.id] + [mid for mid, _ in particle.group], dtype=np.int32)
             # A grab holds nothing: the pointer pulls its fingertip patch through springs (see
             # ClothDriver.frame). Only a locked anchor holds vertices: its whole patch, where it is (one
             # held vertex would carry the cloth's weight through the few edges around it).
-            held = particle.flags & AnchorFlag.LOCKED and not particle.flags & AnchorFlag.ACTIVE
+            pulled = particle.flags & AnchorFlag.ACTIVE and particle.pulling
+            held = particle.flags & AnchorFlag.LOCKED and not pulled
             inv_mass[ids] = 0.0 if held else 1.0
-            if not particle.flags & AnchorFlag.ACTIVE:
+            if not pulled:
                 continue
             target = self._pointer_target(particle, pos)
             offsets = np.zeros((len(ids), 3), dtype=np.float32)
@@ -650,11 +668,26 @@ class Cloth(Input):
 
         self.anchors[:] = [anchor for anchor in self.anchors if anchor.flags & (AnchorFlag.ACTIVE | AnchorFlag.LOCKED)]
 
+    def _pull_from_here(self, particle, pos):
+        """Start the pull of a pressed anchor that was locked from where its patch is now: the ray of the
+        press point, with this frame's camera, is shifted to go through the primary particle, whose depth along
+        it becomes the anchor's, so that the target leaves the particle by what the pointer moves from there;
+        the patch's members are pulled toward the shape they have now."""
+        origin, direction = ray_from_screen(*particle.origin)
+        center = pos[particle.id]
+        here = wp.vec3(center[0], center[1], center[2])
+        particle.depth = wp.dot(here - origin, direction)
+        particle.shift = here - (origin + direction * particle.depth)
+        particle.group = [(mid, wp.vec3f(*(pos[mid] - center))) for mid, _ in particle.group]
+        particle.pulling = True
+
     def _pointer_target(self, particle, pos):
-        """Where the pointer sends a grabbed particle: the point of its screen ray at the particle's depth, after
-        the depth rules (near side of the sphere, ground)."""
+        """Where the pointer sends a grabbed particle: the point of its screen ray (shifted for a dragged locked
+        anchor) at the particle's depth, after the depth rules (near side of the sphere, ground)."""
         screen_x, screen_y = particle.screen
         origin, direction = ray_from_screen(screen_x, screen_y)
+        if particle.shift is not None:
+            origin = origin + particle.shift
 
         # Keep the target on the camera side of the sphere: a depth inside the sphere goes to its near side,
         # even when the far side is nearer. Cloth hanging beside the sphere is grabbed at about the depth of
