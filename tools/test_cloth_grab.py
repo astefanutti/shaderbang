@@ -1,5 +1,6 @@
 """Tests of the pointers of the cloth demo (examples/cloth_nedo.py) on locked anchors: a press that does not move
-leaves a locked anchor where it is, and a drag of it starts from where it is.
+leaves a locked anchor where it is, a drag of it starts from where it is, and a press picks only what is in
+front of the camera.
 
 Run from anywhere (the repository's shaderbang package needs its library built, or an installed shaderbang)::
 
@@ -614,6 +615,73 @@ def test_more_pointers_than_grabs():
     assert np.array_equal(after[ids], start), f"the patch moved by {_mm(after[ids], start):.1f} mm"
 
 
+def test_presses_pick_only_in_front_of_the_camera():
+    """The sphere behind the start of a press's ray, or around it (its near side is then not drawn), does not
+    keep the press from grabbing the cloth in front of the camera; a sphere between the camera and the cloth
+    does. A locked anchor on a press's line is not picked when it is behind the camera, nor between the eye and
+    the near plane, where it is not drawn."""
+    lock = _restore()
+    cloth = C.cloth
+    press = (960.0, 690.0)
+    origin, direction = ray_from_screen(*press)
+    centers = {"behind": (0.0, 1.0, 6.5), "around": (origin[0], origin[1], origin[2]), "between": (0.0, 0.9, 3.0)}
+    found = {}
+    for name, center in centers.items():
+        C.sphere.center = wp.vec3(*center)
+        hits = C.ray_to_sphere(origin, direction, C.sphere.center, C.sphere.radius)
+        grab = cloth.drag_anchor(*press)
+        found[name] = (None if hits is None else tuple(round(t, 2) for t in hits), grab)
+        if grab is not None and grab is not lock:
+            cloth.anchors.remove(grab)
+    C.sphere.center = wp.vec3(0.0, 1.5, 0.0)
+    behind, around, between = (found[name] for name in centers)
+    assert behind[0][1] < 0.0 and around[0][0] < 0.0 < around[0][1] and 0.0 < between[0][0], (
+        behind[0], around[0], between[0])
+    problems = []
+    for where, (hits, grab) in (("behind the camera", behind), ("around the start of the ray", around)):
+        if grab is None:
+            problems.append(f"the sphere {where} (at {hits} on the line) refuses the press")
+    if between[1] is not None:
+        problems.append(f"the sphere between the camera and the cloth lets the press grab {between[1].id}")
+    # The camera on the line from the lock to the cloth that the press hit: the lock 30 cm behind its eye, then
+    # in front of it, half way to the near plane.
+    hit = float(cloth._pickDist.numpy()[0])
+    assert hit < 1.0e5, "the press's ray misses the cloth"
+    anchor = cloth.hostPos.numpy()[lock.id].astype(np.float64)
+    target = np.array(origin, dtype=np.float64) + hit * np.array(direction)
+    forward = (target - anchor) / np.linalg.norm(target - anchor)
+    eye = np.array([C.camera.pos[0], C.camera.pos[1], C.camera.pos[2]], dtype=np.float64)
+    near = float(np.linalg.norm(np.array(ray_from_screen(WIDTH / 2.0, HEIGHT / 2.0)[0], dtype=np.float64) - eye))
+    picks = []
+    for where, back in (("behind the camera", 0.3), ("between the eye and the near plane", -0.5 * near)):
+        camera = C.camera
+        camera.pos = wp.vec3(*(anchor + back * forward))
+        camera.target = wp.vec3(*target)
+        camera.forward = wp.vec3(*forward)
+        camera.right = wp.normalize(wp.cross(camera.forward, C.Camera.UP))
+        camera.up = wp.normalize(wp.cross(camera.right, camera.forward))
+        o, d = ray_from_screen(WIDTH / 2.0, HEIGHT / 2.0)
+        hits = C.ray_to_sphere(o, d, wp.vec3(*anchor), 0.08)
+        grab = cloth.drag_anchor(WIDTH / 2.0, HEIGHT / 2.0)
+        picked = ("the lock" if grab is lock else "nothing" if grab is None
+                  else f"vertex {grab.id} at {grab.depth:.2f} m")
+        if grab is lock:
+            lock.flags &= ~C.AnchorFlag.ACTIVE
+        elif grab is not None:
+            cloth.anchors.remove(grab)
+        C.camera = C.Camera()
+        # The middle of the two distances is the lock's own: behind the start of the ray in both cases.
+        assert hits is not None and hits[0] + hits[1] < 0.0, (where, hits)
+        at = tuple(round(t, 3) for t in hits)
+        if grab is lock:
+            problems.append(f"the lock {where} (at {at} on the line) is picked")
+        picks.append(f"lock {where} at {at}: {picked}")
+    assert not problems, "; ".join(problems)
+    NOTES["test_presses_pick_only_in_front_of_the_camera"] = (
+        f"sphere behind at {behind[0]}: vertex {behind[1].id} at {behind[1].depth:.3f} m; around at {around[0]}: "
+        f"vertex {around[1].id} at {around[1].depth:.3f} m; between at {between[0]}: refused; " + "; ".join(picks))
+
+
 TESTS = [
     test_a_press_that_does_not_move_leaves_a_lock_where_it_is,
     test_clicks_do_not_drift,
@@ -623,6 +691,7 @@ TESTS = [
     test_keys_and_reset_while_a_lock_is_pressed,
     test_the_sphere_pushes_a_pressed_lock,
     test_more_pointers_than_grabs,
+    test_presses_pick_only_in_front_of_the_camera,
 ]
 
 

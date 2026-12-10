@@ -525,11 +525,13 @@ class Cloth(Input):
         min_anchor_dist = None
         host_pos = self.hostPos.numpy()
         # ... that no pointer is dragging already: two pointers on one anchor would share its one target,
-        # and the first to lift would lock it again under the other.
+        # and the first to lift would lock it again under the other. ray_to_sphere meets the whole line, also
+        # behind the ray's start: an anchor counts only if it is in front of it, where it is drawn (the middle
+        # of the two distances is the anchor's own).
         for anchor in filter(lambda a: a.flags & AnchorFlag.LOCKED and not a.flags & AnchorFlag.ACTIVE,
                              self.anchors):
             dist = ray_to_sphere(origin, direction, wp.vec3f(host_pos[anchor.id]), 0.08)
-            if dist and (not min_anchor_dist or dist[0] < min_anchor_dist):
+            if dist and dist[0] + dist[1] > 0.0 and (not min_anchor_dist or dist[0] < min_anchor_dist):
                 min_anchor_dist = dist[0]
                 near_anchor = anchor
 
@@ -586,9 +588,10 @@ class Cloth(Input):
         if particle_id < 0 and not min_anchor_dist:
             return None
 
-        # Check if the sphere is hit by the ray before any hit anchor or fabric
+        # Check if the sphere is hit by the ray before any hit anchor or fabric: by its near side, the one that
+        # is drawn, in front of the ray's start
         dist = ray_to_sphere(origin, direction, sphere.center, sphere.radius)
-        if dist and (not near_anchor or dist[0] < min_anchor_dist) \
+        if dist and dist[0] > 0.0 and (not near_anchor or dist[0] < min_anchor_dist) \
                 and (particle_id < 0 or dist[0] < grab_depth):
             return None
 
