@@ -188,6 +188,12 @@ maxGrabMembers = 4096
 grabGroundBand = 0.045
 grabGroundFollow = 0.243
 
+# The camera's near clipping plane [m] (Camera.init), where a pointer's ray starts (ray_from_screen): nothing
+# nearer the eye is drawn, nor picked. The depth buffer's 24 bits resolve about distance^2 / (nearPlane x 2^24),
+# 0.015 mm at 5 m. With a plane ten times nearer, the far one of two layers of cloth in contact shows through
+# the near one in specks along creases, and the ground through cloth that lies on it.
+nearPlane = 0.1
+
 # The NeDO solver (examples/nedo_warp). It costs one network pass per vertex and iteration, hence the cloth's
 # 200 cells (--resolution).
 nedoSteps = int(os.environ.get("NEDO_STEPS", "5"))            # time steps per frame: 1/150 s at 30 frames per second
@@ -576,7 +582,7 @@ class Cloth(Input):
             rel = host_pos - o
             t = rel @ dn
             perp2 = np.einsum('ij,ij->i', rel, rel) - t * t
-            cand = (t > 0.05) & (perp2 < fingerRadius * fingerRadius)
+            cand = (t > 0.0) & (perp2 < fingerRadius * fingerRadius)
             if claimed:
                 cand[np.fromiter(claimed, dtype=np.int64)] = False
             idx = np.nonzero(cand)[0]
@@ -1407,7 +1413,7 @@ class Camera(Input):
     def init(self, width, height):
         glMatrixMode(GL_PROJECTION)
         glLoadIdentity()
-        gluPerspective(40.0, float(width) / float(height), 0.01, 1000.0)
+        gluPerspective(40.0, float(width) / float(height), nearPlane, 1000.0)
 
     def pre_render(self, **kwargs):
         glMatrixMode(GL_MODELVIEW)

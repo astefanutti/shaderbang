@@ -43,7 +43,7 @@ def ray_from_screen(screen_x, screen_y):
     x = 2.0 * screen_x / WIDTH - 1.0
     y = 2.0 * (HEIGHT - screen_y - 1) / HEIGHT - 1.0
     direction = forward + x * TAN * (WIDTH / HEIGHT) * side + y * TAN * up
-    origin = np.array([camera.pos[0], camera.pos[1], camera.pos[2]]) + 0.01 * direction  # the near plane
+    origin = np.array([camera.pos[0], camera.pos[1], camera.pos[2]]) + C.nearPlane * direction  # the near plane
     return wp.vec3(*origin), wp.normalize(wp.vec3(*direction))
 
 
