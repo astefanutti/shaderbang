@@ -6,19 +6,15 @@ import glob
 import logging
 import re
 import os
-import signal
 import stat
-import threading
 
 from array import array
 from contextlib import ExitStack
-from ctypes import byref
 from libevdev import Device, EV_ABS, EV_KEY, EV_REL, INPUT_PROP_DIRECT, INPUT_PROP_POINTER
 from pathlib import Path
-from signal import pthread_sigmask, pthread_kill, sigwait
-from threading import main_thread, Thread
+from threading import Thread
 
-from shaderbang import lib as sb, options
+from shaderbang import options, run
 from shaderbang.inotify import INotify, IN_CREATE, IN_ATTRIB
 from shaderbang.input import Input
 from shaderbang.shadertoy.input import AsciiKeyboard, ButtonMouse, Touchscreen, TrackMouse
@@ -300,31 +296,13 @@ def main():
     inotify.add_watch("/dev/input", IN_CREATE | IN_ATTRIB)
     Thread(target=hot_plug_devices, args=[args, devices, inotify], daemon=True).start()
 
-    ret = sb.init(byref(options(args)))
+    # More than the default: a frame of a heavy shader can take seconds to end
+    ret = run(options(args), timeout=30)
     if ret != 0:
         devices.close()
         exit(ret)
 
-    ret = sb.run()
-    if ret != 0:
-        devices.close()
-        exit(ret)
-
-    stopped = threading.Event()
-    pthread_sigmask(signal.SIG_BLOCK, [signal.SIGCONT])
-
-    def join():
-        sb.join()
-        stopped.set()
-        pthread_kill(main_thread().ident, signal.SIGCONT)
-
-    Thread(target=join, daemon=True).start()
-
-    if sigwait({signal.SIGINT, signal.SIGCONT}) == signal.SIGINT:
-        sb.stop()
-        stopped.wait(timeout=30)
-
-    inotify.close()
+    # The inotify stays open: the hot-plug thread reads it until the process exits
     devices.close()
 
 if __name__ == "__main__":

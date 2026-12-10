@@ -34,6 +34,10 @@ extern int run();
 extern int join();
 extern void stop();
 
+/* Sets the CRTC back to the mode that init() found on it. The library does
+ * it when the process exits; see shaderbang.c. */
+extern void restore_mode(void);
+
 extern void onInit(int callback(uint width, uint height));
 extern void onRender(int callback(uint64_t frame, float time));
 

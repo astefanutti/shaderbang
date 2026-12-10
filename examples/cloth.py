@@ -72,8 +72,6 @@ import os
 import math
 import stat
 import sys
-import signal
-import threading
 import time
 
 import numpy as np
@@ -85,8 +83,7 @@ from typing import Callable, Generic, Optional, Self, TypeVar
 
 from contextlib import ExitStack
 from pathlib import Path
-from signal import pthread_sigmask, pthread_kill, sigwait
-from threading import main_thread, Thread
+from threading import Thread
 
 from libevdev import Device, EV_ABS, EV_KEY, EV_REL, INPUT_PROP_DIRECT, INPUT_PROP_POINTER
 
@@ -94,7 +91,7 @@ import shaderbang.input
 from shaderbang.inotify import INotify, IN_CREATE, IN_ATTRIB
 from shaderbang.input import Input, TouchSlot
 from shaderbang.gesture import homothety_and_rotation
-from shaderbang import lib as sb, options
+from shaderbang import options, run
 
 from OpenGL import setPlatform
 setPlatform("egl")
@@ -1696,29 +1693,10 @@ inotify = INotify()
 inotify.add_watch("/dev/input", IN_CREATE | IN_ATTRIB)
 Thread(target=hot_plug_devices, args=[devices, inotify], daemon=True).start()
 
-ret = sb.init(ctypes.byref(options(args)))
+ret = run(options(args))
 if ret != 0:
     devices.close()
     exit(ret)
 
-ret = sb.run()
-if ret != 0:
-    devices.close()
-    exit(ret)
-
-stopped = threading.Event()
-pthread_sigmask(signal.SIG_BLOCK, [signal.SIGCONT])
-
-def join():
-    sb.join()
-    stopped.set()
-    pthread_kill(main_thread().ident, signal.SIGCONT)
-
-Thread(target=join, daemon=True).start()
-
-if sigwait({signal.SIGINT, signal.SIGCONT}) == signal.SIGINT:
-    sb.stop()
-    ret = stopped.wait(timeout=5.0)
-
-inotify.close()
+# The inotify stays open: the hot-plug thread reads it until the process exits
 devices.close()

@@ -28,6 +28,7 @@
 #include <stdlib.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <stdatomic.h>
 
 #include "shaderbang.h"
 #include "drm-common.h"
@@ -40,24 +41,36 @@ static const struct drm *drm;
 
 static const drmModeCrtc *crtc;
 
-static void cleanup(void) {
+/* Sets the CRTC back to the mode and framebuffer that init() found on it,
+ * which the render loop replaces. It runs when the process exits; a caller
+ * that gives up waiting for the render thread calls it before, in case the
+ * exit does not get that far. To be called once init() has returned, from
+ * the thread that called it. */
+void restore_mode(void) {
 	if (drm && crtc) {
-		// Restore previous mode
 		drmModeSetCrtc(drm->fd, crtc->crtc_id, crtc->buffer_id, crtc->x, crtc->y,
 		               &drm->connector_id, 1, &crtc->mode);
 	}
 }
 
+/* Set by stop(), and never reset. The render loops end when render() fails:
+ * this is how stop() ends them, between two frames. The render thread must
+ * never be cancelled instead: a thread cancelled inside a render callback can
+ * die holding a lock of Python's GIL, and inside the graphics driver, one of
+ * the driver's mutexes, and the process then hangs. */
+static atomic_bool stopping;
+
 int render(const u_int64_t start_time, const uint frame) {
 	const float time = (float) (get_time_ns() - start_time) / NSEC_PER_SEC;
 
-	pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, NULL);
+	/* No callback once stopped: the caller may have given up waiting for
+	 * the render thread, e.g., Python may be finalizing. */
+	if (atomic_load(&stopping))
+		return 1;
+
 	const int ret = callRenderCallbacks(frame, time);
-	pthread_setcancelstate(PTHREAD_CANCEL_ENABLE, NULL);
 
-	pthread_testcancel();
-
-	return ret;
+	return ret ? ret : atomic_load(&stopping);
 }
 
 size_t options_size(void) {
@@ -70,7 +83,7 @@ int init(const struct options *options) {
 
 	setbuf(stdout, 0);
 
-	atexit(cleanup);
+	atexit(restore_mode);
 
 	uint32_t format = DRM_FORMAT_XRGB8888;
 	if (options->format) {
@@ -170,6 +183,9 @@ int join() {
     return pthread_join(thread, NULL);
 }
 
+/* Asks the render loop to end before its next frame, whose render callbacks
+ * then never run. It can be called at any time, from any thread, any number
+ * of times. */
 void stop() {
-    pthread_cancel(thread);
+	atomic_store(&stopping, true);
 }
