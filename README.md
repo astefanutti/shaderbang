@@ -133,6 +133,7 @@ python -m shaderbang.shadertoy examples/plasma_globe.glsl
 ```
 
 Press <kbd>Ctrl</kbd>+<kbd>c</kbd> to exit.
+`SIGTERM` and `SIGHUP` stop it cleanly too, restoring the display mode.
 You can explore [shadertoy.com](https://www.shadertoy.com) to find additional shaders.
 
 ### Shebangs
