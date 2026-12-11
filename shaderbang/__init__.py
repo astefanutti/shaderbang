@@ -75,18 +75,24 @@ def run(opts, timeout=5):
     thread to end at most timeout seconds, plus up to 0.1 s, or longer while
     other threads hold the GIL; further signals do not shorten that wait. If
     the thread has not ended by then, it is left running and the display mode
-    is restored at once, and again when the program exits. Returns the error
-    of init() or of starting the render thread, or 0.
+    is restored at once, and again when the program exits, unless a signal
+    ends it first. Returns the error of init() or of starting the render
+    thread, or 0.
 
     The signals do not kill the program, which can then exit normally, and so
     restore the display mode. Their handlers are replaced, and the signals are
-    ignored once it returns, so that they cannot interrupt that exit either,
-    even if it hangs: call it last. A signal ignored on entry, e.g., SIGHUP
-    under nohup, stays ignored. Must be called from the main thread.
+    ignored once it returns, so that they cannot interrupt that exit either:
+    call it last. If the render thread was left running, though, they get
+    their default action instead: the display mode is restored already, and a
+    signal can then end an exit that hangs on that thread. It also ends an
+    exit that would not have hung, without the second restore. A signal
+    ignored on entry, e.g., SIGHUP under nohup, stays ignored. Must be called
+    from the main thread.
     """
     stop_signals = {s for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
                     if signal.getsignal(s) != signal.SIG_IGN}
     stopping = []
+    after = signal.SIG_IGN
 
     def stop(signum, frame):
         stopping.append(signum)
@@ -114,16 +120,18 @@ def run(opts, timeout=5):
                     # holds: if that is the lock of sys.stdout, for instance,
                     # Python aborts at exit, or hangs, before the library's
                     # exit handler restores the display mode. So restore it
-                    # now.
+                    # now, and let a signal end the program from here on.
                     lib.restore_mode()
+                    after = signal.SIG_DFL
                 break
         return 0
     finally:
-        # Ignored from here on: a further signal, e.g., the second SIGHUP of
-        # a terminal hang-up (the kernel and the shell send one each), would
-        # otherwise kill the program before the library's exit handler
-        # restores the display mode. Python itself puts back the default
-        # action of the signals it handles when it finalizes, before that
-        # handler runs; ignored signals stay ignored.
+        # Ignored from here on, unless the render thread was left behind: a
+        # further signal, e.g., the second SIGHUP of a terminal hang-up (the
+        # kernel and the shell send one each), would otherwise kill the
+        # program before the library's exit handler restores the display
+        # mode. Python itself puts back the default action of the signals it
+        # handles when it finalizes, before that handler runs; ignored
+        # signals stay ignored.
         for s in stop_signals:
-            signal.signal(s, signal.SIG_IGN)
+            signal.signal(s, after)
