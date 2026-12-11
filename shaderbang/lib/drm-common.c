@@ -30,6 +30,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -151,6 +152,18 @@ static bool stdin_is_watched(void)
 	return !(pfd.revents & (POLLHUP | POLLRDHUP | POLLERR | POLLNVAL));
 }
 
+static atomic_bool stopping;
+
+void drm_stop(void)
+{
+	atomic_store(&stopping, true);
+}
+
+bool drm_stopped(void)
+{
+	return atomic_load(&stopping);
+}
+
 bool drm_user_interrupted(const struct drm *drm)
 {
 	struct pollfd pfd = {.fd = STDIN_FILENO, .events = POLLIN};
@@ -165,10 +178,21 @@ int drm_wait_flip(const struct drm *drm, int *waiting_for_flip, drmEventContext 
 			/* poll() ignores a negative file descriptor: */
 			{.fd = drm->watch_stdin ? STDIN_FILENO : -1, .events = POLLIN},
 	};
+	uint64_t step_end = 0;
 	int ret;
 
 	while (*waiting_for_flip) {
-		ret = poll(fds, ARRAY_SIZE(fds), -1);
+		const uint64_t now = get_time_ns();
+
+		/* A flip normally completes at the next vblank. The wait is
+		 * in steps of 0.1 s, which a signal does not restart, so that
+		 * a stop ends it when the flip does not come: */
+		if (now >= step_end) {
+			if (step_end && drm_stopped())
+				return 1;
+			step_end = now + NSEC_PER_SEC / 10;
+		}
+		ret = poll(fds, ARRAY_SIZE(fds), (int) ((step_end - now) / 1000000) + 1);
 		if (ret < 0) {
 			/* A signal was handled by this thread: the flip is
 			 * still pending. */
@@ -177,6 +201,8 @@ int drm_wait_flip(const struct drm *drm, int *waiting_for_flip, drmEventContext 
 			printf("poll err: %s\n", strerror(errno));
 			return ret;
 		}
+		if (ret == 0)
+			continue;
 		if (fds[1].revents) {
 			printf("user interrupted!\n");
 			return 1;
@@ -248,8 +274,9 @@ static void triple_retire(struct triple *t)
 	t->pending_bo = NULL;
 }
 
-/* Returns 0 once the pending flip has completed, 1 when the user asked to
- * stop (see drm_user_interrupted()), and a negative value on error. */
+/* Returns 0 once the pending flip has completed, 1 when the loop has to end
+ * with the flip still pending, and a negative value on error, see
+ * drm_wait_flip(). */
 static int triple_wait(struct triple *t)
 {
 	int ret = drm_wait_flip(t->drm, &t->waiting_for_flip, &t->evctx);
@@ -374,6 +401,13 @@ static int triple_loop(struct triple *t, const struct egl *egl,
 		 * Here you could also update drm plane layers if you want
 		 * hw composition
 		 */
+
+		/* Once a stop is requested, set no mode and queue no page
+		 * flip, see drm_stop(): */
+		if (drm_stopped()) {
+			gbm_surface_release_buffer(t->surface, next_bo);
+			return 0;
+		}
 
 		/* As long as nothing is on scan-out, the flip also has to set
 		 * the mode: */

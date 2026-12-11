@@ -80,6 +80,16 @@ struct drm_fb {
 
 struct drm_fb * drm_fb_get_from_bo(struct gbm_bo *bo);
 
+/* Requests the render loops to stop, and tells whether it was requested. A
+ * loop then ends before its next frame, and stops waiting for a page flip
+ * that does not come, see drm_wait_flip(). Once it has seen the request, it
+ * sets no mode and queues no page flip any more: the caller of stop() may
+ * have given up waiting for it, and restored the mode. A mode set or a page
+ * flip that it was already making still goes through. The request can be
+ * made at any time, from any thread, and is never reset. */
+void drm_stop(void);
+bool drm_stopped(void);
+
 /* Whether the user asked to stop the render loops through stdin, i.e. whether
  * stdin, when it is watched, can be read from. It does not block.
  *
@@ -100,8 +110,10 @@ bool drm_user_interrupted(const struct drm *drm);
 
 /* Block until the pending page flip event has been handled, i.e. until
  * *waiting_for_flip is cleared by the page flip handler.
- * Returns 0 once the flip completed, 1 when the user asked to stop (see
- * drm_user_interrupted()), and a negative value on error. */
+ * Returns 0 once the flip completed, and a negative value on error. Returns
+ * 1 when the loop has to end with the flip still pending: the user asked to
+ * stop (see drm_user_interrupted()), or a stop is requested (see drm_stop())
+ * and a whole 0.1 s step of the wait has passed without the flip. */
 int drm_wait_flip(const struct drm *drm, int *waiting_for_flip, drmEventContext *evctx);
 
 /* Whether the triple-buffered render loop is requested, and usable with

@@ -231,6 +231,11 @@ static int atomic_run(const struct gbm *gbm, const struct egl *egl, int (*render
 			return 0;
 		}
 
+		/* Once a stop is requested, set no mode and queue no page
+		 * flip, see drm_stop(): */
+		if (drm_stopped())
+			return 0;
+
 		/*
 		 * Here you could also update drm plane layers if you want
 		 * hw composition
