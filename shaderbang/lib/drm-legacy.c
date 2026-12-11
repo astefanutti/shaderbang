@@ -65,6 +65,11 @@ static int legacy_run(const struct gbm *gbm, const struct egl *egl, int (*render
 		return -1;
 	}
 
+	/* Once a stop is requested, set no mode and queue no page flip, see
+	 * drm_stop(): */
+	if (drm_stopped())
+		return 0;
+
 	/* set mode: */
 	ret = drmModeSetCrtc(drm.fd, drm.crtc_id, fb->fb_id, 0, 0,
 	                     &drm.connector_id, 1, drm.mode);
@@ -127,6 +132,11 @@ static int legacy_run(const struct gbm *gbm, const struct egl *egl, int (*render
 		 * Here you could also update drm plane layers if you want
 		 * hw composition
 		 */
+
+		/* Once a stop is requested, set no mode and queue no page
+		 * flip, see drm_stop(): */
+		if (drm_stopped())
+			return 0;
 
 		ret = drmModePageFlip(drm.fd, drm.crtc_id, fb->fb_id,
 		                      flags, &waiting_for_flip);
@@ -206,6 +216,13 @@ static int legacy_run_triple(const struct gbm *gbm, const struct egl *egl, int (
 		fprintf(stderr, "Failed to get a new framebuffer BO\n");
 		gbm_surface_release_buffer(gbm->surface, bo);
 		return -1;
+	}
+
+	/* Once a stop is requested, set no mode and queue no page flip, see
+	 * drm_stop(): */
+	if (drm_stopped()) {
+		gbm_surface_release_buffer(gbm->surface, bo);
+		return 0;
 	}
 
 	/* set mode: */

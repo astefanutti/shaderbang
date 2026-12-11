@@ -28,7 +28,6 @@
 #include <stdlib.h>
 #include <fcntl.h>
 #include <pthread.h>
-#include <stdatomic.h>
 
 #include "shaderbang.h"
 #include "drm-common.h"
@@ -53,24 +52,17 @@ void restore_mode(void) {
 	}
 }
 
-/* Set by stop(), and never reset. The render loops end when render() fails:
- * this is how stop() ends them, between two frames. The render thread must
- * never be cancelled instead: a thread cancelled inside a render callback can
- * die holding a lock of Python's GIL, and inside the graphics driver, one of
- * the driver's mutexes, and the process then hangs. */
-static atomic_bool stopping;
-
 int render(const u_int64_t start_time, const uint frame) {
 	const float time = (float) (get_time_ns() - start_time) / NSEC_PER_SEC;
 
 	/* No callback once stopped: the caller may have given up waiting for
 	 * the render thread, e.g., Python may be finalizing. */
-	if (atomic_load(&stopping))
+	if (drm_stopped())
 		return 1;
 
 	const int ret = callRenderCallbacks(frame, time);
 
-	return ret ? ret : atomic_load(&stopping);
+	return ret ? ret : drm_stopped();
 }
 
 size_t options_size(void) {
@@ -183,9 +175,17 @@ int join() {
     return pthread_join(thread, NULL);
 }
 
-/* Asks the render loop to end before its next frame, whose render callbacks
- * then never run. It can be called at any time, from any thread, any number
- * of times. */
+/* Asks the render loop to end: before its next frame, whose render callbacks
+ * then never run, or while it waits for a page flip that does not come. Once
+ * the loop has seen it, it sets no mode and queues no page flip any more,
+ * see drm_stop(). It can be called at any time, from any thread, any number
+ * of times, and is never undone.
+ *
+ * Apart from the frames count, input on stdin and errors, this is the only
+ * way to end the loop. The render thread must never be cancelled instead: a
+ * thread cancelled inside a render callback can die holding a lock of
+ * Python's GIL, and inside the graphics driver, one of the driver's mutexes,
+ * and the process then hangs. */
 void stop() {
-	atomic_store(&stopping, true);
+	drm_stop();
 }
