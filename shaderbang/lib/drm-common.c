@@ -237,8 +237,7 @@ bool drm_triple_buffer(const struct options *options)
 }
 
 /* State of the triple-buffered render loop. It is passed by address to
- * the pthread cleanup handler, which reads it when the render thread
- * gets cancelled. */
+ * the pthread cleanup handler, see triple_drain(). */
 struct triple {
 	const struct drm *drm;
 	struct gbm_surface *surface;
@@ -288,23 +287,19 @@ static int triple_wait(struct triple *t)
 }
 
 /* pthread cleanup handler, run when the loop ends and when the render
- * thread gets cancelled: give the pending flip, if any, a bounded time to
- * complete, so that it does not outlive the loop.
- * It only reads the DRM file descriptor. Upon cancellation, the thread
- * may have been stopped inside the GL, EGL or GBM libraries, which must
- * not be called again from here. */
+ * thread exits inside the loop: give the pending flip, if any, a bounded
+ * time to complete.
+ * Nothing cancels the render thread, but a render callback may end it with
+ * pthread_exit(), as CPython 3.11 to 3.13 do to a thread that takes the GIL
+ * again while the interpreter finalizes. The thread is then inside the
+ * callback, and the GL, EGL and GBM libraries must not be called from here:
+ * it only reads the DRM file descriptor. */
 static void triple_drain(void *data)
 {
 	struct triple *t = data;
 	/* A flip normally completes at the next vblank. The bound keeps
 	 * a lost event from hanging the shutdown: */
 	const uint64_t deadline = get_time_ns() + NSEC_PER_SEC;
-	int oldstate;
-
-	/* At the end of the loop, this handler runs with cancellation
-	 * enabled: a cancellation requested then must not cut the drain
-	 * short at the cancellation points below. */
-	pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &oldstate);
 
 	while (t->waiting_for_flip) {
 		struct pollfd pfd = {.fd = t->drm->fd, .events = POLLIN};
@@ -322,8 +317,6 @@ static void triple_drain(void *data)
 
 		drmHandleEvent(t->drm->fd, &t->evctx);
 	}
-
-	pthread_setcancelstate(oldstate, NULL);
 }
 
 static int triple_loop(struct triple *t, const struct egl *egl,
@@ -450,8 +443,8 @@ int drm_run_triple(const struct drm *drm, const struct gbm *gbm, const struct eg
 
 	t.start_time = t.report_time = get_time_ns();
 
-	/* The pending flip must not outlive the loop, in particular when
-	 * the render thread gets cancelled: */
+	/* The pending flip gets a bounded time to complete before the loop
+	 * ends, even when the render thread exits inside it: */
 	pthread_cleanup_push(triple_drain, &t);
 	err = triple_loop(&t, egl, render, queue_flip);
 	/* wait for the last flip, if any, before returning: */
