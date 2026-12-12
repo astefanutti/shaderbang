@@ -613,6 +613,99 @@ def test_exact_threshold():
     return counts
 
 
+def _tilt(x):
+    """Points turned by (0.3, 0.7, 1.1) rad about x, y and z and moved off the origin, in float32."""
+    (cx, sx), (cy, sy), (cz, sz) = ((np.cos(a), np.sin(a)) for a in (0.3, 0.7, 1.1))
+    rotation = (np.array([[1, 0, 0], [0, cx, -sx], [0, sx, cx]]) @ np.array([[cy, 0, sy], [0, 1, 0], [-sy, 0, cy]])
+                @ np.array([[cz, -sz, 0], [sz, cz, 0], [0, 0, 1]]))
+    return (np.asarray(x, dtype=np.float64) @ rotation.T + np.array([0.123, 1.0, -0.37])).astype(np.float32)
+
+
+def _tilted_layers(rest, layers, gap):
+    """The sheet ``rest`` (flat in y) folded into ``layers`` parallel layers ``gap`` apart, as an accordion with its
+    creases, then tilted (:func:`_tilt`): every distance across the layers is rounded in float32, and a great many
+    pairs lie within a few roundings of ``gap``. Every primitive stays in the grid."""
+    x = np.asarray(rest, dtype=np.float64)
+    u = x[:, 0] - x[:, 0].min()
+    width = (u.max() + 1.0e-9) / layers
+    k = np.minimum((u // width).astype(int), layers - 1)
+    s = u - k * width
+    return _tilt(np.stack([np.where(k % 2 == 0, s, width - s) - 0.5 * width, k * gap, x[:, 2]], axis=1))
+
+
+def _stretched_grid_under_sheet(gap, spacing=0.03):
+    """A 30 x 30 grid stretched to 8 times its rest spacing, every face and edge on the oversized list, and the
+    201 x 201 sheet laid parallel ``gap`` above it, tilted (:func:`_tilt`): the sheet's vertices and edges meet the
+    stretched faces and edges on the oversized path. Returns the rest mesh and the positions."""
+    grid = grid_mesh(30, 30, spacing)
+    sheet = grid_mesh(201, 201, spacing, origin=(0.0, 1.0, 0.0))
+    rest, faces = merge_meshes([grid, sheet])
+    below = grid[0].astype(np.float64) * 8.0
+    above = sheet[0].astype(np.float64) + np.array([0.011, gap - 1.0, 0.007])
+    return rest, faces, _tilt(np.concatenate([below, above]) - np.array([3.0, 0.0, 3.0]))
+
+
+def test_register_cap_at_the_radius(scan=50):
+    """The query kernels run under a register cap (``broadphase._QUERY_REGISTERS``), and the rounding of a distance
+    depends on how the compiler builds each kernel: capped at 64 registers (Warp 1.17, CUDA 12.9, RTX 5090) the
+    kernels listed pairs within a float32 rounding of the radius unlike the uncapped ones, and so did a build at 72
+    whose decorator text alone differed (on the oversized path only). On the demo's 201 x 201 sheet folded into 2 and
+    4 layers exactly one radius apart, and laid one radius above a stretched grid whose primitives are all oversized,
+    all tilted, the shipped kernels must give the same pairs at the radius, and the same counts at each of the
+    ``2 * scan + 1`` float32 radii around it, as the same kernels built without a cap. CUDA only (the cap applies
+    there), with the ``QUERY_LANES`` kernels CUDA runs. Run it on each GPU the demo targets and after a Warp or CUDA
+    upgrade."""
+    import nedo_warp.broadphase as bp
+
+    if not wp.get_device().is_cuda:
+        return "skipped: the register cap applies to CUDA only"
+    radius = 0.018
+    rest, faces = grid_mesh(201, 201, 0.03, origin=(-3.0, 2.2, -3.0))
+    sheet = ClothModel(rest, faces)
+    rest_s, faces_s, stretched = _stretched_grid_under_sheet(radius)
+    scenes = (("2 layers", sheet, _tilted_layers(rest, 2, radius)),
+              ("4 layers", sheet, _tilted_layers(rest, 4, radius)),
+              ("stretched grid", ClothModel(rest_s, faces_s), stretched))
+    radii = [np.float32(radius)]
+    for _ in range(scan):
+        radii = [np.nextafter(radii[0], np.float32(0.0))] + radii + [np.nextafter(radii[-1], np.float32(1.0))]
+    results = []
+    for label, model, positions in scenes:
+        shipped = Broadphase(model, radius, rings=1)
+        uncapped = Broadphase(model, radius, rings=1)
+        # The same Python functions compiled again without the cap, each in a module of its own: the shipped module
+        # is left as the solver loads it.
+        uncapped.query_kernels = tuple(wp.kernel(k.func, module="unique") for k in bp._QUERY_KERNELS[bp.QUERY_LANES])
+        x = wp.array(positions, dtype=wp.vec3)
+        counts = []
+        for r in radii:
+            for b in (shipped, uncapped):
+                b.query_radius = float(r)
+                b.detect(x)
+            counts.append((shipped.pair_counts.numpy().tolist(), uncapped.pair_counts.numpy().tolist()))
+        differ = [(float(r), c) for r, c in zip(radii, counts) if c[0] != c[1]]
+        for b in (shipped, uncapped):
+            b.query_radius = radius
+            b.detect(x)
+            assert not b.summary()["incomplete"], (label, b.summary())
+        oversized = shipped.summary()["oversized"]
+        assert (min(oversized) > 0) == (label == "stretched grid"), (label, oversized)
+        keys = []
+        for b in (shipped, uncapped):
+            vt, ee = b.pairs()
+            keys.append((np.sort(vt[:, 0].astype(np.int64) * model.face_count + vt[:, 1]),
+                         np.sort(ee[:, 0].astype(np.int64) * model.edge_count + ee[:, 1])))
+        same = np.array_equal(keys[0][0], keys[1][0]) and np.array_equal(keys[0][1], keys[1][1])
+        crossing = (counts[-1][1][0] - counts[0][1][0], counts[-1][1][1] - counts[0][1][1])
+        assert not differ and same, (f"{label}: {len(differ)} of {len(radii)} radii differ (radius, [shipped, "
+                                     f"uncapped] VT/EE counts): {differ[:4]}; same pairs at the radius: {same}")
+        # The scan has something to decide: pairs cross the radii of the band.
+        assert crossing[0] > 0 and crossing[1] > 0, crossing
+        results.append(f"{label}: {len(radii)} radii equal, {crossing[0]} VT and {crossing[1]} EE pairs cross the "
+                       f"band, oversized {oversized}")
+    return results
+
+
 def _stacked_pair(origin, n=3, spacing=2.0 ** -6, gap=2.0 ** -7):
     """Two n x n grids ``gap`` apart, with float32-exact coordinates near ``origin``."""
     lower = grid_mesh(n, n, spacing, origin=origin)
