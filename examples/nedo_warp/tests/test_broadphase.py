@@ -16,11 +16,13 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..",
 
 import warp as wp  # noqa: E402
 
-from nedo_warp.broadphase import Broadphase  # noqa: E402
+from nedo_warp.broadphase import CELL_SCALE, Broadphase  # noqa: E402
 from nedo_warp.model import ClothModel, grid_mesh, merge_meshes  # noqa: E402
 
 TOLERANCE = 1.0e-6
-"""Pairs whose float64 distance is within this of the radius may be classified either way."""
+"""Pairs whose float64 distance is within this of the radius may be classified either way: the float32 kernels
+decide those by their rounding, which depends on the compiler, and the solver needs nothing of them (see
+``test_contract_at_the_radius``)."""
 
 LIMIT = 1.0e4
 """Primitives with a coordinate above this magnitude (or not finite) take no part."""
@@ -372,10 +374,10 @@ def test_stretched_primitives():
     assert oversized[0] >= 6 and oversized[1] >= 6, oversized
     check_against_reference(broadphase, pulled, label="stretched")
     # The cells keep their rest size: the far vertex did not enlarge them.
-    assert broadphase.cell_size < 0.05
+    assert broadphase.cell_size < 0.05 * CELL_SCALE
     # The same with a long primitive that still fits the grid (spans max_span cells).
     pulled2 = positions.copy()
-    pulled2[7 * 20 + 9] += np.array([0.0, 0.05, 0.03], dtype=np.float32)
+    pulled2[7 * 20 + 9] += np.array([0.0, 0.05, 0.03], dtype=np.float32) * CELL_SCALE
     broadphase.detect(wp.array(pulled2, dtype=wp.vec3))
     check_against_reference(broadphase, pulled2, label="stretched (grid)")
     return oversized
@@ -613,96 +615,103 @@ def test_exact_threshold():
     return counts
 
 
-def _tilt(x):
-    """Points turned by (0.3, 0.7, 1.1) rad about x, y and z and moved off the origin, in float32."""
+def _placed(x, turned=True):
+    """Points turned by (0.3, 0.7, 1.1) rad about x, y and z (unless not ``turned``) and moved to demo-like
+    coordinates (up to about 4 m from the origin), in float32: every distance is then rounded as in the demo."""
     (cx, sx), (cy, sy), (cz, sz) = ((np.cos(a), np.sin(a)) for a in (0.3, 0.7, 1.1))
     rotation = (np.array([[1, 0, 0], [0, cx, -sx], [0, sx, cx]]) @ np.array([[cy, 0, sy], [0, 1, 0], [-sy, 0, cy]])
-                @ np.array([[cz, -sz, 0], [sz, cz, 0], [0, 0, 1]]))
-    return (np.asarray(x, dtype=np.float64) @ rotation.T + np.array([0.123, 1.0, -0.37])).astype(np.float32)
+                @ np.array([[cz, -sz, 0], [sz, cz, 0], [0, 0, 1]])) if turned else np.eye(3)
+    return (np.asarray(x, dtype=np.float64) @ rotation.T + np.array([2.6, 2.2, -2.7])).astype(np.float32)
 
 
-def _tilted_layers(rest, layers, gap):
-    """The sheet ``rest`` (flat in y) folded into ``layers`` parallel layers ``gap`` apart, as an accordion with its
-    creases, then tilted (:func:`_tilt`): every distance across the layers is rounded in float32, and a great many
-    pairs lie within a few roundings of ``gap``. Every primitive stays in the grid."""
-    x = np.asarray(rest, dtype=np.float64)
-    u = x[:, 0] - x[:, 0].min()
-    width = (u.max() + 1.0e-9) / layers
-    k = np.minimum((u // width).astype(int), layers - 1)
-    s = u - k * width
-    return _tilt(np.stack([np.where(k % 2 == 0, s, width - s) - 0.5 * width, k * gap, x[:, 2]], axis=1))
+def _wedge_scenes(radius, n=41, spacing=0.03, span=4.0e-4):
+    """Scenes whose pair distances run continuously through the radius, at the demo's spacing and coordinates.
+
+    A sheet of ``n`` x ``n`` vertices lies over a second layer, shifted sideways off its vertices and tilted so that
+    the gap between them goes from ``radius - span / 2`` to ``radius + span / 2`` across the sheet: thousands of VT
+    and EE pairs lie within a few hundred micrometres of the radius, on both sides, at every distance. The second
+    layer is the same sheet ("two layers", every primitive in the grid) or a grid stretched to 8 x ``CELL_SCALE``
+    times its rest spacing ("stretched under a layer", every one of its primitives on the oversized list). Both are
+    then turned and moved (:func:`_placed`). The two layers are also only moved ("two layers, axis-aligned"): their
+    gaps then run along y, where a box test that falls short of the radius would lose pairs. Yields
+    ``(label, rest, faces, positions)``; the models are built on the rest grids, so the cells keep the demo's size.
+    """
+    half = 0.5 * (n - 1) * spacing
+    sheet, faces = grid_mesh(n, n, spacing, origin=(-half, 0.0, -half))
+    top = sheet.astype(np.float64) + np.array([0.37 * spacing, 0.0, 0.61 * spacing])
+    # Along x the gap climbs by span over the sheet, along z by one row's share of it: no two vertices at one gap.
+    top[:, 1] = radius + span * (top[:, 0] + top[:, 2] / n) / (2.0 * half)
+    m = 9
+    grid, grid_faces = grid_mesh(m, m, spacing, origin=(-0.5 * (m - 1) * spacing, 0.0, -0.5 * (m - 1) * spacing))
+    for label, (below, below_faces), stretch, turned in (
+            ("two layers", (sheet, faces), 1.0, True),
+            ("two layers, axis-aligned", (sheet, faces), 1.0, False),
+            ("stretched under a layer", (grid, grid_faces), 8.0 * CELL_SCALE, True)):
+        rest, all_faces = merge_meshes(((below, below_faces), (sheet, faces)))
+        x = np.concatenate((below.astype(np.float64) * stretch, top))
+        yield label, rest, all_faces, _placed(x, turned)
 
 
-def _stretched_grid_under_sheet(gap, spacing=0.03):
-    """A 30 x 30 grid stretched to 8 times its rest spacing, every face and edge on the oversized list, and the
-    201 x 201 sheet laid parallel ``gap`` above it, tilted (:func:`_tilt`): the sheet's vertices and edges meet the
-    stretched faces and edges on the oversized path. Returns the rest mesh and the positions."""
-    grid = grid_mesh(30, 30, spacing)
-    sheet = grid_mesh(201, 201, spacing, origin=(0.0, 1.0, 0.0))
-    rest, faces = merge_meshes([grid, sheet])
-    below = grid[0].astype(np.float64) * 8.0
-    above = sheet[0].astype(np.float64) + np.array([0.011, gap - 1.0, 0.007])
-    return rest, faces, _tilt(np.concatenate([below, above]) - np.array([3.0, 0.0, 3.0]))
+def test_contract_at_the_radius(band=TOLERANCE):
+    """What the solver needs of the pair lists, on any GPU and compiler: every pair whose float64 distance is below
+    ``radius - band`` is listed, no pair at ``radius + band`` or farther is, and each listed pair once.
 
+    Why a band, and why this one. A vertex moves at most the ball radius ``gamma * radius / 2`` from where it was at
+    the last search, so two primitives that were not listed (at least ``radius`` apart) stay at least
+    ``(1 - gamma) * radius`` apart until the next search: 2.7 mm in the demo (radius 18 mm, gamma 0.85), more than
+    its contact radius (2 mm). A pair within 0.7 mm of the radius can therefore carry no contact force before the
+    next search, and cannot meet; listed, it can only shorten a step, never let one cross. Whether the float32 kernels
+    list a pair within a few roundings of the radius depends on how the compiler builds them (register cap, the
+    order of a sum, the target GPU): on an RTX 5090 such pairs lay within 14 nm of 18 mm. ``band`` (1 micrometre,
+    the tolerance of every other test here) is far above that rounding and far below the 0.7 mm that would matter.
+    The demo keeps its contact radius at or below ``(1 - gamma) * radius`` (``Cloth._attach``), and from
+    ``--resolution 271`` up it is equal to it: there a pair missed inside the band could come at most the band
+    (1 micrometre) inside the contact radius before the next search, a load of at most stiffness x band^2 / contact
+    radius (5e-7 N at ``--resolution 271`` with the solver's stiffness of 1000 N/m).
 
-def test_register_cap_at_the_radius(scan=50):
-    """The query kernels run under a register cap (``broadphase._QUERY_REGISTERS``), and the rounding of a distance
-    depends on how the compiler builds each kernel: capped at 64 registers (Warp 1.17, CUDA 12.9, RTX 5090) the
-    kernels listed pairs within a float32 rounding of the radius unlike the uncapped ones, and so did a build at 72
-    whose decorator text alone differed (on the oversized path only). On the demo's 201 x 201 sheet folded into 2 and
-    4 layers exactly one radius apart, and laid one radius above a stretched grid whose primitives are all oversized,
-    all tilted, the shipped kernels must give the same pairs at the radius, and the same counts at each of the
-    ``2 * scan + 1`` float32 radii around it, as the same kernels built without a cap. CUDA only (the cap applies
-    there), with the ``QUERY_LANES`` kernels CUDA runs. Run it on each GPU the demo targets and after a Warp or CUDA
-    upgrade."""
-    import nedo_warp.broadphase as bp
-
-    if not wp.get_device().is_cuda:
-        return "skipped: the register cap applies to CUDA only"
+    Checked on three scenes whose distances run continuously through the radius (:func:`_wedge_scenes`), one through
+    the oversized list and one with its gaps along an axis, with the device's own kernels: the set against the
+    float64 brute force up to ``band``; that both sides of the band hold pairs (the scene decides something); and the
+    lists sized exactly to the counts, then one entry short (the counts stay exact, the flag rises, the stored pairs
+    are true pairs, none twice).
+    """
     radius = 0.018
-    rest, faces = grid_mesh(201, 201, 0.03, origin=(-3.0, 2.2, -3.0))
-    sheet = ClothModel(rest, faces)
-    rest_s, faces_s, stretched = _stretched_grid_under_sheet(radius)
-    scenes = (("2 layers", sheet, _tilted_layers(rest, 2, radius)),
-              ("4 layers", sheet, _tilted_layers(rest, 4, radius)),
-              ("stretched grid", ClothModel(rest_s, faces_s), stretched))
-    radii = [np.float32(radius)]
-    for _ in range(scan):
-        radii = [np.nextafter(radii[0], np.float32(0.0))] + radii + [np.nextafter(radii[-1], np.float32(1.0))]
     results = []
-    for label, model, positions in scenes:
-        shipped = Broadphase(model, radius, rings=1)
-        uncapped = Broadphase(model, radius, rings=1)
-        # The same Python functions compiled again without the cap, each in a module of its own: the shipped module
-        # is left as the solver loads it.
-        uncapped.query_kernels = tuple(wp.kernel(k.func, module="unique") for k in bp._QUERY_KERNELS[bp.QUERY_LANES])
-        x = wp.array(positions, dtype=wp.vec3)
-        counts = []
-        for r in radii:
-            for b in (shipped, uncapped):
-                b.query_radius = float(r)
-                b.detect(x)
-            counts.append((shipped.pair_counts.numpy().tolist(), uncapped.pair_counts.numpy().tolist()))
-        differ = [(float(r), c) for r, c in zip(radii, counts) if c[0] != c[1]]
-        for b in (shipped, uncapped):
-            b.query_radius = radius
-            b.detect(x)
-            assert not b.summary()["incomplete"], (label, b.summary())
-        oversized = shipped.summary()["oversized"]
-        assert (min(oversized) > 0) == (label == "stretched grid"), (label, oversized)
-        keys = []
-        for b in (shipped, uncapped):
-            vt, ee = b.pairs()
-            keys.append((np.sort(vt[:, 0].astype(np.int64) * model.face_count + vt[:, 1]),
-                         np.sort(ee[:, 0].astype(np.int64) * model.edge_count + ee[:, 1])))
-        same = np.array_equal(keys[0][0], keys[1][0]) and np.array_equal(keys[0][1], keys[1][1])
-        crossing = (counts[-1][1][0] - counts[0][1][0], counts[-1][1][1] - counts[0][1][1])
-        assert not differ and same, (f"{label}: {len(differ)} of {len(radii)} radii differ (radius, [shipped, "
-                                     f"uncapped] VT/EE counts): {differ[:4]}; same pairs at the radius: {same}")
-        # The scan has something to decide: pairs cross the radii of the band.
-        assert crossing[0] > 0 and crossing[1] > 0, crossing
-        results.append(f"{label}: {len(radii)} radii equal, {crossing[0]} VT and {crossing[1]} EE pairs cross the "
-                       f"band, oversized {oversized}")
+    for label, rest, faces, positions in _wedge_scenes(radius):
+        model, broadphase = make(rest, faces, radius, rings=1)
+        x = wp.array(positions, dtype=wp.vec3, device=model.device)
+        broadphase.detect(x)
+        reference = reference_pairs(positions, model.faces, model.edges, radius, 1, broadphase.edge_epsilon,
+                                    band=1.0e-3)
+        counts = check_against_reference(broadphase, positions, label=label, tolerance=band, reference=reference)
+        oversized = broadphase.summary()["oversized"]
+        assert (min(oversized) > 0) == label.startswith("stretched"), (label, oversized)
+        # Both sides of the band are populated, at every scale down to a few bands.
+        for kind, ref in (("VT", reference[0]), ("EE", reference[1])):
+            distance = np.array(list(ref.values()))
+            for width in (3.0, 30.0, 300.0):
+                inside = int(np.sum((distance < radius - band) & (distance >= radius - width * band)))
+                outside = int(np.sum((distance >= radius + band) & (distance < radius + width * band)))
+                assert inside > 0 and outside > 0, (label, kind, width, inside, outside)
+        # Lists exactly full, then one entry short (VT, EE, both).
+        full = broadphase.summary()
+        all_vt, all_ee = (set(map(tuple, a.tolist())) for a in broadphase.pairs())
+        for short_vt, short_ee in ((0, 0), (1, 0), (0, 1), (1, 1)):
+            sized = Broadphase(model, radius, rings=1, vt_capacity=full["vt"] - short_vt,
+                               ee_capacity=full["ee"] - short_ee, entry_capacity=broadphase.entry_capacity)
+            sized.detect(x)
+            s = sized.summary()
+            assert (s["vt"], s["ee"]) == (full["vt"], full["ee"]), (label, short_vt, short_ee, s, full)
+            assert s["incomplete"] == bool(short_vt or short_ee), (label, short_vt, short_ee, s)
+            vt, ee = sized.pairs()
+            assert len(vt) == full["vt"] - short_vt and len(ee) == full["ee"] - short_ee
+            vt_set, ee_set = set(map(tuple, vt.tolist())), set(map(tuple, ee.tolist()))
+            assert len(vt_set) == len(vt) and len(ee_set) == len(ee), (label, "pairs listed twice")
+            assert vt_set <= all_vt and ee_set <= all_ee, (label, "stored pairs that are not pairs")
+        distance = np.concatenate([np.array(list(r.values())) for r in reference])
+        near = int(np.sum(np.abs(distance - radius) < band))
+        results.append(f"{label}: {counts[0]} VT and {counts[1]} EE pairs, {near} within the band, "
+                       f"oversized {oversized}")
     return results
 
 
@@ -814,11 +823,13 @@ def test_high_valence_fan():
 
 
 def test_all_primitives_oversized():
-    """A folded sheet stretched 12x in its plane: every primitive spans more than max_span cells and goes to the
-    oversized lists. Exact; with a short oversized list the drop is counted and the flag raised."""
+    """A folded sheet stretched 12 x ``CELL_SCALE`` times in its plane: every primitive spans more than max_span
+    cells and goes to the oversized lists. Exact; with a short oversized list the drop is counted and the flag
+    raised."""
     positions, faces = folded(14, 0.005)
     rest, _ = grid_mesh(14, 14, SPACING)
-    stretched = (positions.astype(np.float64) * np.array([12.0, 1.0, 12.0])).astype(np.float32)
+    stretch = 12.0 * CELL_SCALE
+    stretched = (positions.astype(np.float64) * np.array([stretch, 1.0, stretch])).astype(np.float32)
     model, broadphase = make(rest, faces, 0.018)
     broadphase.detect(wp.array(stretched, dtype=wp.vec3))
     over_faces, over_edges = broadphase.summary()["oversized"]

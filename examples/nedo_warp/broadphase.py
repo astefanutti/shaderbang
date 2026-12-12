@@ -30,6 +30,12 @@ The pair set is exactly:
   an endpoint of ``e2``.
 - A primitive with a non-finite coordinate, or one above ``1e4`` in magnitude, takes no part.
 
+The distances are float32 values compared with the radius. A pair within a few float32 roundings of the radius
+(about 14 nm at 18 mm) is listed or not by how the compiler rounded its distance, which can change with the GPU, the
+compiler and any edit of the query kernels. The solver needs nothing material of those pairs:
+``tests/test_broadphase.py::test_contract_at_the_radius`` says why, and checks the search up to a band of
+1 micrometre around the radius on the device it runs on.
+
 Method, all in Warp kernels with fixed launch dimensions (the whole :meth:`Broadphase.detect` can be captured in a
 CUDA graph):
 
@@ -75,13 +81,11 @@ longest ones, so sharing them out is what makes the search fast. The CPU device 
 
 _QUERY_REGISTERS = 72
 """Registers per thread of the query kernels (the EE query takes 94 without a cap, none spilled at 72): with short
-per-thread lists, more resident threads pay. Not 64, although faster: under that cap the compiler (Warp 1.17, CUDA
-12.9) rounds the distance of some pairs differently, and pairs within a float32 rounding of the query radius were
-listed or not unlike with the uncapped kernels. At 72 the ``QUERY_LANES`` kernels compare every distance with the
-radius as without a cap on an RTX 5090 (the 1-thread kernels do not, on the oversized list: CUDA does not use them).
-How the compiler rounds also changes with any edit of these kernels, even of their decorator:
-``tests/test_broadphase.py::test_register_cap_at_the_radius`` checks it on the GPU it runs on (run it on each GPU the
-demo targets, after a Warp or CUDA upgrade, and after any change to the query kernels)."""
+per-thread lists, more resident threads pay. 64 makes one search 0.95 times as long on recorded demo positions, but
+the demo's contact frames only 1.3 to 2 % shorter at equal search counts (the heap's not at all). A cap, like any
+edit of these kernels, can change how the compiler rounds a distance, and so whether a pair within a few float32
+roundings of the radius is listed: the solver needs nothing material of those pairs
+(``tests/test_broadphase.py::test_contract_at_the_radius``)."""
 
 COORDINATE_LIMIT = wp.constant(1.0e4)
 """Primitives with a coordinate above this magnitude (or not finite) take no part in the detection."""
@@ -101,6 +105,13 @@ _COUNT_LIMIT = wp.constant(COUNT_LIMIT)
 
 _MIN_CELL = 2.0 * 1.0e4 / float(1 << 30)
 """Smallest cell edge [m]: the cell coordinates of points within the coordinate limit must fit in int32."""
+
+CELL_SCALE = 1.6
+"""Default cell edge over ``max(2 * (query_radius + 1e-6), longest rest edge)``. Larger cells mean fewer grid entries
+(a primitive overlaps fewer cells) and fewer cells per query, but longer candidate lists, which the query threads
+share. One search of the 201 x 201 demo on recorded pull, sphere and heap positions took 0.82 times as long at 1.6 or
+1.8 as at 1 (0.85 at 1.4, 0.83 at 2); 0.87 in a stuck heap; 0.79 at 401 x 401. In that heap squeezed to 70 % and
+50 % of its size (1 to 5.6 million pairs) the scale makes no difference (0.99 at 1.6, 1.01 at 1.8, 1.02 at 2)."""
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -715,7 +726,7 @@ class Broadphase:
         pair_layers: number of extra cloth layers the default capacities are sized for. The 401 x 401 sheet folded in
             two (halves 5 mm apart, radius 18 mm) needs 1.09.
         cell_size: edge of the grid cells [m], finite and at least about 1.9e-5 (cell coordinates must fit in int32).
-            Default: ``max(2 * (query_radius + 1e-6), longest rest edge)``.
+            Default: ``CELL_SCALE * max(2 * (query_radius + 1e-6), longest rest edge)``.
         table_size: number of hash buckets per primitive kind, a power of two (at least 1). Default: the next power of
             two of the larger of the face and edge counts.
         entry_capacity: total number of (cell, primitive) entries of faces and edges together. Default
@@ -757,7 +768,8 @@ class Broadphase:
 
         rest = model.rest.astype(np.float64)
         edge_length = np.linalg.norm(rest[model.edges[:, 1]] - rest[model.edges[:, 0]], axis=1)
-        self.cell_size = float(cell_size) if cell_size is not None else max(2.0 * self.pad, float(edge_length.max()))
+        self.cell_size = (float(cell_size) if cell_size is not None
+                          else CELL_SCALE * max(2.0 * self.pad, float(edge_length.max())))
         if not (math.isfinite(self.cell_size) and self.cell_size >= _MIN_CELL):
             # A negative cell reverses the cell ranges (nothing would be inserted); a tiny one overflows int32.
             raise ValueError(f"cell_size must be finite and at least {_MIN_CELL:.3g} m")
@@ -780,14 +792,11 @@ class Broadphase:
         for name in ("vt_capacity", "ee_capacity", "entry_capacity", "oversized_capacity"):
             if not 0 <= getattr(self, name) < COUNT_LIMIT:
                 raise ValueError(f"{name} must be in [0, {COUNT_LIMIT})")
-        # Threads per query: QUERY_LANES on a CUDA device, 1 on the CPU (where a thread per lane only adds work). The
-        # 1-thread kernels are not used on CUDA: built there under the register cap, they round the distance of a
-        # vertex to an oversized face unlike the 16-thread ones, and pairs within a float32 rounding of the radius
-        # would differ.
+        # Threads per query: QUERY_LANES on a CUDA device, 1 on the CPU (where a thread per lane only adds work).
         self.query_lanes = QUERY_LANES if wp.get_device(self.device).is_cuda else 1
         if self.query_lanes * max(model.vertex_count, model.edge_count) >= 1 << 31:
             raise ValueError("too many query threads for int32 thread indices")
-        # The VT and EE kernels `detect` launches (a test swaps in builds without the register cap).
+        # The VT and EE kernels `detect` launches.
         self.query_kernels = _QUERY_KERNELS[self.query_lanes]
 
         d = self.device
