@@ -52,12 +52,12 @@ def np_contact(distance, radius, stiffness):
 
 
 def np_body_contact(distance, radius, stiffness):
-    """`np_contact` outside a body; inside it the load goes on along its tangent, ``k r (1 - 2 d / r)``."""
+    """`np_contact` outside a body; inside it the load stays at its value on the surface, ``k r``."""
     value, load = np_contact(distance, radius, stiffness)
     inside = np.asarray(distance) < 0.0
     top = stiffness * radius
-    return (np.where(inside, top * radius / 3.0 - top * distance * (1.0 - distance / radius), value),
-            np.where(inside, top * (1.0 - 2.0 * distance / radius), load))
+    return (np.where(inside, top * radius / 3.0 - top * distance, value),
+            np.where(inside, top, load))
 
 
 def np_psi(s, eps):
@@ -716,15 +716,15 @@ def test_collider_contact_friction():
     want = -load * up + sph["friction"] * load * slope * tangent / s
     check("sphere centre", np.linalg.norm(got[0] - want) / np.linalg.norm(want), 1e-5)
 
-    # Inside a body the load goes on along its tangent: 9 cm under a half-space it is 182 N (the cubic law of
-    # the contact band would give 4232 N), and the energy is that of a spring of stiffness 2 k from there.
+    # Inside a body the load stays at its value on the surface: 9 cm under a half-space it is 2 N (the cubic law
+    # of the contact band would give 4232 N), and the energy grows linearly from there.
     flat = dict(kind=1, point=(0.0, 0.0, 0.0), normal=(0.0, 1.0, 0.0), radius=0.0, linear=(0.0, 0.0, 0.0),
                 angular=(0.0, 0.0, 0.0), growth=0.0, contact_radius=0.002, stiffness=1000.0, friction=0.0)
     xd = np.array([[0.3, -0.09, -0.2], [0.3, 0.0, -0.2], [0.3, 0.001, -0.2]])
     got, terms = run_vertex_gradient(xd, xd, xd, np.zeros(3), 0.0, make_colliders([flat])[1], 1)
-    loads = np.array([182.0, 2.0, 0.5])
-    check("load inside a body", np.abs(got - np.outer(-loads, [0.0, 1.0, 0.0])).max() / 182.0, 1e-5)
-    inside = 2.0 * 0.002 / 3.0 + 2.0 * 0.09 * (1.0 + 0.09 / 0.002)
+    loads = np.array([2.0, 2.0, 0.5])
+    check("load inside a body", np.abs(got - np.outer(-loads, [0.0, 1.0, 0.0])).max() / 2.0, 1e-5)
+    inside = 2.0 * 0.002 / 3.0 + 2.0 * 0.09
     check("energy inside a body", relative(terms["body_contact"], inside + 2.0 * 0.002 / 3.0 + 1000.0 * 0.001 ** 3 / 0.006),
           1e-5)
     return f"{err}; {active.sum()} vertices with friction, friction forces {regimes.min():.1e}..{regimes.max():.1e} N"
@@ -1780,6 +1780,8 @@ def test_cylinder_contact_friction():
     contact, work, frozen = np_body_terms(cols, x, current, EPSILON)
     exact = fd_separable(lambda y: np_body_contact_only(cols, y), x, 1e-9)
     lagged = fd_separable(lambda y: np_frozen_body_friction(frozen, y, current, EPSILON), x, 1e-9)
+    # The worst vertex is one 0.99 r out (5e-4 N), where float32 rounds r - d: 2.1e-3 of its own force. The floor
+    # of vertex_errors, 1e-5 of the largest force (k r and its friction, inside the body), brings that to 1.9e-3.
     err = check("contact + friction", vertex_errors(got, exact + lagged), 2e-3)
     check("body contact energy", relative(terms["body_contact"], contact.sum()), 1e-4)
     check("body friction energy", relative(terms["body_friction"], work.sum()), 1e-3)

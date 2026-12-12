@@ -9,7 +9,7 @@
 # infinite cylinder) evaluated at the iterate
 # instead of contact planes frozen for the step, one contact radius, stiffness
 # and friction per collider, a body's penalty continued inside the body with
-# the stiffness it has at the surface, per-vertex attachment springs, pair lists read up
+# the load it has at the surface, per-vertex attachment springs, pair lists read up
 # to a device count (launch over the capacity), no bounding-sphere pre-cull of
 # the pairs, VT and EE separations (and the choice of the closest triangle
 # feature) formed from difference vectors instead of absolute closest points
@@ -31,7 +31,7 @@ A gradient evaluation is four launches on one stream: ``vertex_gradient`` writes
 ``elasticity_gradient``, ``contact_vt_gradient`` and ``contact_ee_gradient`` add to it with atomics.
 
 Contact law (both bodies and cloth): ``E = k p^3 / (3 r)`` with ``p = max(r - d, 0)``; the load is
-``k p^2 / r``. Inside a body (``d < 0``) the load goes on along its tangent, ``k r (1 - 2 d / r)``: see
+``k p^2 / r``. Inside a body (``d < 0``) the load stays at its value on the surface, ``k r``: see
 `body_potential`. Friction is the smoothed Coulomb law of the release: the load, the normal and the
 barycentric weights are taken at the iterate and held constant in the friction gradient, which is the
 semi-implicit (lagged) friction gradient of the release, not the gradient of a potential.
@@ -125,29 +125,47 @@ def contact_potential(distance: float, radius: float, stiffness: float):
 
 @wp.func
 def body_potential(distance: float, radius: float, stiffness: float):
-    """`contact_potential` outside a body; inside it (``distance < 0``) the stiffness stops growing: the load
-    goes on as ``k r (1 - 2 d / r)``, a spring of the stiffness ``2 k`` that the penalty has at the surface.
+    """`contact_potential` outside a body; inside it (``distance < 0``) the load stays at its value on the
+    surface, ``k r``, and the energy grows linearly. Value and load are continuous at the surface; the load's
+    slope is not (``-2 k`` outside, 0 inside). The friction inside a body, ``mu`` times the load, stays at
+    ``mu k r`` with it.
 
-    The cubic law gives a vertex 9 cm inside a body a load of 4000 N at the default stiffness. No step of the
-    cloth takes a vertex there, only a body that moves over it, and the vertex leaves by the predictor's hops,
-    not by that load. But the network has one scale for the whole cloth (the RMS of the gradient, and three
-    step scales), and a handful of such loads set it: 20 where 0.01 to 0.5 is usual, and half of the deepest
-    vertices then get updates that point into the body. Measured in the cloth application at 201 x 201
-    vertices: with the cubic law, folds that a sphere had run over stayed hooked into each other inside it
-    for good in 2 runs of 7, with this law in 1 of 6; restarted from one such state, 16 vertices up to 88 mm
-    inside, they all came out in 8 runs of 10 with this law (in 7 to 48 frames) and in none of 6 with the
-    cubic one. The scale decides the first frames: once the step scales have fallen, what holds such folds
-    is the truncation of the cloth against itself (fractions near 0 between layers pressed together), and
-    the load has little say. A constant load inside (the folds came out in 2 runs of 3) and an RMS clipped
-    at ten times itself (the folds stay: the cloth at rest then sets the step scales) do no better. Cloth
-    pinched under a body at the ground was 55 mm deep in it against 40 on average, over six runs each (28 to
-    85 and 31 to 60 mm): too few to tell the two laws apart there.
+    The release's cubic law gives a vertex 9 cm inside a body a load of 4000 N at the default stiffness. No
+    step of the cloth takes a vertex there, only a body that moves over it, and the vertex leaves by the
+    predictor's hops, not by that load. But the network has one scale for the whole cloth (the RMS of the
+    gradient, and three step scales), and a handful of such loads set it: 20 where 0.01 to 0.5 is usual,
+    and half of the deepest vertices then get updates that point into the body. The law that replaced it
+    went on along the load's tangent, ``k r (1 - 2 d / r)`` (182 N at 9 cm). Measured in the cloth
+    application at 201 x 201 vertices: with the cubic law, folds that a sphere had run over stayed hooked
+    into each other inside it for good in 2 runs of 7, with the tangent law in 1 of 6; restarted from one
+    such state, 16 vertices up to 88 mm inside, they all came out in 8 runs of 10 with the tangent law (in
+    7 to 48 frames) and in none of 6 with the cubic one. The scale decides the first frames: once the step
+    scales have fallen, what holds such folds is the truncation of the cloth against itself (fractions near
+    0 between layers pressed together), and the load has little say. A constant load inside (the folds came
+    out in 2 runs of 3) and an RMS clipped at ten times itself (the folds stay: the cloth at rest then sets
+    the step scales) did no better there. Cloth pinched under a body at the ground was 55 mm deep in it
+    against 40 on average, over six runs each (28 to 85 and 31 to 60 mm): too few to tell the cubic and the
+    tangent law apart there.
+
+    The constant load is better where the sphere is rolled at its speed limit into the heap of the fallen
+    cloth (from two saved heaps, 60 runs per law in two interleaved batches; under either law every roll
+    runs up to the sphere's room, 89 mm, into the heap). With the tangent law 35 runs ended with edges at 2
+    to 9 times their length, 29 of them with cloth left inside the sphere; with this law 11 (at most 4.6
+    times), and 11 with cloth inside. It takes both halves: the tangent load with its friction held at
+    ``mu k r`` left 28 runs of 60 stretched, this load with the friction of the tangent law 47 (48 with
+    cloth inside). The RMS is not the route: the tangent law with the RMS that this law gives (0.7 instead
+    of 2.3, median in the roll) left 33 of 60 stretched, this law with the RMS of the tangent law (1.9
+    instead of 0.4) 8. The cost: cloth that a moving sphere runs over goes deeper into it (at most 18.5 mm
+    against 10.9, median of 36 runs, the sphere driven 1.4 m through the cloth draped on it); it is out the
+    frame after the sphere stops. Cloth caught in a sphere that stands still stays caught under either law
+    (60 frames at rest from saved states: 26 runs of 32 with this law, 22 of 24 with the tangent law).
+    Taking the sphere away freed 21 runs of 24; switching off the cloth's contact with itself freed all 24,
+    the cloth then passing through itself.
     """
     if distance >= 0.0:
         return contact_potential(distance, radius, stiffness)
     top = stiffness * radius
-    load = top * (1.0 - 2.0 * distance / radius)
-    return top * radius / 3.0 - top * distance * (1.0 - distance / radius), load
+    return top * radius / 3.0 - top * distance, top
 
 
 @wp.func
