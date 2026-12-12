@@ -1,6 +1,6 @@
 """Tests of the pointers of the cloth demo (examples/cloth_nedo.py) on locked anchors: a press that does not move
 leaves a locked anchor where it is, a drag of it starts from where it is, and a press picks only what is in
-front of the camera.
+front of the camera; and a grab of cloth lying on the ground lifts it.
 
 Run from anywhere (the repository's shaderbang package needs its library built, or an installed shaderbang)::
 
@@ -10,10 +10,10 @@ The cloth is simulated (`Cloth.init_headless`, 200 cells), and the demo's own Mo
 handlers run in the demo's frame order, with the pointer's ray of tools/cloth_headless.py. Runs of the
 simulation do not repeat exactly, so the tests check what does not depend on the order the solver runs in:
 which vertices are held and where they are while held, and the targets the pointers give the solver; how far
-a dragged particle trails its pointer is compared with a grab's in the same run. Every test starts from one
-scene, made once (see _scene): the cloth settled on the sphere, then a patch of it pulled up beside the sphere
-and locked there (Ctrl + release), with the cloth hanging from it and the patch out of the shape it had when it
-was grabbed.
+a dragged particle trails its pointer is compared with a grab's in the same run. Every test but the last starts
+from one scene, made once (see _scene): the cloth settled on the sphere, then a patch of it pulled up beside the
+sphere and locked there (Ctrl + release), with the cloth hanging from it and the patch out of the shape it had
+when it was grabbed. The last one lets the cloth fall flat on the ground, the sphere out of its way.
 """
 
 import math
@@ -682,6 +682,74 @@ def test_presses_pick_only_in_front_of_the_camera():
         f"vertex {around[1].id} at {around[1].depth:.3f} m; between at {between[0]}: refused; " + "; ".join(picks))
 
 
+def test_a_grab_on_the_ground_lifts_the_cloth():
+    """Cloth lying flat on the ground, grabbed with a finger and then with the mouse, the pointer moved 200 px
+    straight up the screen (10 px a frame) and held there: at every frame the target is the point of the
+    pointer's ray at the depth where the press hit the cloth, as in examples/cloth.py, so it rises with the
+    pointer instead of following the ground away from the camera (exact to 0.01 mm), and the patch leaves the
+    ground with it: 30 frames after the pointer stopped, its lowest vertex is less than 5 cm under the target.
+    The cloth has fallen there from its rest shape, the sphere out of its way, and is put back with the solver's
+    history cleared (ClothDriver.reset) a frame before each press."""
+    cloth = C.cloth
+    away = wp.vec3(0.0, 1.5, -8.0)  # the sphere, behind the cloth
+    _restore(locked=False)
+    C.sphere = C.Sphere(center=away, radius=0.5)
+    cloth.reset()
+    flat = _frames(150)
+    point = flat[np.argmin(np.linalg.norm(flat[:, [0, 2]] - [-0.3, 1.5], axis=1))]
+    numbers = []
+    for pointer in ("finger", "mouse"):
+        _restore(locked=False)
+        C.sphere = C.Sphere(center=away, radius=0.5)
+        cloth.hostPos.numpy()[:] = flat
+        cloth.driver.reset(flat)
+        wp.synchronize()
+        before = _frames()
+        assert before[:, 1].max() < 0.05, f"the cloth is not lying on the ground: up to {before[:, 1].max():.3f} m"
+        press = _screen(point)
+        if pointer == "finger":
+            _touch(0, *press)
+        else:
+            _press(*press)
+        _frames()
+        grab = C.touchscreen.slots[0].particle if pointer == "finger" else C.mouse.particle
+        assert grab is not None, f"the {pointer} grabbed nothing"
+        # Where the press took the cloth along its ray, read before the pointer moves: the face the ray hit or,
+        # when it passes between two faces (the press is on a vertex), the frontmost particle beside it.
+        depth = float(grab.depth)
+        ids = _patch(grab)
+        assert before[ids, 1].max() < 0.005, f"the patch is not on the ground: up to {before[ids, 1].max():.3f} m"
+        off, lows = [], []
+        for k in range(1, 51):
+            moved_to = (press[0], press[1] - 10.0 * min(k, 20))
+            if pointer == "finger":
+                _slide(0, *moved_to)
+            else:
+                _move(*moved_to)
+            after = _frames()
+            pull = _pull(grab)
+            origin, direction = _ray(moved_to)
+            want = origin + direction * depth
+            off.append(math.inf if pull is None else _mm(pull[0], want))
+            lows.append(float(after[ids, 1].min()))
+        if pointer == "finger":
+            _lift(0)
+        else:
+            _release()
+        _frames()
+        low = lows[-1]
+        lifted = next((k + 1 for k, h in enumerate(lows) if h > want[1] - 0.05), None)
+        last = (f"the last {pull[0][1]:.3f} m above the ground, {np.linalg.norm(pull[0] - before[grab.id]):.3f} m "
+                f"from where the press took the cloth" if pull is not None else "no pull at the end")
+        numbers.append(f"{pointer}: targets off by up to {max(off):.3f} mm (inf: no pull), {last} (the pointer's "
+                       f"ray at the press's depth: {want[1]:.3f} m above the ground); the patch's lowest vertex "
+                       + (f"first within 5 cm of that height at frame {lifted} (the pointer stops at frame 20)"
+                          if lifted else "never within 5 cm of that height")
+                       + f", at {low:.3f} m at the end")
+        assert max(off) < 0.01 and low > want[1] - 0.05, "; ".join(numbers)
+    NOTES["test_a_grab_on_the_ground_lifts_the_cloth"] = "; ".join(numbers)
+
+
 TESTS = [
     test_a_press_that_does_not_move_leaves_a_lock_where_it_is,
     test_clicks_do_not_drift,
@@ -692,6 +760,7 @@ TESTS = [
     test_the_sphere_pushes_a_pressed_lock,
     test_more_pointers_than_grabs,
     test_presses_pick_only_in_front_of_the_camera,
+    test_a_grab_on_the_ground_lifts_the_cloth,
 ]
 
 

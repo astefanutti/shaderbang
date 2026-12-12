@@ -185,10 +185,6 @@ sphereFloorGap = 0.02
 fingerRadius = 0.08
 maxGrabs = 8
 maxGrabMembers = 4096
-# Fabric grabbed on the ground (its particle within grabGroundBand of it) follows the pointer's ray along the
-# ground away from the camera, by at most grabGroundFollow a frame (see Cloth._pointer_target).
-grabGroundBand = 0.045
-grabGroundFollow = 0.243
 
 # The camera's near clipping plane [m] (Camera.init), where a pointer's ray starts (ray_from_screen): nothing
 # nearer the eye is drawn, nor picked. The depth buffer's 24 bits resolve about distance^2 / (nearPlane x 2^24),
@@ -726,14 +722,6 @@ class Cloth(Input):
             depth = -wp.dot(Ground.NORMAL, origin) / d
             if camera.pos[1] >= 0.0 and 0.5 < depth < particle.depth:
                 particle.depth = depth
-            elif (camera.pos[1] >= 0.0
-                  and depth > particle.depth > 0.5
-                  and pos[particle.id][1] <= grabGroundBand):
-                # Cloth held on the ground, pointer moving away: the rule above only brings the target nearer,
-                # so the target follows the ground under the pointer, by at most grabGroundFollow a frame
-                # (near the horizon the ground's depth grows without bound).
-                particle.depth = min(depth, particle.depth
-                                     + grabGroundFollow)
             elif (camera.pos[1] < 0.0
                   and wp.abs(pos[particle.id][1]) <= 2.0 * thickness
                   and depth > particle.depth):
