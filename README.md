@@ -229,6 +229,7 @@ The shader examples are copied from the [Shadertoy](https://www.shadertoy.com) w
 
 The cloth solver in [`examples/nedo_warp`](examples/nedo_warp) is a port to [NVIDIA Warp](https://github.com/NVIDIA/warp) of [NeDO: Neural Deformable Optimizer](https://zhoujingyu.com/nedo/), from its [reference implementation](https://github.com/zhojyu/nedo), parts of which are adapted from [Newton](https://github.com/newton-physics/newton) (Copyright (c) 2025-2026 The Newton Developers).
 Its network weights are converted from the checkpoint of the NeDO release (see [`examples/nedo_warp/weights/README.md`](examples/nedo_warp/weights/README.md)).
-The package and its weights are distributed under the [Apache License 2.0](examples/nedo_warp/LICENSE-APACHE-2.0).
+The package is distributed under the [Apache License 2.0](examples/nedo_warp/LICENSE-APACHE-2.0).
+The NeDO maintainers ask that the pretrained weights be treated as non-commercial / research-only.
 
 The scene of the cloth examples and their interaction are adapted from Matthias Müller's [Ten Minute Physics](https://matthias-research.github.io/pages/tenMinutePhysics/).

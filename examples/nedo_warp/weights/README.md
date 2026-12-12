@@ -4,7 +4,9 @@
 three step scales).
 
 - **Origin**: the checkpoint `checkpoints/2026-12-05.pt` of the official NeDO release,
-  https://github.com/zhojyu/nedo, distributed under the Apache License 2.0 (see `../LICENSE-APACHE-2.0`).
+  https://github.com/zhojyu/nedo. That repository is under the Apache License 2.0 (see `../LICENSE-APACHE-2.0`),
+  but its maintainers ask that the pretrained weights be treated as non-commercial / research-only, because
+  part of the training data derives from AMASS (https://github.com/zhojyu/nedo/issues/3).
 - **Change**: converted to the flat `NEDW` version 1 layout with `python -m nedo_warp.weights` (see
   `../weights.py`). The values are unchanged: the tensors are copied bit for bit, in the order of the
   PyTorch state dict. The two header fields (contact scale 1.0, initial step scale 1e-4) are written for
