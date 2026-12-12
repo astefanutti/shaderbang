@@ -25,8 +25,8 @@ and the logarithm of one step scale per world axis, shared by all vertices::
     log_scale = clamp(log_scale + 2 tanh(control / 2) - 1, -20, -2.3)
     update    = exp(log_scale) * direction        (zero for pinned vertices)
 
-Hidden states are float16 arrays of ``tile`` rows per thread block; the statistics of the layer norms, the
-pooled mean and the scale head are float32.
+Hidden states are float16 arrays of ``tile`` rows per thread block (on CUDA each row padded with 8 zeros, which
+gives the same values faster); the statistics of the layer norms, the pooled mean and the scale head are float32.
 """
 
 import numpy as np
@@ -35,6 +35,19 @@ import warp as wp
 WIDTH = 96
 PADDED = 16
 """Width of the feature and direction rows: 9 and 3 values padded to 16 half floats."""
+HIDDEN = 104
+"""Row of a hidden state and of a weight matrix on CUDA: 96 values and 8 zeros. Rows of 192 bytes put the rows
+of a shared tile on the same shared-memory banks, rows of 208 bytes do not; the products give the same bits."""
+CHUNK = 64
+"""Inner channels of the MLP per step of `expand`."""
+CHUNK_ROW = CHUNK + 8
+"""Row of a chunk's inner activations on CUDA (padded like `HIDDEN`)."""
+TERM_ROW = WIDTH + 1
+"""Row of the scale head's terms in shared memory: an odd number of floats keeps the rows off the same banks."""
+CHUNK_WEIGHTS = WIDTH + CHUNK
+"""Rows of a chunk's weights on CUDA: its columns of the first layer, then its rows of the second."""
+INNER = 4 * WIDTH + 8
+"""Row of the MLP's first bias on CUDA: a chunk's view of `CHUNK` + 8 columns stays inside it."""
 PART = 256
 """Vertices per part of the reductions: one atomic operation per part instead of one per vertex. The gradient's
 parts are thread blocks of this size, Warp's default: in Warp 1.17 a module launched with two block dimensions can
@@ -51,6 +64,9 @@ LAYER_NORM_EPS = 1.0e-5
 
 f16 = wp.float16
 Row = wp.types.vector(length=WIDTH, dtype=wp.float16)
+Half8 = wp.types.vector(length=8, dtype=wp.float16)
+"""Eight half floats, 16 bytes: the unit of the row loads and stores outside the matrix kernels."""
+Sum8 = wp.types.vector(length=8, dtype=float)
 
 
 def _row_view(a):
@@ -59,13 +75,17 @@ def _row_view(a):
 
 
 def _tiled_kernels(tile: int, block_dim: int):
-    """The four matrix-product kernels, for ``tile`` vertices per thread block of ``block_dim`` threads (at
-    least ``tile``), with the layer norms that follow the first three.
+    """The four matrix-product kernels for CUDA, for ``tile`` vertices per thread block of ``block_dim`` threads
+    (at least ``tile``), with the layer norms that follow the first three.
 
-    Weights are stored ``[in, out]``. Biases are stored already repeated on ``tile`` rows: they are loaded as
-    the initial value of the accumulating product ``tile_matmul(a, b, out)``, which adds ``a @ b`` to ``out``.
-    A layer norm takes the float16 rows the product left in shared memory, a thread per row for the mean and the
-    variance (in column order), and writes its rows with the block's threads side by side.
+    Rows of 96 values are padded to `HIDDEN`: the products run on views of the first 96 columns, and the padding
+    keeps the rows of a shared tile off the same memory banks. Weights are stored ``[in, out]`` with padded rows;
+    ``w3`` and ``w4`` are interleaved into one array of ``[160, HIDDEN]`` chunks, one load per chunk of the 384
+    inner channels. Features and directions keep their dense rows of `PADDED` (padding them was slower). A bias is
+    one row in shared memory, broadcast into the accumulator before the product ``tile_matmul(a, b, out)``, which
+    adds ``a @ b`` to ``out``. A layer norm takes the float16 rows the product left in shared memory, a thread per
+    row for the mean and the variance (in column order), and writes whole rows with the block's threads side by
+    side, padding included (as zeros).
     """
     TM = wp.constant(tile)
     BD = wp.constant(block_dim)
@@ -88,16 +108,25 @@ def _tiled_kernels(tile: int, block_dim: int):
     def encode(features: wp.array2d[f16], w1: wp.array2d[f16], b1: wp.array2d[f16], w2: wp.array2d[f16],
                b2: wp.array2d[f16], gamma: wp.array[float], beta: wp.array[float], hidden: wp.array2d[f16],
                normed: wp.array2d[f16]):
-        """``hidden`` = the input encoder's output, ``normed`` = its layer norm with ``gamma`` and ``beta``."""
+        """``hidden`` = the input encoder's output, ``normed`` = its layer norm with ``gamma`` and ``beta`` (rows
+        of 96: the neighbour mean reads them)."""
         i, lane = wp.tid()
-        f = wp.tile_load(features, shape=(TM, 16), offset=(i * TM, 0), storage="shared")
-        a = wp.tile_load(b1, shape=(TM, 96), storage="shared")
-        wa = wp.tile_load(w1, shape=(16, 96), storage="shared")
-        wp.tile_matmul(f, wa, a)
-        s = wp.tile_map(silu16, a)
-        h = wp.tile_load(b2, shape=(TM, 96), storage="shared")
-        wb = wp.tile_load(w2, shape=(96, 96), storage="shared")
-        wp.tile_matmul(s, wb, h)
+        f = wp.tile_load(features, shape=(TM, PADDED), offset=(i * TM, 0), storage="shared")
+        bias1 = wp.tile_load(b1, shape=(1, HIDDEN), storage="shared")
+        bias2 = wp.tile_load(b2, shape=(1, HIDDEN), storage="shared")
+        wa = wp.tile_load(w1, shape=(PADDED, HIDDEN), storage="shared")
+        a = wp.tile_empty(shape=(TM, HIDDEN), dtype=f16, storage="shared")
+        wp.tile_assign(a, wp.tile_broadcast(bias1, shape=(TM, HIDDEN)))
+        wp.tile_matmul(wp.tile_view(f, offset=(0, 0), shape=(TM, PADDED)),
+                       wp.tile_view(wa, offset=(0, 0), shape=(PADDED, WIDTH)),
+                       wp.tile_view(a, offset=(0, 0), shape=(TM, WIDTH)))
+        wp.tile_assign(a, wp.tile_map(silu16, wp.tile_view(a, offset=(0, 0), shape=(TM, WIDTH))))
+        wb = wp.tile_load(w2, shape=(WIDTH, HIDDEN), storage="shared")
+        h = wp.tile_empty(shape=(TM, HIDDEN), dtype=f16, storage="shared")
+        wp.tile_assign(h, wp.tile_broadcast(bias2, shape=(TM, HIDDEN)))
+        wp.tile_matmul(wp.tile_view(a, offset=(0, 0), shape=(TM, WIDTH)),
+                       wp.tile_view(wb, offset=(0, 0), shape=(WIDTH, WIDTH)),
+                       wp.tile_view(h, offset=(0, 0), shape=(TM, WIDTH)))
         wp.tile_store(hidden, h, offset=(i * TM, 0))
         m = float(0.0)  # mean and scale of row `lane`; threads past the tile's rows keep zeros
         q = float(0.0)
@@ -123,12 +152,16 @@ def _tiled_kernels(tile: int, block_dim: int):
                 gamma: wp.array[float], beta: wp.array[float], out: wp.array2d[f16], normed: wp.array2d[f16]):
         """``out`` = ``hidden`` + the projection of the neighbour means, ``normed`` = its layer norm."""
         i, lane = wp.tid()
-        mt = wp.tile_load(mean_rows, shape=(TM, 96), offset=(i * TM, 0), storage="shared")
-        t = wp.tile_load(b, shape=(TM, 96), storage="shared")
-        wt = wp.tile_load(w, shape=(96, 96), storage="shared")
-        wp.tile_matmul(mt, wt, t)
-        residual = wp.tile_load(hidden, shape=(TM, 96), offset=(i * TM, 0), storage="shared")
-        h = wp.tile_empty(shape=(TM, 96), dtype=f16, storage="shared")
+        mt = wp.tile_load(mean_rows, shape=(TM, HIDDEN), offset=(i * TM, 0), storage="shared")
+        bias = wp.tile_load(b, shape=(1, HIDDEN), storage="shared")
+        t = wp.tile_empty(shape=(TM, HIDDEN), dtype=f16, storage="shared")
+        wp.tile_assign(t, wp.tile_broadcast(bias, shape=(TM, HIDDEN)))
+        wt = wp.tile_load(w, shape=(WIDTH, HIDDEN), storage="shared")
+        wp.tile_matmul(wp.tile_view(mt, offset=(0, 0), shape=(TM, WIDTH)),
+                       wp.tile_view(wt, offset=(0, 0), shape=(WIDTH, WIDTH)),
+                       wp.tile_view(t, offset=(0, 0), shape=(TM, WIDTH)))
+        residual = wp.tile_load(hidden, shape=(TM, HIDDEN), offset=(i * TM, 0), storage="shared")
+        h = wp.tile_empty(shape=(TM, HIDDEN), dtype=f16, storage="shared")
         wp.tile_assign(h, t + residual)
         wp.tile_store(out, h, offset=(i * TM, 0))
         m = float(0.0)  # mean and scale of row `lane`; threads past the tile's rows keep zeros
@@ -145,29 +178,40 @@ def _tiled_kernels(tile: int, block_dim: int):
         scale = wp.tile_empty(shape=(BD,), dtype=float, storage="shared")
         wp.tile_assign(mean, wp.tile(m))
         wp.tile_assign(scale, wp.tile(sc))
-        for k in range(lane, TM * WIDTH, BD):
-            r = k // WIDTH
-            c = k - r * WIDTH
-            normed[i * TM + r, c] = f16((float(h[r, c]) - mean[r]) * scale[r] * gamma[c] + beta[c])
+        for k in range(lane, TM * HIDDEN, BD):  # whole rows: a partial row is a partial memory sector
+            r = k // HIDDEN
+            c = k - r * HIDDEN
+            y = f16(0.0)
+            if c < WIDTH:
+                y = f16((float(h[r, c]) - mean[r]) * scale[r] * gamma[c] + beta[c])
+            normed[i * TM + r, c] = y
 
     @wp.kernel(enable_backward=False, module="unique")
-    def expand(x: wp.array2d[f16], w3: wp.array2d[f16], b3: wp.array2d[f16], w4: wp.array2d[f16],
-               b4: wp.array2d[f16], chunks: int, residual: wp.array2d[f16], normed: wp.array2d[f16]):
+    def expand(x: wp.array2d[f16], w34: wp.array2d[f16], b3: wp.array2d[f16], b4: wp.array2d[f16], chunks: int,
+               residual: wp.array2d[f16], normed: wp.array2d[f16]):
         """The MLP of ``x``, added to ``residual`` and normalised (without the affine part, folded into the next
         linear layers) into ``normed``."""
         i, lane = wp.tid()
-        xt = wp.tile_load(x, shape=(TM, 96), offset=(i * TM, 0), storage="shared")
-        h = wp.tile_load(b4, shape=(TM, 96), storage="shared")
+        xt = wp.tile_load(x, shape=(TM, HIDDEN), offset=(i * TM, 0), storage="shared")
+        bias3 = wp.tile_load(b3, shape=(1, INNER), storage="shared")
+        bias4 = wp.tile_load(b4, shape=(1, HIDDEN), storage="shared")
+        h = wp.tile_empty(shape=(TM, HIDDEN), dtype=f16, storage="shared")
+        wp.tile_assign(h, wp.tile_broadcast(bias4, shape=(TM, HIDDEN)))
+        t = wp.tile_empty(shape=(TM, CHUNK_ROW), dtype=f16, storage="shared")
         # The 384 inner channels go 64 at a time. The bound is an argument on purpose: a constant bound would
         # be unrolled, and Warp reserves shared memory for every tile expression of the unrolled body.
         for c in range(chunks):
-            w = wp.tile_load(w3, shape=(96, 64), offset=(0, c * 64), storage="shared")
-            t = wp.tile_load(b3, shape=(TM, 64), offset=(0, c * 64), storage="shared")
-            wp.tile_matmul(xt, w, t)
-            g = wp.tile_map(gelu16, t)
-            w2 = wp.tile_load(w4, shape=(64, 96), offset=(c * 64, 0), storage="shared")
-            wp.tile_matmul(g, w2, h)
-        rt = wp.tile_load(residual, shape=(TM, 96), offset=(i * TM, 0), storage="shared")
+            w = wp.tile_load(w34, shape=(CHUNK_WEIGHTS, HIDDEN), offset=(c * CHUNK_WEIGHTS, 0), storage="shared")
+            wp.tile_assign(t, wp.tile_broadcast(wp.tile_view(bias3, offset=(0, c * CHUNK), shape=(1, CHUNK_ROW)),
+                                                shape=(TM, CHUNK_ROW)))
+            wp.tile_matmul(wp.tile_view(xt, offset=(0, 0), shape=(TM, WIDTH)),
+                           wp.tile_view(w, offset=(0, 0), shape=(WIDTH, CHUNK)),
+                           wp.tile_view(t, offset=(0, 0), shape=(TM, CHUNK)))
+            wp.tile_assign(t, wp.tile_map(gelu16, wp.tile_view(t, offset=(0, 0), shape=(TM, CHUNK))))
+            wp.tile_matmul(wp.tile_view(t, offset=(0, 0), shape=(TM, CHUNK)),
+                           wp.tile_view(w, offset=(WIDTH, 0), shape=(CHUNK, WIDTH)),
+                           wp.tile_view(h, offset=(0, 0), shape=(TM, WIDTH)))
+        rt = wp.tile_load(residual, shape=(TM, HIDDEN), offset=(i * TM, 0), storage="shared")
         m = float(0.0)
         q = float(0.0)
         sc = float(0.0)
@@ -182,24 +226,36 @@ def _tiled_kernels(tile: int, block_dim: int):
         scale = wp.tile_empty(shape=(BD,), dtype=float, storage="shared")
         wp.tile_assign(mean, wp.tile(m))
         wp.tile_assign(scale, wp.tile(sc))
-        for k in range(lane, TM * WIDTH, BD):
-            r = k // WIDTH
-            c = k - r * WIDTH
-            normed[i * TM + r, c] = f16((float(rt[r, c]) + float(h[r, c]) - mean[r]) * scale[r])
+        for k in range(lane, TM * HIDDEN, BD):
+            r = k // HIDDEN
+            c = k - r * HIDDEN
+            y = f16(0.0)
+            if c < WIDTH:
+                y = f16((float(rt[r, c]) + float(h[r, c]) - mean[r]) * scale[r])
+            normed[i * TM + r, c] = y
 
     @wp.kernel(enable_backward=False, module="unique")
     def direct(normed: wp.array2d[f16], d1: wp.array2d[f16], bd1: wp.array2d[f16], d2: wp.array2d[f16],
                bd2: wp.array2d[f16], direction: wp.array2d[f16]):
         i = wp.tid()
-        nt = wp.tile_load(normed, shape=(TM, 96), offset=(i * TM, 0), storage="shared")
-        u = wp.tile_load(bd1, shape=(TM, 96), storage="shared")
-        w = wp.tile_load(d1, shape=(96, 96), storage="shared")
-        wp.tile_matmul(nt, w, u)
-        s = wp.tile_map(silu16, u)
-        d = wp.tile_load(bd2, shape=(TM, 16), storage="shared")
-        w2 = wp.tile_load(d2, shape=(96, 16), storage="shared")
-        wp.tile_matmul(s, w2, d)
-        wp.tile_store(direction, wp.tile_map(tanh16, d), offset=(i * TM, 0))
+        nt = wp.tile_load(normed, shape=(TM, HIDDEN), offset=(i * TM, 0), storage="shared")
+        bias1 = wp.tile_load(bd1, shape=(1, HIDDEN), storage="shared")
+        bias2 = wp.tile_load(bd2, shape=(1, PADDED), storage="shared")
+        u = wp.tile_empty(shape=(TM, HIDDEN), dtype=f16, storage="shared")
+        wp.tile_assign(u, wp.tile_broadcast(bias1, shape=(TM, HIDDEN)))
+        w = wp.tile_load(d1, shape=(WIDTH, HIDDEN), storage="shared")
+        wp.tile_matmul(wp.tile_view(nt, offset=(0, 0), shape=(TM, WIDTH)),
+                       wp.tile_view(w, offset=(0, 0), shape=(WIDTH, WIDTH)),
+                       wp.tile_view(u, offset=(0, 0), shape=(TM, WIDTH)))
+        wp.tile_assign(u, wp.tile_map(silu16, wp.tile_view(u, offset=(0, 0), shape=(TM, WIDTH))))
+        d = wp.tile_empty(shape=(TM, PADDED), dtype=f16, storage="shared")
+        wp.tile_assign(d, wp.tile_broadcast(bias2, shape=(TM, PADDED)))
+        w2 = wp.tile_load(d2, shape=(WIDTH, PADDED), storage="shared")
+        wp.tile_matmul(wp.tile_view(u, offset=(0, 0), shape=(TM, WIDTH)),
+                       wp.tile_view(w2, offset=(0, 0), shape=(WIDTH, PADDED)),
+                       wp.tile_view(d, offset=(0, 0), shape=(TM, PADDED)))
+        wp.tile_assign(d, wp.tile_map(tanh16, wp.tile_view(d, offset=(0, 0), shape=(TM, PADDED))))
+        wp.tile_store(direction, d, offset=(i * TM, 0))
 
     return encode, project, expand, direct
 
@@ -449,11 +505,37 @@ def neighbour_mean(v: wp.array2d[f16], neighbours: wp.array2d[wp.int32], inverse
 
 
 @wp.kernel(enable_backward=False)
+def neighbour_mean_rows(v: wp.array2d[Half8], neighbours: wp.array2d[wp.int32], inverse_degree: wp.array[float],
+                        out: wp.array2d[Half8]):
+    """`neighbour_mean` for CUDA, launched over (vertex, group of eight channels): 16-byte loads of rows of 96
+    channels, the same sums in the same order. One group more than the rows of ``v`` hold writes the zeros of the
+    padding, so the rows of ``out`` (`HIDDEN` channels) are written whole."""
+    i, group = wp.tid()
+    o = Half8()
+    if group < WIDTH // 8:
+        s = Sum8()
+        for k in range(neighbours.shape[1]):
+            r = v[neighbours[i, k], group]
+            for j in range(8):
+                s[j] += float(r[j])
+        d = inverse_degree[i]
+        for j in range(8):
+            o[j] = f16(s[j] * d)
+    out[i, group] = o
+
+
+@wp.kernel(enable_backward=False)
 def pool_sum(normed: wp.array2d[f16], count: int, parts: wp.array2d[float]):
     """Launched over (part, channel): sum of the normalised hidden state over the vertices of the part."""
     p, c = wp.tid()
+    start = p * PART
+    stop = wp.min(start + PART, count)
+    whole = start + (stop - start) // 16 * 16
     s = float(0.0)
-    for i in range(p * PART, wp.min(p * PART + PART, count)):
+    for i in range(start, whole, 16):
+        for k in range(16):  # unrolled: the loads go ahead of the sums, which keep their order
+            s += float(normed[i + k, c])
+    for i in range(whole, stop):
         s += float(normed[i, c])
     parts[p, c] = s
 
@@ -486,6 +568,55 @@ def scale_control(hidden: wp.array[float], s2: wp.array2d[float], bs2: wp.array[
     for j in range(WIDTH):
         z += s2[k, j] * hidden[j]
     new_log_scale[k] = wp.clamp(log_scale[k] + 2.0 * wp.tanh(0.5 * z) - 1.0, MIN_LOG_SCALE, MAX_LOG_SCALE)
+
+
+@wp.func
+def scale_term(weight: float, pooled: float, count: float):
+    """A term of `scale_hidden`'s sum, computed the same way."""
+    return weight * pooled / count
+
+
+@wp.kernel(enable_backward=False)
+def scale_tail(parts: wp.array2d[float], count: float, s1: wp.array2d[float], bs1: wp.array[float],
+               s2: wp.array2d[float], bs2: wp.array[float], log_scale: wp.array[float], pooled: wp.array[float],
+               hidden: wp.array[float], new_log_scale: wp.array[float]):
+    """`pool_total`, `scale_hidden` and `scale_control` for CUDA, in one block of `PART` threads, with the same
+    sums in the same order. The 96 x 96 terms of `scale_hidden` (a division each) are computed by the whole block
+    side by side, then each of 96 threads adds its row in column order."""
+    _block, t = wp.tid()
+    s = float(0.0)
+    if t < WIDTH:
+        rows = parts.shape[0]
+        whole = rows // 16 * 16
+        for p in range(0, whole, 16):
+            for k in range(16):  # unrolled: the loads go ahead of the sums, which keep their order
+                s += parts[p + k, t]
+        for p in range(whole, rows):
+            s += parts[p, t]
+        pooled[t] = s
+    shared_pooled = wp.tile_empty(shape=(PART,), dtype=float, storage="shared")
+    wp.tile_assign(shared_pooled, wp.tile(s))
+    terms = wp.tile_empty(shape=(WIDTH, TERM_ROW), dtype=float, storage="shared")
+    wp.tile_assign(terms, wp.tile_map(scale_term, wp.tile_load(s1, shape=(WIDTH, WIDTH), storage="register"),
+                                      wp.tile_broadcast(wp.tile_view(shared_pooled, offset=(0,), shape=(WIDTH,)),
+                                                        shape=(WIDTH, WIDTH)),
+                                      wp.tile_full(shape=(WIDTH, WIDTH), value=count, dtype=float)))
+    y = float(0.0)
+    if t < WIDTH:
+        y = bs1[t]
+        for c0 in range(0, WIDTH, 16):
+            for c in range(16):
+                y += terms[t, c0 + c]
+        y = y / (1.0 + wp.exp(-y))
+        hidden[t] = y
+    shared_hidden = wp.tile_empty(shape=(PART,), dtype=float, storage="shared")
+    wp.tile_assign(shared_hidden, wp.tile(y))
+    if t < new_log_scale.shape[0]:
+        z = bs2[t]
+        for j0 in range(0, WIDTH, 16):
+            for j in range(16):
+                z += s2[t, j0 + j] * shared_hidden[j0 + j]
+        new_log_scale[t] = wp.clamp(log_scale[t] + 2.0 * wp.tanh(0.5 * z) - 1.0, MIN_LOG_SCALE, MAX_LOG_SCALE)
 
 
 @wp.kernel(enable_backward=False)
@@ -543,20 +674,41 @@ class NedoNetwork:
             bo[:len(b)] = b
             return wo, bo
 
-        def half(a):
-            return wp.array(a.astype(np.float16), dtype=f16, device=d)
+        def half(a, rows=None, cols=None):
+            """``a`` in float16, padded with zeros to ``rows`` x ``cols``."""
+            out = np.zeros((rows or a.shape[0], cols or a.shape[1]))
+            out[:a.shape[0], :a.shape[1]] = a
+            return wp.array(out.astype(np.float16), dtype=f16, device=d)
 
-        def pair(name, **kw):
+        def pair(name, width=HIDDEN, **kw):
+            """Weight and bias in float16. On the CPU the bias is repeated on ``tile`` rows; on CUDA it is one row,
+            and the rows of both are padded to ``width``."""
             w, b = linear(name, **kw)
-            return half(w), half(np.repeat(b[None, :], tile, axis=0))
+            if self.cpu:
+                return half(w), half(np.repeat(b[None, :], tile, axis=0))
+            return half(w, cols=width), half(b[None, :], cols=width)
 
         self.w1, self.b1 = pair("input_encoder.0", rows=PADDED)
         self.w2, self.b2 = pair("input_encoder.2")
         self.wp_, self.bp = pair("blocks.0.projection")
-        self.w3, self.b3 = pair("blocks.0.mlp.0", norm="blocks.0.norm2")
-        self.w4, self.b4 = pair("blocks.0.mlp.2")
         self.d1, self.bd1 = pair("direction_head.0", norm="output_norm")
-        self.d2, self.bd2 = pair("direction_head.2", cols=PADDED)
+        self.d2, self.bd2 = pair("direction_head.2", width=PADDED, cols=PADDED)
+        if self.cpu:
+            self.w3, self.b3 = pair("blocks.0.mlp.0", norm="blocks.0.norm2")
+            self.w4, self.b4 = pair("blocks.0.mlp.2")
+        else:
+            # w3 and w4 interleaved by chunks of the inner channels: rows 0-95 of a chunk hold its `CHUNK` columns
+            # of w3, rows 96-159 its `CHUNK` rows of w4. One load per chunk.
+            w3, b3 = linear("blocks.0.mlp.0", norm="blocks.0.norm2")
+            w4, b4 = linear("blocks.0.mlp.2")
+            chunks = w3.shape[1] // CHUNK
+            w34 = np.zeros((chunks * CHUNK_WEIGHTS, HIDDEN))
+            for c in range(chunks):
+                top = c * CHUNK_WEIGHTS
+                w34[top:top + WIDTH, :CHUNK] = w3[:, c * CHUNK:(c + 1) * CHUNK]
+                w34[top + WIDTH:top + WIDTH + CHUNK, :WIDTH] = w4[c * CHUNK:(c + 1) * CHUNK, :]
+            self.w34 = half(w34)
+            self.b3, self.b4 = half(b3[None, :], cols=INNER), half(b4[None, :], cols=HIDDEN)
         w, b = linear("scale_head.0", norm="output_norm")
         self.s1 = wp.array(w.T.astype(np.float32), dtype=float, device=d)
         self.bs1 = wp.array(b.astype(np.float32), dtype=float, device=d)
@@ -586,10 +738,19 @@ class NedoNetwork:
         def hidden(cols, rows=padded):
             return wp.zeros((rows, cols), dtype=f16, device=d)
 
+        # On CUDA the hidden rows are padded to `HIDDEN`, except those of `v`, which the neighbour mean reads:
+        # there 96 channels are 12 groups of 16 bytes, and the padding would only add traffic.
+        row = WIDTH if self.cpu else HIDDEN
         self.features = hidden(PADDED)
-        self.h0, self.mean, self.h1, self.x, self.normed = (hidden(WIDTH) for _ in range(5))
+        self.h0, self.mean, self.h1, self.x, self.normed = (hidden(row) for _ in range(5))
         self.v = hidden(WIDTH, padded + 1)
         self.direction = hidden(PADDED)
+        if not self.cpu:
+            def groups(a, count):
+                return wp.array(ptr=a.ptr, dtype=Half8, shape=(a.shape[0], count), device=d, copy=False)
+
+            self._v_groups = groups(self.v, WIDTH // 8)
+            self._mean_groups = groups(self.mean, HIDDEN // 8)
         self.peak = wp.zeros(1, dtype=float, device=d)
         self.squares = wp.zeros(self.parts, dtype=float, device=d)
         self.free_count = wp.zeros(1, dtype=float, device=d)
@@ -650,20 +811,27 @@ class NedoNetwork:
             wp.launch_tiled(self._encode, dim=[tiles],
                             inputs=[self.features, self.w1, self.b1, self.w2, self.b2, self.gamma1, self.beta1],
                             outputs=[self.h0, self.v], block_dim=block, device=d)
-            wp.launch(neighbour_mean, dim=(padded, WIDTH), inputs=[self.v, self.neighbours, self.inverse_degree],
-                      outputs=[self.mean], device=d)
+            wp.launch(neighbour_mean_rows, dim=(padded, HIDDEN // 8),
+                      inputs=[self._v_groups, self.neighbours, self.inverse_degree], outputs=[self._mean_groups],
+                      device=d)
             wp.launch_tiled(self._project, dim=[tiles],
                             inputs=[self.mean, self.h0, self.wp_, self.bp, self.ones, self.zeros],
                             outputs=[self.h1, self.x], block_dim=block, device=d)
             wp.launch_tiled(self._expand, dim=[tiles],
-                            inputs=[self.x, self.w3, self.b3, self.w4, self.b4, 6, self.h1],
+                            inputs=[self.x, self.w34, self.b3, self.b4, 4 * WIDTH // CHUNK, self.h1],
                             outputs=[self.normed], block_dim=block, device=d)
         wp.launch(pool_sum, dim=(self.parts, WIDTH), inputs=[self.normed, n], outputs=[self.pool_parts], device=d)
-        wp.launch(pool_total, dim=WIDTH, inputs=[self.pool_parts], outputs=[self.pooled], device=d)
+        if self.cpu:
+            wp.launch(pool_total, dim=WIDTH, inputs=[self.pool_parts], outputs=[self.pooled], device=d)
         wp.launch_tiled(self._direct, dim=[tiles], inputs=[self.normed, self.d1, self.bd1, self.d2, self.bd2],
                         outputs=[self.direction], block_dim=block, device=d)
-        wp.launch(scale_hidden, dim=WIDTH, inputs=[self.pooled, float(n), self.s1, self.bs1],
-                  outputs=[self.scale_hidden], device=d)
-        wp.launch(scale_control, dim=self.scales, inputs=[self.scale_hidden, self.s2, self.bs2, log_scale],
-                  outputs=[new_log_scale], device=d)
+        if self.cpu:
+            wp.launch(scale_hidden, dim=WIDTH, inputs=[self.pooled, float(n), self.s1, self.bs1],
+                      outputs=[self.scale_hidden], device=d)
+            wp.launch(scale_control, dim=self.scales, inputs=[self.scale_hidden, self.s2, self.bs2, log_scale],
+                      outputs=[new_log_scale], device=d)
+        else:
+            wp.launch_tiled(scale_tail, dim=[1], inputs=[self.pool_parts, float(n), self.s1, self.bs1, self.s2,
+                                                         self.bs2, log_scale],
+                            outputs=[self.pooled, self.scale_hidden, new_log_scale], block_dim=PART, device=d)
         wp.launch(make_update, dim=n, inputs=[self.direction, free, new_log_scale], outputs=[update], device=d)

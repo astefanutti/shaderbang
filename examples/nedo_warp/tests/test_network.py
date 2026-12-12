@@ -138,6 +138,11 @@ def test_smaller_tile():
     _compare(21, 19, seed=3, tile=32)
 
 
+def test_many_parts():
+    """More than 16 parts of 256 vertices (20 here): the sums over the parts go 16 at a time, then the rest."""
+    _compare(70, 70, seed=5)
+
+
 def test_captured_graph():
     """The forward pass recorded in a CUDA graph and replayed gives the same result."""
     _compare(33, 31, seed=4, capture=True)
