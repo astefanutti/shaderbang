@@ -103,19 +103,20 @@ def _run(net, gradient, last_gradient, last_update, free, log_scale, capture=Fal
     return update.numpy(), new_scale.numpy(), float(net.rms.numpy()[0])
 
 
-def _compare(nx, ny, seed, tile=64, capture=False, pinned_fraction=0.05):
+def _compare(nx, ny, seed, tile=64, capture=False, pinned_fraction=0.05, device=DEVICE, max_error=2.0e-2,
+             mean_error=2.0e-3):
     weights, _ = load_nedw(WEIGHTS)
     edges, gradient, last_gradient, last_update, free, log_scale = _problem(nx, ny, seed, pinned_fraction)
     w64 = {k: v.astype(np.float64) for k, v in weights.items()}
     expected, expected_scale, expected_rms = reference(w64, edges, gradient, last_gradient, last_update, free,
                                                        log_scale)
-    net = NedoNetwork(weights, edges, len(gradient), tile=tile, device=DEVICE)
+    net = NedoNetwork(weights, edges, len(gradient), tile=tile, device=device)
     update, new_scale, rms = _run(net, gradient, last_gradient, last_update, free, log_scale, capture)
     step = np.exp(expected_scale)
     error = np.abs(update - expected) / step  # in units of the step scale: the direction error
     assert abs(rms / expected_rms - 1.0) < 1.0e-5, (rms, expected_rms)
     assert np.abs(new_scale - expected_scale).max() < 2.0e-3, (new_scale, expected_scale)
-    assert error.max() < 2.0e-2 and error.mean() < 2.0e-3, (error.max(), error.mean())
+    assert error.max() < max_error and error.mean() < mean_error, (error.max(), error.mean())
     assert (update[free == 0] == 0.0).all()
     moving = (np.linalg.norm(expected, axis=1) > 0) & (free == 1)
     cosine = (update[moving] * expected[moving]).sum(1) / (
@@ -140,6 +141,14 @@ def test_smaller_tile():
 def test_captured_graph():
     """The forward pass recorded in a CUDA graph and replayed gives the same result."""
     _compare(33, 31, seed=4, capture=True)
+
+
+def test_on_the_cpu():
+    """Warp's CPU device runs a tile kernel on one thread per block; the network has its own kernels there. Its
+    float16 products are less exact than on CUDA: direction errors up to 0.031 and 0.0024 on average (CUDA: 0.012
+    and 0.0009)."""
+    _compare(37, 29, seed=1, device="cpu", max_error=5.0e-2, mean_error=5.0e-3)
+    _compare(21, 19, seed=3, tile=32, device="cpu", max_error=5.0e-2, mean_error=5.0e-3)
 
 
 def test_zero_gradient_is_finite():
