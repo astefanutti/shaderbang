@@ -133,12 +133,14 @@ class ClothDriver:
         Call it before a display is taken: kernels otherwise compile at their first launch, inside the first
         frame, and on an empty cache that takes a minute or more."""
         found = {id(m): m for m in modules}
+        net = self.solver.network
         for source in (sys.modules[__name__], solver, network, energy, dat, broadphase):
+            if source is network and not isinstance(net, network.NedoNetwork):
+                continue  # the native network launches none of network.py's kernels
             for value in vars(source).values():
                 if isinstance(value, wp.Kernel):
                     found[id(value.module)] = value.module
-        net = self.solver.network
-        for kernel in (net._encode, net._project, net._expand, net._direct):  # one module each
+        for kernel in net.kernels:  # one module each
             found[id(kernel.module)] = kernel.module
         wp.force_load(device=self.solver.device, modules=list(found.values()))
 

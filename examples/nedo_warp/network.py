@@ -766,6 +766,8 @@ class NedoNetwork:
         else:
             kernels = _tiled_kernels(tile, block_dim)
         self._encode, self._project, self._expand, self._direct = kernels
+        self.kernels = kernels
+        """The matrix-product kernels, each in a module of its own (`ClothDriver.load_kernels` loads them)."""
 
     def forward(self, gradient, last_gradient, last_update, free, log_scale, new_log_scale, update):
         """One evaluation. Every argument is a device array.

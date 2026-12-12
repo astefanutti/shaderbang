@@ -97,6 +97,8 @@ The solver reads these environment variables:
                       slide, it goes along it or over it; 1, it stands still; 0, it goes through it
     NEDO_WEIGHTS      weight file (NEDW) of the network (default: the converted release checkpoint in
                       nedo_warp/weights)
+    NEDO_NETWORK      tiles or native: the network's kernels on CUDA (default: tiles). native runs a pass about
+                      twice as fast (nedo_warp/native.py); its results differ in the last bits
 """
 
 
@@ -210,6 +212,9 @@ nedoPullReach = float(os.environ.get("NEDO_PULL_REACH", "0.22"))  # farthest the
 # release (measured). A reach of 0.083 (100 N) halves the stretch under a flick and triples the lag of a lift;
 # 100 times the stiffness with a reach of 1 m leaves edges stretched 40 to 60 times.
 nedoWeights = os.environ.get("NEDO_WEIGHTS") or None          # NEDW weight file (default: the converted release checkpoint)
+nedoNetwork = (os.environ.get("NEDO_NETWORK") or "tiles").lower()  # the network's kernels on CUDA: tiles or native
+if nedoNetwork not in ("tiles", "native"):
+    raise ValueError(f"NEDO_NETWORK={nedoNetwork}: choose tiles or native")
 # Damping. The optimiser stops after a few iterations, so each step ends a little off its minimum, a
 # different way every step: without damping the settled cloth keeps moving (about 1 mm a frame over
 # most of it). The NeDO release has none for cloth; its web demo does, and these are its presets for cloth,
@@ -404,7 +409,7 @@ class Cloth(Input):
             weights=nedoWeights, pull_stiffness=nedoPull, pull_reach=nedoPullReach, max_grabs=maxGrabs,
             max_members=maxGrabMembers,
             gravity=gravity, dat_gamma=gamma,
-            query_radius=query_radius, contact_radius=self.contactRadius, cloth_friction=0.4,
+            query_radius=query_radius, contact_radius=self.contactRadius, cloth_friction=0.4, network=nedoNetwork,
             **dict(zip(("damping_rate", "smoothing_rate", "sleep_speed", "sleep_rate"),
                        nedoDampingPresets[nedoDamping])))
         # How fast the sphere may move and grow. A time step moves cloth out of its way in at most

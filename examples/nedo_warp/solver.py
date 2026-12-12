@@ -102,6 +102,10 @@ class SolverConfig:
     """Capacity of the edge-edge pair list; 0 chooses it from the size of the mesh."""
     max_colliders: int = 4
     """Largest number of analytic colliders of a time step (half-spaces, spheres, cylinders)."""
+    network: str = "tiles"
+    """Implementation of the network on CUDA: ``tiles`` (`network.NedoNetwork`, Warp tile kernels) or ``native``
+    (`native.NativeNetwork`: four kernels in CUDA snippets, a pass about twice as fast, its results differ in the
+    last bits). Warp's CPU device always runs ``tiles``."""
     collider_truncation: bool = True
     """Limit every step so that no vertex passes through a collider (the release relies on the penalty alone).
     A collider is met where it is at the end of the time step: one whose surface moves more than
@@ -456,7 +460,13 @@ class NedoSolver:
         self.config = c = config or SolverConfig()
         self.device = d = model.device
         self.vertex_count = n = model.vertex_count
-        self.network = NedoNetwork(weights, model.edges, n, device=d)
+        if c.network not in ("tiles", "native"):
+            raise ValueError(f"network={c.network!r}: choose tiles or native")
+        if c.network == "native" and d.is_cuda:
+            from .native import NativeNetwork
+            self.network = NativeNetwork(weights, model.edges, n, device=d)
+        else:
+            self.network = NedoNetwork(weights, model.edges, n, device=d)
 
         def vectors():
             return wp.zeros(n, dtype=wp.vec3, device=d)
