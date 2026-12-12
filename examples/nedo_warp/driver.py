@@ -14,10 +14,12 @@ call :meth:`ClothDriver.reset` with the positions.
 """
 
 import os
+import sys
 
 import numpy as np
 import warp as wp
 
+from . import broadphase, dat, energy, network, solver
 from .model import ClothModel, Material
 from .solver import NedoSolver, SolverConfig
 from .weights import load_nedw
@@ -125,6 +127,20 @@ class ClothDriver:
         self.stalled = False
         """The pair lists are at their limit and still too short: the cloth stands still (reset it). As of the
         start of the last frame."""
+
+    def load_kernels(self, *modules):
+        """Compile the kernels of a frame, and those of the Warp ``modules``, or load them from Warp's kernel cache.
+        Call it before a display is taken: kernels otherwise compile at their first launch, inside the first
+        frame, and on an empty cache that takes a minute or more."""
+        found = {id(m): m for m in modules}
+        for source in (sys.modules[__name__], solver, network, energy, dat, broadphase):
+            for value in vars(source).values():
+                if isinstance(value, wp.Kernel):
+                    found[id(value.module)] = value.module
+        net = self.solver.network
+        for kernel in (net._encode, net._project, net._expand, net._direct):  # one module each
+            found[id(kernel.module)] = kernel.module
+        wp.force_load(device=self.solver.device, modules=list(found.values()))
 
     def set_colliders(self, step: int, colliders, key=None):
         """Colliders of time step ``step`` of the next frames. With a ``key``, an unchanged key skips the upload."""

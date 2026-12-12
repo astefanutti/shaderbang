@@ -234,7 +234,7 @@ if nedoSphereRoom not in ("0", "1", "slide"):
     raise ValueError(f"NEDO_SPHERE_ROOM={nedoSphereRoom}: choose one of 0, 1, slide")
 
 # Farthest the sphere moves, and most its radius changes, in one frame [m]; faster gestures rubber-band. The cloth
-# sets them when it is attached (Cloth._attach, from init or init_headless; with several cloths, the last one
+# sets them when it is attached (Cloth._attach, from prepare, init or init_headless; with several cloths, the last one
 # attached) to what its time steps move cloth out of the way. Until then they are 0: the sphere turns, but neither
 # moves (but for a lift off the ground) nor grows. The cloth applies them again to each frame, and holds the
 # sphere back from cloth that did not get away (Cloth.simulate).
@@ -386,7 +386,7 @@ class Cloth(Input):
         self._pickDist = wp.zeros(1, dtype=float)
         self._pickFace = wp.zeros(1, dtype=wp.int32)
 
-        self.driver = None  # the solver, made by init() or init_headless() (see _attach)
+        self.driver = None  # the solver, made by prepare(), init() or init_headless() (see _attach)
         self._stalled = False
 
         print(f"{self.numParticles} vertices, {self.numTris} triangles")
@@ -453,12 +453,21 @@ class Cloth(Input):
         glBufferData(GL_ELEMENT_ARRAY_BUFFER, tri_ids.nbytes, tri_ids, GL_STATIC_DRAW)
         glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0)
 
-        self._attach()
+        if self.driver is None:  # not made by prepare()
+            self._attach()
+
+    def prepare(self):
+        """Make the solver and compile its kernels, before run() takes the display: on an empty kernel cache that
+        takes a minute or more, and inside the first frame it held the screen on a buffer that was never drawn."""
+        if self.driver is None:
+            self._attach()
+        self.driver.load_kernels(Cloth.add_normals.module)
 
     def init_headless(self):
         """The GL-free counterpart of init(), with the same simulation: to test and benchmark it without a
         display."""
-        self._attach()
+        if self.driver is None:  # not made by prepare()
+            self._attach()
 
     def pre_render(self, **kwargs):
         self.update_anchors()
@@ -1882,6 +1891,7 @@ if __name__ == "__main__":
     sphere = Sphere(center=wp.vec3(0.0, 1.5, 0.0), radius=0.5)
     cells = args.resolution
     cloth = Cloth(y_offset=2.2, num_x=cells, num_y=cells, spacing=6.0 / cells)
+    cloth.prepare()  # before the input devices are grabbed and the display is taken
 
     keyboard = Keyboard()
     mouse = Mouse()
