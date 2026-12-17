@@ -683,23 +683,33 @@ def test_presses_pick_only_in_front_of_the_camera():
 
 
 def test_a_grab_on_the_ground_lifts_the_cloth():
-    """Cloth lying flat on the ground, grabbed with a finger and then with the mouse, the pointer moved 200 px
-    straight up the screen (10 px a frame) and held there: at every frame the target is the point of the
-    pointer's ray at the depth where the press hit the cloth, as in examples/cloth.py, so it rises with the
-    pointer instead of following the ground away from the camera (exact to 0.01 mm), and the patch leaves the
-    ground with it: 30 frames after the pointer stopped, its lowest vertex is less than 5 cm under the target.
+    """Cloth lying flat on the ground, grabbed and the pointer moved straight up the screen and held there, four
+    times: with the demo's camera, a finger and then the mouse moved 200 px (10 px a frame); with the camera
+    turned 45 degrees down, a finger moved 300 px (10 px a frame) and the mouse moved 300 px in one frame. At
+    every frame the target is the point of the pointer's ray at the depth where the press hit the cloth, as in
+    examples/cloth.py, so it rises with the pointer instead of following the ground away from the camera (exact
+    to 0.01 mm), and the patch leaves the ground with it: by 30 frames after the pointer stopped, its lowest
+    vertex has come within 5 cm of the target's height (the lifted cloth swings: one frame alone is no measure).
     The cloth has fallen there from its rest shape, the sphere out of its way, and is put back with the solver's
-    history cleared (ClothDriver.reset) a frame before each press."""
+    history cleared (ClothDriver.reset) a frame before each press. Each press is at the centre of a triangle: a
+    ray through a vertex can miss every triangle around it, and the press then takes the nearest vertex with
+    no hit distance to compare with."""
     cloth = C.cloth
     away = wp.vec3(0.0, 1.5, -8.0)  # the sphere, behind the cloth
     _restore(locked=False)
     C.sphere = C.Sphere(center=away, radius=0.5)
     cloth.reset()
     flat = _frames(150)
-    point = flat[np.argmin(np.linalg.norm(flat[:, [0, 2]] - [-0.3, 1.5], axis=1))]
+    centres = flat[cloth.hostTriIds].mean(axis=1)
     numbers = []
-    for pointer in ("finger", "mouse"):
+    # (pointer, camera turned down by [rad], where the press takes the cloth (x, z), pixels a frame, pixels in all)
+    for pointer, down, xz, speed, rise in (("finger", 0.0, (-0.3, 1.5), 10.0, 200.0),
+                                           ("mouse", 0.0, (-0.3, 1.5), 10.0, 200.0),
+                                           ("finger", math.pi / 4, (-0.3, 0.3), 10.0, 300.0),
+                                           ("mouse", math.pi / 4, (-0.3, 0.3), 300.0, 300.0)):
+        point = centres[np.argmin(np.linalg.norm(centres[:, [0, 2]] - xz, axis=1))]
         _restore(locked=False)
+        C.camera.rotate(0.0, -down)
         C.sphere = C.Sphere(center=away, radius=0.5)
         cloth.hostPos.numpy()[:] = flat
         cloth.driver.reset(flat)
@@ -707,6 +717,8 @@ def test_a_grab_on_the_ground_lifts_the_cloth():
         before = _frames()
         assert before[:, 1].max() < 0.05, f"the cloth is not lying on the ground: up to {before[:, 1].max():.3f} m"
         press = _screen(point)
+        assert 0.0 < press[0] < WIDTH and rise < press[1] < HEIGHT, f"the press point is off the screen: {press}"
+        stop = math.ceil(rise / speed)  # the frame the pointer stops at
         if pointer == "finger":
             _touch(0, *press)
         else:
@@ -714,14 +726,13 @@ def test_a_grab_on_the_ground_lifts_the_cloth():
         _frames()
         grab = C.touchscreen.slots[0].particle if pointer == "finger" else C.mouse.particle
         assert grab is not None, f"the {pointer} grabbed nothing"
-        # Where the press took the cloth along its ray, read before the pointer moves: the face the ray hit or,
-        # when it passes between two faces (the press is on a vertex), the frontmost particle beside it.
-        depth = float(grab.depth)
+        assert cloth._pickFace.numpy()[0] >= 0, f"the {pointer}'s press hit no triangle"
+        depth = float(cloth._pickDist.numpy()[0])  # where the press's ray hit the cloth
         ids = _patch(grab)
         assert before[ids, 1].max() < 0.005, f"the patch is not on the ground: up to {before[ids, 1].max():.3f} m"
         off, lows = [], []
-        for k in range(1, 51):
-            moved_to = (press[0], press[1] - 10.0 * min(k, 20))
+        for k in range(1, stop + 31):
+            moved_to = (press[0], press[1] - min(speed * k, rise))
             if pointer == "finger":
                 _slide(0, *moved_to)
             else:
@@ -741,12 +752,13 @@ def test_a_grab_on_the_ground_lifts_the_cloth():
         lifted = next((k + 1 for k, h in enumerate(lows) if h > want[1] - 0.05), None)
         last = (f"the last {pull[0][1]:.3f} m above the ground, {np.linalg.norm(pull[0] - before[grab.id]):.3f} m "
                 f"from where the press took the cloth" if pull is not None else "no pull at the end")
-        numbers.append(f"{pointer}: targets off by up to {max(off):.3f} mm (inf: no pull), {last} (the pointer's "
+        numbers.append(f"{pointer}, camera {math.degrees(down):.0f} degrees down, {rise:.0f} px at {speed:.0f} px a "
+                       f"frame: targets off by up to {max(off):.3f} mm (inf: no pull), {last} (the pointer's "
                        f"ray at the press's depth: {want[1]:.3f} m above the ground); the patch's lowest vertex "
-                       + (f"first within 5 cm of that height at frame {lifted} (the pointer stops at frame 20)"
+                       + (f"first within 5 cm of that height at frame {lifted} (the pointer stops at frame {stop})"
                           if lifted else "never within 5 cm of that height")
                        + f", at {low:.3f} m at the end")
-        assert max(off) < 0.01 and low > want[1] - 0.05, "; ".join(numbers)
+        assert max(off) < 0.01 and lifted is not None, "; ".join(numbers)
     NOTES["test_a_grab_on_the_ground_lifts_the_cloth"] = "; ".join(numbers)
 
 

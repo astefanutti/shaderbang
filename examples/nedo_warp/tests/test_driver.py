@@ -18,6 +18,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..",
 import warp as wp  # noqa: E402
 
 from nedo_warp import diagnostics  # noqa: E402
+from nedo_warp import driver as D  # noqa: E402
 from nedo_warp import energy as E  # noqa: E402
 from nedo_warp import network as N  # noqa: E402
 from nedo_warp import solver as S  # noqa: E402
@@ -859,6 +860,66 @@ def test_pointer_nowhere_pulls_nothing():
     lag = float(np.linalg.norm((positions[ids] - offsets).mean(axis=0) - pointer))
     assert lag < 0.01, f"with the pointer back, the patch rests {lag:.3f} m from it"
     return f"patch {lag * 1e3:.1f} mm from the pointer 20 frames after it came back"
+
+
+def test_a_pull_lifts_the_step_scales_when_its_pointer_first_moves():
+    """With pull_wake, a pull lifts the step scales that are below the solver's initial one up to it, and leaves
+    the others, when its pointer first goes farther than an edge of the cloth from where it pressed, and when its
+    patch is farther from the pointer than the reach. A press, a pointer that trembles within an edge, the moves
+    after the first, and a frame with no pull change none (see ClothDriver._pull_patches). Without pull_wake (the
+    default) no case changes any, and the driver launches no kernel but the pull's. On the CPU and on the default
+    device."""
+    side = 21
+    first = (side // 2) * side + side // 2
+    second = first + 5
+    launched = []
+    launch = wp.launch
+
+    def recorded(kernel, *args, **kwargs):
+        launched.append(kernel)
+        return launch(kernel, *args, **kwargs)
+
+    for device in ("cpu", wp.get_device()):
+        for wake in (True, False):
+            driver, host, inverse_mass, rest = _sheet(side, 1.0, device=device, pull_wake=wake)
+            scale = driver.solver.log_scale
+            initial = np.float32(np.log(driver.config.initial_scale))
+            low, lifted = (-20.0, -15.0, -5.0), (initial, initial, -5.0)
+
+            def pull(k, rise):
+                return rest[k].astype(np.float64) + [0.0, rise, 0.0], *_patch(rest, k)
+
+            cases = (([], low, low, "no pull"),
+                     ([pull(first, 0.0)], low, low, "a press"),
+                     ([pull(first, 0.01)], low, low, "a tremor within an edge (3 cm)"),
+                     ([pull(first, -0.01)], low, low, "the other way"),
+                     ([pull(first, 0.04)], low, lifted, "its pointer's first move beyond an edge"),
+                     ([pull(first, 0.08)], low, low, "its next move"),
+                     ([pull(first, 0.08), pull(second, 0.0)], low, low, "a second press"),
+                     ([pull(first, 0.08), pull(second, 0.04)], (-20.0, -6.0, -20.0), (initial, -6.0, initial),
+                      "the second pointer's first move"),
+                     ([pull(first, 0.08), pull(second, 0.04)], low, low, "both held"),
+                     ([pull(first, 0.5), pull(second, 0.04)], low, lifted, "the first patch left beyond the reach"),
+                     ([], low, low, "both let go"),
+                     ([pull(first, 0.5)], low, lifted, "a press beyond the reach"))
+            for pulls, before, after, name in cases:
+                scale.assign(np.array(before, dtype=np.float32))
+                launched.clear()
+                wp.launch = recorded
+                try:
+                    driver._pull_patches(pulls, rest)
+                finally:
+                    wp.launch = launch
+                got = scale.numpy()
+                want = after if wake else before
+                assert np.array_equal(got, np.array(want, dtype=np.float32)), (device, wake, name, before, got)
+                others = [k for k in launched if k is not D._pull]
+                if wake:
+                    assert others == ([D._raise_scales] if after != before else []), (device, name, others)
+                else:
+                    assert not others, f"without pull_wake, {name} launched {others} ({device})"
+    return (f"with pull_wake, scales below {float(initial):.2f} lifted to it at a pointer's first move beyond an "
+            f"edge and beyond the reach, and only then; without it, never, and no kernel launched but the pull's")
 
 
 def test_fast_collider_warning():

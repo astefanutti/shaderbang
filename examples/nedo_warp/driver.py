@@ -72,6 +72,13 @@ def _pull(count: wp.array[wp.int32], ids: wp.array[wp.int32], owner: wp.array[wp
         attach_stiffness[i] = stiffness[k]
 
 
+@wp.kernel(enable_backward=False)
+def _raise_scales(log_scale: wp.array[float], least: float):
+    """The logarithms of the step scales that are below ``least`` up to it."""
+    k = wp.tid()
+    log_scale[k] = wp.max(log_scale[k], least)
+
+
 class ClothDriver:
     """A cloth, its NeDO solver and the per-frame exchange with the application.
 
@@ -90,6 +97,10 @@ class ClothDriver:
             ``material.tri_ke`` times the length of the patch's rim: beyond, the cloth around the patch is
             stretched tens of times its length and takes seconds to recover.
         max_grabs, max_members: largest number of pointers, and of patch vertices over all of them.
+        pull_wake: lift the step scales that are below the solver's initial one up to it when a pull's pointer
+            first goes farther than an edge of the cloth from where it pressed, and when its patch is farther
+            from the pointer than ``pull_reach`` (see ``_pull_patches``). Off by default: the driver then does
+            nothing to the scales.
         config: other fields of :class:`~nedo_warp.solver.SolverConfig`.
 
     ``positions`` and ``velocity`` are the solver's device arrays.
@@ -97,7 +108,8 @@ class ClothDriver:
 
     def __init__(self, rest, triangles, *, steps: int = 5, iterations: int = 5, frame_dt: float = 1.0 / 30.0,
                  material: Material | None = None, weights: str | None = None, pull_stiffness: float = 6.0e4,
-                 pull_reach: float = 0.22, max_grabs: int = 16, max_members: int = 4096, device=None, **config):
+                 pull_reach: float = 0.22, max_grabs: int = 16, max_members: int = 4096, pull_wake: bool = False,
+                 device=None, **config):
         self.model = ClothModel(np.asarray(rest, dtype=np.float32), np.asarray(triangles, dtype=np.int32),
                                 material, device=device)
         self.steps = int(steps)
@@ -120,6 +132,9 @@ class ClothDriver:
         self._member_stiffness = wp.zeros(self.max_members, dtype=float, device=d)
         self._pulling = False
         self._led = {}
+        self.pull_wake = bool(pull_wake)
+        self._still = {}  # with pull_wake: where each pointer pressed, until it first goes farther than an edge
+        self._edge = float(np.median(self.model.rest_edge_length))
         self._collider_keys = [None] * self.steps
         self.dropped_members = 0
         self.grown = 0
@@ -160,6 +175,7 @@ class ClothDriver:
         self.solver.reset(positions)
         wp.copy(self._last, self.solver.positions)
         self._led = {}
+        self._still = {}
         self.stalled = False
 
     def _pull_patches(self, grabs, positions):
@@ -168,9 +184,9 @@ class ClothDriver:
         if self._pulling:
             s.attach_stiffness.zero_()
             self._pulling = False
-        led = {}
+        led, still = {}, {}
         if not grabs:
-            self._led = led
+            self._led, self._still = led, still
             return
         start = np.zeros((self.max_grabs, 3), dtype=np.float32)
         end = np.zeros((self.max_grabs, 3), dtype=np.float32)
@@ -180,6 +196,7 @@ class ClothDriver:
         stiffness = np.zeros(self.max_members, dtype=np.float32)
         taken = set()
         members = 0
+        woken = False
         for g, (goal, group, offsets) in enumerate(grabs):
             group = np.asarray(group, dtype=np.int32)
             offsets = np.asarray(offsets, dtype=np.float64).reshape(-1, 3)
@@ -196,6 +213,15 @@ class ClothDriver:
                 lead *= self.pull_reach / length
             key = int(group[0])
             end[g] = here + lead
+            if self.pull_wake:
+                pointer = np.asarray(goal, dtype=np.float64)
+                if key not in self._led:
+                    still[key] = pointer  # a press
+                elif key in self._still and np.linalg.norm(pointer - self._still[key]) <= self._edge:
+                    still[key] = self._still[key]  # its pointer is still within an edge of where it pressed
+                elif key in self._still:
+                    woken = True  # its pointer's first move beyond that
+                woken |= length > self.pull_reach
             start[g] = self._led.get(key, end[g])
             led[key] = end[g].copy()
             fresh = np.array([int(v) not in taken for v in group], dtype=bool)  # a vertex follows one pointer
@@ -219,8 +245,25 @@ class ClothDriver:
                   inputs=[self._member_count, self._member_ids, self._member_owner, self._member_offset,
                           self._member_stiffness, self._start, self._end, s.free, s.target_start,
                           s.target_end, s.attach_stiffness], device=d)
+        if woken:
+            # With pull_wake, the step scales below the solver's initial one are lifted up to it when a pull's
+            # pointer first goes farther than an edge of the cloth from where it pressed, and when its patch is
+            # farther from the pointer than the reach. The scales are one per axis for the whole cloth, and the
+            # network sets them from its mean over all the vertices. On cloth that has lain still for a second
+            # under the release's start of the iterations ("adaptive"), the vertical one is at its floor (e^-20 m
+            # an iteration): steps that small move nothing, the gradient repeats, and from that the network keeps
+            # the scale where it is. A pointer's patch, some twenty vertices of tens of thousands, cannot move
+            # that mean: the cloth stays on the ground under a pointer that rises. Lifted at the pointer's first
+            # move, the cloth follows as cloth that has just landed does. A press, or a finger that trembles by a
+            # pixel or two, wakes nothing: woken by it, the cloth would fall asleep again before the real move.
+            # If the pointer stops after its first move, the cloth can fall asleep again too; the reach then
+            # lifts the scales, late, and the patch catches up with a jerk. A scale above the initial one comes
+            # from the cloth's own motion and is kept. (A higher floor lifts the cloth too, but cloth at rest
+            # then keeps moving: draped on the demo's sphere, its fastest vertex at 15 mm/s instead of 3 to 6.5
+            # after 30 s.)
+            wp.launch(_raise_scales, dim=3, inputs=[s.log_scale, float(np.log(s.config.initial_scale))], device=d)
         self._pulling = True
-        self._led = led
+        self._led, self._still = led, still
 
     def frame(self, host_positions: wp.array, host_inverse_mass: wp.array, grabs=(), steps: int | None = None):
         """Advance by one frame.

@@ -88,12 +88,17 @@ Trackpad Controls
 
 Settings
 --------
---help lists the display options; --resolution N sets the cells along a side of the 6 m cloth (default: 200).
-The first run compiles the solver's Warp kernels, a minute or more before the first frame; later runs load them
-from Warp's kernel cache.
+--help lists the display options and the environment variables below; --resolution N sets the cells along a side
+of the 6 m cloth (default: 200). The first run compiles the solver's Warp kernels, a minute or more before the
+first frame; later runs load them from Warp's kernel cache.
 The solver reads these environment variables:
 
     NEDO_STEPS        time steps per frame (default: 5, of 1/150 s at 30 frames a second)
+    NEDO_START        where each time step starts the network's iterations (default: adaptive): adaptive, the
+                      NeDO release's start, the inertial position moved down by what the vertex fell in the last
+                      step; gravity, the NeDO web demo's, the inertial position moved down by g dt^2
+    NEDO_PULL_WAKE    1 (default): a pull wakes the network's step scales when its pointer first moves; 0: it does
+                      not, and cloth at rest on the ground stays there under a grab
     NEDO_ITERATIONS   network iterations per time step (default: 5)
     NEDO_DENSITY      mass of the cloth per area [kg/m^2] (default: 0.2)
     NEDO_STRETCH      membrane shear modulus mu [N/m] (default: 200); the first Lame parameter is twice it
@@ -109,6 +114,40 @@ The solver reads these environment variables:
                       nedo_warp/weights)
     NEDO_NETWORK      tiles or native: the network's kernels on CUDA (default: tiles). native runs a pass about
                       twice as fast (nedo_warp/native.py); its results differ in the last bits
+
+When cloth has lain still on the ground for a second or more, the network's vertical step scale, one for the whole
+cloth, has sunk to its floor, and a fingertip's patch cannot raise it: left alone, the cloth would stay there under
+a grab (0 of 108 grabs lift it with NEDO_PULL_WAKE=0). Two settings free it, the first one by default (measured
+headless at 200 cells on an RTX 5090, 3 to 6 runs of each; grabs after 1, 10 and 30 s of rest; frame times without
+the drawing):
+
+    NEDO_PULL_WAKE=1 (the default)
+        A rule of the pointers: a pull lifts the network's step scales back to their initial size when its
+        pointer first goes farther than an edge of the cloth (3 cm) from where it pressed, or when its patch
+        trails it by more than NEDO_PULL_REACH. Rested cloth lifts (108 of 108 grabs, ending 1.3 to 2.5 cm
+        under the pointer; with the camera level, the patch first trails the pointer by 4 to 5 cm, then catches
+        up in 2 to 4 frames, rising up to 4.7 cm in one). It costs nothing in the frame time (8.2 to 8.6 ms at
+        rest, against 8.2 to 8.5 without it), and nothing at rest until the first pull: after one, the scales
+        stay raised and the cloth that was lifted keeps settling, slowly and one way, for 15 s or more. A press,
+        a tap or a finger that trembles within an edge wakes nothing; a pointer that stops after its first move,
+        on cloth that falls asleep again under it, can be lifted late and with a jerk (by the reach); and the
+        first move wakes the whole cloth, far parts included, as cloth that has just landed is.
+    NEDO_START=gravity NEDO_STEPS=10
+        The NeDO web demo's configuration: its start and its time step, 1/300 s, which is also the network's
+        training time step. Rested cloth lifts (108 of 108 grabs; they end 2 to 4 cm under the pointer),
+        with NEDO_PULL_WAKE=0 too. Frames take twice as long (16 to 18 ms at rest, against 8.2 to 8.5): on a
+        60 Hz display a frame then takes two refreshes, and the cloth, which advances 1/30 s a frame, moves at
+        half the pace it has with the defaults. The sphere's speed limit doubles with the steps (5.3 m/s
+        against 2.7; moving at it, frames take 31 to 34 ms, and one in five takes longer than 1/30 s). Cloth at
+        rest trembles (lying flat, a mean speed of 1.2 to 1.3 mm/s against 0.03 to 0.05), cloth dropped flat
+        lands in wrinkles (3 to 4.5 cm high a second after the drop and up to 3.8 cm after 30 s, against at
+        most 1.5 and 1.1 cm), and the sphere pressed down onto them stops on them: its centre stays 0.3 to
+        0.5 m up, and it slides over the cloth instead of gripping it (16 of 21 presses, at 5 or 10 steps).
+        With NEDO_NETWORK=native, frames take 9.7 to 10.5 ms at rest and 24 to 25 ms while the sphere moves at
+        its limit, and the wrinkles last longer (3 to 4.3 cm high after 30 s in every run).
+        NEDO_START=gravity alone, at 5 steps, frees the cloth too, but its pulls end 5 to 7 cm under the
+        pointer, cloth at rest moves three times as much as at 10 steps (a mean speed of 4 to 5 mm/s lying
+        flat), and it lands in wrinkles too (2 to 3.3 cm high a second after the drop).
 """
 
 
@@ -155,7 +194,9 @@ from nedo_warp.model import Material
 
 # Settings
 
-parser = argparse.ArgumentParser(description="Run cloth simulation")
+parser = argparse.ArgumentParser(description="Run cloth simulation",
+                                 epilog=__doc__ and __doc__[__doc__.index("The solver reads"):].rstrip(),
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
 parser.add_argument("-D", "--device", metavar="DEVICE", type=Path,
                     help="the DRM device")
 parser.add_argument("-C", "--connector", metavar="CONNECTOR", type=int,
@@ -268,7 +309,7 @@ if nedoSphereRoom not in ("0", "1", "slide"):
 # to 0.34 m of 0.5, 3 to 8 cm up, in 16 of 16 runs; at 6 cm a frame, 5 frames after the press, in 4 of 5 from its
 # floor, after 0.22 to 0.45 m, and in 4 of 12 with its centre at 0.25 m, after 0.22 to 0.25 m, 17 to 20 cm up; 15
 # frames after the press, in 0 of 12 from its floor, measured). It also stops the sphere on cloth that lies in
-# wrinkles higher than sphereLow, its centre 0.3 to 0.5 m up, instead of pressing
+# wrinkles higher than sphereLow (NEDO_START=gravity leaves them), its centre 0.3 to 0.5 m up, instead of pressing
 # that cloth. Moved through a heap of cloth near the ground (its centre asked at 0.52 m), it left edges of the heap
 # stretched 3 to 6 times their length 8 s after the lift in 7 of 16 runs, against 1 of 11 with the round sphere
 # (measured): a strip pinched on itself, held where it touches itself by the truncation of the steps, and settling no
@@ -283,6 +324,25 @@ sphereFlat = nedoSphereFlat == "1"
 sphereCut = 0.002
 sphereLow = 2.0 * sphereCut
 sphereFaceFriction = 2.0
+# Left alone, cloth that has lain still on the ground for a second or more does not rise under a grab. The
+# network moves the whole cloth with one step scale per axis, set from its mean over all the vertices. From the
+# NeDO release's start of each time step's iterations ("adaptive": the inertial position moved down by what the
+# vertex fell in the last step, nothing for cloth that lies still), every step starts at the cloth's own minimum,
+# the gradient repeats, and the network takes its vertical scale down to its floor (e^-20 m) within 1 to 3 s of
+# the landing; the pull of a fingertip's patch, some 20 of the 40,401 vertices, does not raise it again. Two
+# switches free it (what each costs is in the docstring, under Settings):
+#   NEDO_START=gravity  each step starts from the inertial position moved down by g dt^2, the NeDO web demo's
+#                       only start (the release's "gravity"): every step has a fall to undo, and the scale stays
+#                       up. The web demo runs it at 1/300 s, NEDO_STEPS=10.
+#   NEDO_PULL_WAKE=1    the default: a pull lifts the scales that are below the solver's initial one up to it when
+#                       its pointer first goes farther than an edge of the cloth from where it pressed, or when its
+#                       patch trails it by more than the reach (ClothDriver's pull_wake).
+nedoStart = (os.environ.get("NEDO_START") or "adaptive").lower()
+if nedoStart not in ("adaptive", "gravity"):
+    raise ValueError(f"NEDO_START={nedoStart}: choose adaptive or gravity")
+nedoPullWake = os.environ.get("NEDO_PULL_WAKE") or "1"
+if nedoPullWake not in ("0", "1"):
+    raise ValueError(f"NEDO_PULL_WAKE={nedoPullWake}: choose 0 or 1")
 
 # Farthest the sphere moves, and most its radius changes, in one frame [m]; faster gestures rubber-band. The cloth
 # sets them when it is attached (Cloth._attach, from prepare, init or init_headless; with several cloths, the last one
@@ -453,8 +513,8 @@ class Cloth(Input):
             self.restPos.numpy(), self.hostTriIds, steps=nedoSteps, iterations=nedoIterations, frame_dt=frameTime,
             material=Material(density=nedoDensity, tri_ke=nedoStretch, tri_ka=2.0 * nedoStretch, edge_ke=nedoBend),
             weights=nedoWeights, pull_stiffness=nedoPull, pull_reach=nedoPullReach, max_grabs=maxGrabs,
-            max_members=maxGrabMembers,
-            gravity=gravity, dat_gamma=gamma,
+            max_members=maxGrabMembers, pull_wake=nedoPullWake == "1",
+            gravity=gravity, initialization=nedoStart, dat_gamma=gamma,
             query_radius=query_radius, contact_radius=self.contactRadius, cloth_friction=0.4, network=nedoNetwork,
             **dict(zip(("damping_rate", "smoothing_rate", "sleep_speed", "sleep_rate"),
                        nedoDampingPresets[nedoDamping])))
