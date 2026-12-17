@@ -214,10 +214,17 @@ def _clip(x: wp.vec3, step: wp.vec3, collider: _energy.Collider, gamma: float):
 
 
 @wp.func
+def _round(collider: _energy.Collider):
+    kind = collider.kind
+    return (kind == _energy.COLLIDER_SPHERE or kind == _energy.COLLIDER_CYLINDER
+            or kind == _energy.COLLIDER_CUT_SPHERE)
+
+
+@wp.func
 def _sweep(x: wp.vec3, step: wp.vec3, colliders: wp.array[_energy.Collider], gamma: float):
     """``step`` clipped by every collider in turn: round bodies first, half-spaces last."""
     for c in range(colliders.shape[0]):
-        if colliders[c].kind == _energy.COLLIDER_SPHERE or colliders[c].kind == _energy.COLLIDER_CYLINDER:
+        if _round(colliders[c]):
             step = _clip(x, step, colliders[c], gamma)
     for c in range(colliders.shape[0]):
         if colliders[c].kind == _energy.COLLIDER_HALF_SPACE:
@@ -227,8 +234,7 @@ def _sweep(x: wp.vec3, step: wp.vec3, colliders: wp.array[_energy.Collider], gam
 
 @wp.func
 def _solid(collider: _energy.Collider):
-    kind = collider.kind
-    return kind == _energy.COLLIDER_HALF_SPACE or kind == _energy.COLLIDER_SPHERE or kind == _energy.COLLIDER_CYLINDER
+    return collider.kind == _energy.COLLIDER_HALF_SPACE or _round(collider)
 
 
 @wp.func
@@ -356,7 +362,7 @@ def _keep_outside(colliders: wp.array[_energy.Collider], points: wp.array[wp.vec
     i = wp.tid()
     x = points[i]
     for c in range(colliders.shape[0]):
-        if colliders[c].kind == _energy.COLLIDER_SPHERE or colliders[c].kind == _energy.COLLIDER_CYLINDER:
+        if _round(colliders[c]):
             distance, normal, motion = _energy.collider_surface(colliders[c], x)
             if distance < 0.0:
                 x = x - distance * normal
@@ -604,19 +610,23 @@ class NedoSolver:
                 continue
             where = f"collider {index} of step {step}"
             fields = [*collider.point, *collider.normal, *collider.linear, *collider.angular, collider.radius,
-                      collider.growth, collider.contact_radius, collider.stiffness, collider.friction]
+                      collider.growth, collider.contact_radius, collider.stiffness, collider.friction,
+                      collider.cut, collider.face_friction]
             with np.errstate(over="ignore"):
                 if not np.isfinite(np.array([float(x) for x in fields], dtype=np.float32)).all():
                     raise ValueError(f"{where} has a field that is not finite in float32")
-            if collider.kind not in (1, 2, 3):
+            if collider.kind not in (1, 2, 3, 4):
                 raise ValueError(f"{where} is of the unknown kind {collider.kind}")
+            if collider.kind == 4 and not float(collider.cut) > -float(collider.radius):
+                raise ValueError(f"{where}: its plane leaves nothing of the sphere (cut <= -radius)")
             direction = [float(x) for x in collider.normal]
             length = math.sqrt(sum(x * x for x in direction))
             if collider.kind != 2 and abs(length - 1.0) > 1.0e-3:
                 raise ValueError(f"{where}: its normal (or axis) is not a unit vector")
             if float(collider.contact_radius) < 0.0 or (collider.kind != 1 and float(collider.radius) < 0.0):
                 raise ValueError(f"{where} has a negative radius or contact radius")
-            if float(collider.stiffness) < 0.0 or float(collider.friction) < 0.0:
+            if (float(collider.stiffness) < 0.0 or float(collider.friction) < 0.0
+                    or float(collider.face_friction) < 0.0):
                 raise ValueError(f"{where} has a negative stiffness or friction")
         reach = self.config.predictor_passes * self.config.ball_radius
         watch = self.broadphase is not None and self.config.collider_truncation and not self._warned_fast_collider
@@ -641,7 +651,7 @@ class NedoSolver:
                               f"cloth", RuntimeWarning, stacklevel=stacklevel)
                 break
         for collider in colliders:  # the list is taken: directions that are off unit length are made unit
-            if collider.kind in (1, 3):
+            if collider.kind in (1, 3, 4):
                 direction = [float(x) for x in collider.normal]
                 length = math.sqrt(sum(x * x for x in direction))
                 if abs(length - 1.0) > 1.0e-6:

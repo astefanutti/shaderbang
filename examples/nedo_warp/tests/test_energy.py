@@ -1808,5 +1808,113 @@ def test_cylinder_contact_friction():
     return f"{err}; {pushed.sum()} vertices in contact, force along the axis {along.max():.1e} of the force"
 
 
+def np_cut_sphere(col, x):
+    """Signed distance, unit normal, surface motion and friction of a cut sphere (dict) at points ``x``: the
+    nearest of the round part and the face disc (rim included) outside, the shallower of the two inside."""
+    centre = np.asarray(col["point"], np.float64)
+    face = np.asarray(col["normal"], np.float64)
+    radius = col["radius"]
+    cut = min(col["cut"], radius)
+    rim = np.sqrt(max(radius * radius - cut * cut, 0.0))
+    offset = x - centre
+    length = np.linalg.norm(offset, axis=1)
+    height = offset @ face
+    across = offset - height[:, None] * face
+    spread = np.linalg.norm(across, axis=1)
+    # Nearest point of the disc, and of the round part where the ray from the centre meets it.
+    disc = cut * face + across * np.minimum(1.0, rim / np.maximum(spread, 1e-300))[:, None]
+    ball = radius * offset / length[:, None]
+    on_ball = radius * height <= cut * length
+    to_disc = np.linalg.norm(offset - disc, axis=1)
+    to_ball = np.where(on_ball, np.abs(length - radius), np.inf)
+    outside = (length > radius) | (height > cut)
+    use_disc = np.where(outside, to_disc <= to_ball, cut - height <= radius - length)
+    surface = np.where(use_disc[:, None], disc, ball)
+    d = np.where(outside, np.minimum(to_disc, to_ball), -np.minimum(cut - height, radius - length))
+    n = np.where(outside[:, None], (offset - surface) / np.maximum(np.abs(d), 1e-300)[:, None],
+                 np.where(use_disc[:, None], face, offset / length[:, None]))
+    motion = (np.asarray(col["linear"], np.float64) + np.cross(np.asarray(col["angular"], np.float64), surface)
+              + (col["growth"] / radius) * surface)
+    friction = np.where(use_disc, col["face_friction"], col["friction"])
+    return d, n, motion, friction, use_disc
+
+
+@reported
+def test_cut_sphere_contact_friction():
+    """Cut sphere: distance and normal = a reference by nearest candidates; contact + friction = FD (outside,
+    in the band, inside under the face and in the round part); the face (rim included) has its own friction."""
+    rng = np.random.default_rng(13)
+    radius, cut, contact_radius = 0.5, 0.248, 0.002
+    face_normal = np.array([0.1, -1.0, 0.05]) / np.linalg.norm([0.1, -1.0, 0.05])
+    col = dict(point=f32((0.3, 0.25, -0.2)), normal=f32(face_normal), radius=float(np.float32(radius)),
+               cut=float(np.float32(cut)), linear=f32((3e-4, -2e-4, 1e-4)), angular=f32((0.0, 2e-3, 1e-3)),
+               growth=float(np.float32(4e-5)), contact_radius=float(np.float32(contact_radius)),
+               stiffness=float(np.float32(1200.0)), friction=float(np.float32(0.4)),
+               face_friction=float(np.float32(1.7)))
+    struct = E.cut_sphere(col["point"], col["radius"], col["normal"], col["cut"], contact_radius=contact_radius,
+                          stiffness=col["stiffness"], friction=col["friction"], face_friction=col["face_friction"],
+                          linear=col["linear"], angular=col["angular"], growth=col["growth"])
+    col["normal"] = f32(np.array([struct.normal[0], struct.normal[1], struct.normal[2]]))
+    rim = np.sqrt(radius * radius - cut * cut)
+    side = np.cross(col["normal"], [1.0, 0.0, 0.0])
+    side /= np.linalg.norm(side)
+    other = np.cross(col["normal"], side)
+    xs, slips = [], []
+    for gap in np.array([1.5, 0.99, 0.7, 0.3, 0.0, -0.5, -3.0, -20.0]) * contact_radius:
+        for s in np.array([0.0, 0.3, 0.9, 1.1, 5.0, 100.0]) * EPSILON:
+            turn = rng.uniform(0.0, 2.0 * np.pi)
+            ring = np.cos(turn) * side + np.sin(turn) * other
+            # under the face, near the rim on either side of it, and on the round part
+            for where in (rng.uniform(0.0, 0.9) * rim, rim + rng.uniform(-0.02, 0.02)):
+                xs.append(col["point"] + (cut + gap) * col["normal"] + where * ring)
+                slips.append(s)
+            polar = rng.uniform(0.3, 2.5)
+            xs.append(col["point"] + (radius + gap) * (np.cos(polar) * -col["normal"] + np.sin(polar) * ring))
+            slips.append(s)
+    x = f32(np.array(xs))
+    d, n, motion, mu, on_face = np_cut_sphere(col, x)
+    # Away from the places where the nearest surface, or the friction, changes over.
+    offset = x - col["point"]
+    sure = (d > 0.0) | (np.abs((col["cut"] - offset @ col["normal"]) - (radius - np.linalg.norm(offset, axis=1)))
+                        > 1e-4)
+    level = (x - d[:, None] * n - col["point"]) @ col["normal"]
+    sure &= on_face | (level < col["cut"] - 1e-4)
+    x, slips = x[sure], np.asarray(slips)[sure]
+    d, n, motion, mu, on_face = np_cut_sphere(col, x)
+    assert on_face.sum() > 40 and (~on_face).sum() > 40 and (d < 0).sum() > 40, "cases missing"
+
+    distance = wp.zeros(len(x), dtype=float)
+    normal = wp.zeros(len(x), dtype=wp.vec3)
+    wp.launch(_surface_probe, dim=len(x), inputs=[vec3(x), E.collider_array([struct]), distance, normal])
+    check("distance", np.abs(distance.numpy() - d).max(), 2e-6)
+    check("normal", np.abs(normal.numpy() - n)[np.abs(d) > 1e-5].max(), 1e-3)
+
+    current = np.zeros_like(x)
+    for i, s in enumerate(slips):
+        tangent = np.cross(n[i], rng.normal(size=3))
+        tangent /= np.linalg.norm(tangent)
+        current[i] = x[i] - motion[i] - s * tangent
+    current = f32(current)
+    zeros = np.zeros(len(x))
+    got, terms = run_vertex_gradient(x, x, current, zeros, 0.0, [struct], 1)
+    value, load = np_body_contact(d, contact_radius, col["stiffness"])
+    contact_energy = lambda y: np_body_contact(np_cut_sphere(col, y)[0], contact_radius, col["stiffness"])[0]
+    exact = fd_separable(contact_energy, x, 1e-9)
+    frozen = [(mu * load, n.copy(), motion.copy())]
+    lagged = fd_separable(lambda y: np_frozen_body_friction(frozen, y, current, EPSILON), x, 1e-9)
+    # The worst vertex is one 0.99 r out on the round part (2.6e-4 N), where float32 rounds |x - centre| - radius
+    # at 0.5 m: 3.0e-3 of its own force. The floor of vertex_errors, 1e-5 of the largest force (k r and the face's
+    # friction, inside the body: 4.7 N), brings that to 2.5e-3.
+    err = check("contact + friction", vertex_errors(got, exact + lagged), 3e-3)
+    rel = (x - current) - motion
+    tangent = rel - (rel * n).sum(1)[:, None] * n
+    work = mu * load * np_psi(np.linalg.norm(tangent, axis=1), EPSILON)
+    check("body contact energy", relative(terms["body_contact"], value.sum()), 1e-4)
+    check("body friction energy", relative(terms["body_friction"], work.sum()), 1e-3)
+    pressed = load > 0
+    return (f"{err}; {int((pressed & on_face).sum())} vertices pressed by the face, "
+            f"{int((pressed & ~on_face).sum())} by the round part, {int((d < 0).sum())} inside")
+
+
 if __name__ == "__main__":
     sys.exit(1 if main() else 0)

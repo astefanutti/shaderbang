@@ -25,6 +25,8 @@ import warp as wp  # noqa: E402
 
 import cloth_nedo as C  # noqa: E402
 
+C.sphereFlat = False  # the round sphere (NEDO_SPHERE_FLAT=0), whatever the environment says: the flat one's tests are
+#                       in tools/test_cloth_flat_sphere.py
 MARGIN = C.sphereFloorGap  # room the sphere leaves above the ground
 HOP = 5 * 0.5 * 0.85 * 0.6 * 6.0 / 200  # the cloth's growth limit at 200 cells: one ball radius per time step
 LIMITS = (7.0 * HOP / 3.0, HOP)  # its move and growth limits (Cloth._attach)

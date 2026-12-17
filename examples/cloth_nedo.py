@@ -27,6 +27,14 @@ Warp by NeDO, a neural optimiser of the implicit Euler time step whose steps are
 passes through cloth, the sphere or the ground (its Warp port is the package nedo_warp, next to this file), and
 drawn with OpenGL straight to the display by Shaderbang, without a windowing system.
 
+Pressed down onto the ground, the sphere flattens there: its flat face presses the cloth under it onto the ground
+and grips it, so that moving the sphere drags that cloth and turning it twists that cloth into spiral folds (the
+cloth under the face turns with it for a third to half a turn, then the face slips on it). It does not press
+cloth that lies higher than 4 mm, in a heap, a fold or wrinkles: it stops on that cloth and goes over it, so that a
+drag along the ground can end after a few tens of centimetres, on the fold that the face pushes ahead of it (a slow
+drag always does), and the sphere, left up on that fold, then twists the cloth less (an eighth to a third of a
+turn).
+
 It is also an example of an application on Shaderbang: every part of the scene is an Input whose init,
 pre_render, render and post_render Shaderbang calls (the cloth runs a frame of the solver in pre_render), and
 the input devices are read with evdev and hot-plugged.
@@ -66,7 +74,7 @@ Touchscreen Controls
     1 finger on an anchor   Move a locked anchor (it stays locked)
     1 finger elsewhere      Orbit the camera (trackball)
     2-3 fingers             Track, dolly, and rotate the camera
-    4 fingers               Translate the sphere
+    4 fingers               Translate the sphere (down onto the ground: it flattens and grips the cloth)
     5+ fingers              Rotate and resize the sphere
     Ctrl + lift             Lock the grabbed cloth where it is, as a persistent anchor
     Tap (no drag)           Toggle anchor selection
@@ -93,6 +101,8 @@ The solver reads these environment variables:
     NEDO_PULL         stiffness per area of a pointer's pull on its patch [N/m^3] (default: 6.0e4)
     NEDO_PULL_REACH   farthest a pointer leads the cloth it pulls [m] (default: 0.22)
     NEDO_DAMPING      off, minimal, low, medium or high: the cloth presets of the NeDO web demo (default: low)
+    NEDO_SPHERE_FLAT  1 (default): the sphere goes down to the ground and flattens there, its face gripping
+                      the cloth under it; 0: it stops 2 cm above the ground, as before
     NEDO_SPHERE_ROOM  what the sphere does at cloth that did not get out of its way (default: slide):
                       slide, it goes along it or over it; 1, it stands still; 0, it goes through it
     NEDO_WEIGHTS      weight file (NEDW) of the network (default: the converted release checkpoint in
@@ -173,8 +183,8 @@ gravity = 9.80665  # [m/s^2], along -y
 frameTime = 1.0 / 30.0  # [s]
 epsilon = sys.float_info.epsilon
 
-# The sphere keeps sphereFloorGap between it and the ground, room for cloth caught under it (Sphere.translate,
-# Sphere.resize, Cloth._sphere_slide). A pointer's target stays `thickness` outside the sphere, and seen from
+# The sphere keeps sphereFloorGap between it and the ground, room for cloth caught under it (sphere_floor, with
+# NEDO_SPHERE_FLAT=0; see sphereFlat). A pointer's target stays `thickness` outside the sphere, and seen from
 # below the ground a pointer drags cloth within 2 x thickness of the ground along it (Cloth._pointer_target) [m].
 thickness = 0.001
 sphereFloorGap = 0.02
@@ -233,6 +243,46 @@ if nedoDamping not in nedoDampingPresets:
 nedoSphereRoom = (os.environ.get("NEDO_SPHERE_ROOM") or "slide").lower()
 if nedoSphereRoom not in ("0", "1", "slide"):
     raise ValueError(f"NEDO_SPHERE_ROOM={nedoSphereRoom}: choose one of 0, 1, slide")
+# The sphere at the ground (NEDO_SPHERE_FLAT): 1, it goes down into the ground, its centre down to a frame's move
+# above sphereLow (sphere_floor: 93 mm at 200 cells and 5 steps, a face of 0.49 m radius on the sphere of 0.5 m; 183
+# mm and 0.47 m at 10 steps), and is cut flat sphereCut above it: its face presses the cloth under it onto the ground
+# and carries it along; 0, it stays sphereFloorGap above the ground. The face is at the height of the contact radius
+# of the colliders (cloth that lies on the ground rests 1.94 mm above it), so that its rim goes over that cloth and
+# does not push it ahead: a layer under it is pressed by 0.5 N a vertex on each side. That layer goes with the side
+# that has more friction, the ground's 0.65 or the face's sphereFaceFriction, whatever the press; with 2.0 the face
+# carries it with 0.67 N a vertex: pressed on the cloth lying flat, the cloth under the face follows 83 % of a quick
+# move and 67 % of the first quarter of a turn, and the sheet winds up for about 0.4 turn before the face slips; with
+# 3.0 it winds no further and the sphere stops at half its move (measured). Its round part has the friction of the
+# sphere (0.4) as before, so that a drape slides off it.
+# The flat sphere's moves are fitted to the cloth (Cloth._sphere_room, _sphere_slide) as the round sphere's are, but
+# at the ground (sphere_pressing: its lowest point within one frame's move of sphereLow), where two rules of a ball
+# squashed on the ground hold (sphere_lead). It never comes at the cloth lower than sphereLow: under its face that
+# cloth is at most sphereCut (the contact radius) inside it, where the face presses it back into the gap. And it never
+# runs ahead of the cloth that lies within a frame's move of sphereLow: held by the ground and by the face, that cloth
+# does not get out of its way, and a fold 2 to 40 mm high that the sphere ran into stayed inside it for seconds
+# (measured); the sphere goes over such a fold instead. Its floor keeps that cloth below its centre, where going over
+# it lifts the sphere (with the centre down at sphereCut, that cloth was above the centre: run ahead of, it stayed
+# inside the sphere for 3.6 to 3.9 s in a heap; not run ahead of, it held the sphere at the ground after the turns,
+# measured). Not running ahead of that cloth ends a drag at the ground: the gripped cloth that the face pushes ahead
+# of its rim rises into such a fold, and the sphere rides up onto it (dragged at 2 cm a frame, it stopped after 0.17
+# to 0.34 m of 0.5, 3 to 8 cm up, in 16 of 16 runs; at 6 cm a frame, 5 frames after the press, in 4 of 5 from its
+# floor, after 0.22 to 0.45 m, and in 4 of 12 with its centre at 0.25 m, after 0.22 to 0.25 m, 17 to 20 cm up; 15
+# frames after the press, in 0 of 12 from its floor, measured). It also stops the sphere on cloth that lies in
+# wrinkles higher than sphereLow, its centre 0.3 to 0.5 m up, instead of pressing
+# that cloth. Moved through a heap of cloth near the ground (its centre asked at 0.52 m), it left edges of the heap
+# stretched 3 to 6 times their length 8 s after the lift in 7 of 16 runs, against 1 of 11 with the round sphere
+# (measured): a strip pinched on itself, held where it touches itself by the truncation of the steps, and settling no
+# faster than the cloth at rest around it.
+# Higher cloth, and all the cloth away from the ground, gets out of its way: there the sphere moves as the round one
+# (with the second rule for all the cloth below its centre, a sphere pressed onto a heap moved 1 to 11 cm of 50,
+# and one under the fallen drape could not be moved, measured).
+nedoSphereFlat = os.environ.get("NEDO_SPHERE_FLAT") or "1"
+if nedoSphereFlat not in ("0", "1"):
+    raise ValueError(f"NEDO_SPHERE_FLAT={nedoSphereFlat}: choose 0 or 1")
+sphereFlat = nedoSphereFlat == "1"
+sphereCut = 0.002
+sphereLow = 2.0 * sphereCut
+sphereFaceFriction = 2.0
 
 # Farthest the sphere moves, and most its radius changes, in one frame [m]; faster gestures rubber-band. The cloth
 # sets them when it is attached (Cloth._attach, from prepare, init or init_headless; with several cloths, the last one
@@ -805,11 +855,15 @@ class Cloth(Input):
                                                  dtype=np.float32)
         distance = np.sqrt(np.einsum("ij,ij->i", offset, offset))
         approach = offset @ dc / np.maximum(distance, 1.0e-9) + dr  # of the surface, toward each vertex
+        pressing = sphere_pressing()
+        if pressing:
+            approach[offset[:, 1] < sphereLow - float(sphere.center[1])] = 0.0
         ahead = approach > 0.0  # false for a vertex that is nowhere
         if not ahead.any():
             return 1.0
         gap = distance[ahead] - float(sphere.radius)
-        room = np.maximum(gap, 0.0) + share * np.clip(sphereMoveLimit + gap, 0.0, sphereMoveLimit)
+        lead = sphere_lead(offset, ahead, pressing)
+        room = np.maximum(gap, 0.0) + share * np.clip(lead + gap, 0.0, lead)
         return min(1.0, float((room / approach[ahead]).min()))
 
     # `_sphere_slide`: most vertices (and the ground) whose room the move is fitted to, and how far inside
@@ -845,11 +899,15 @@ class Cloth(Input):
         # the growth.
         reach = np.linalg.norm(dc) + abs(dr)
         near = (distance > 1.0e-9) & (distance - float(sphere.radius) < 3.0 * reach + 1.0e-4)
+        pressing = sphere_pressing()
+        if pressing:
+            near &= offset[:, 1] >= sphereLow - center[1]
         normal = offset[near] / distance[near, None]
         gap = distance[near] - float(sphere.radius)
-        room = np.maximum(gap, 0.0) + share * np.clip(sphereMoveLimit + gap, 0.0, sphereMoveLimit)
+        lead = sphere_lead(offset, near, pressing)
+        room = np.maximum(gap, 0.0) + share * np.clip(lead + gap, 0.0, lead)
         # Along each normal the move may be this long; the last one is the ground's.
-        floor_y = float(sphere.radius) + dr + sphereFloorGap
+        floor_y = sphere_floor(float(sphere.radius) + dr)
         normal = np.vstack((normal, [0.0, -1.0, 0.0]))
         most = np.append(room - dr - self.slideSlack, center[1] - floor_y)
         fitted = []
@@ -889,11 +947,16 @@ class Cloth(Input):
             key = (tuple(end), radius, tuple(dc / count), dr / count, tuple(turn / count))
             motion = dict(contact_radius=self.contactRadius, friction=0.4, linear=dc / count,
                           angular=turn / count, growth=dr / count)
+            if sphereFlat:
+                body = colliders.cut_sphere(end, radius, (0.0, -1.0, 0.0), end[1] - sphereCut,
+                                            face_friction=sphereFaceFriction, **motion)
+            else:
+                body = colliders.sphere(end, radius, **motion)
             self.driver.set_colliders(k, [
                 colliders.half_space((0.0, 0.0, 0.0), (0.0, 1.0, 0.0), contact_radius=self.contactRadius,
                                      friction=0.65),
-                colliders.sphere(end, radius, **motion),
-            ], key=(count,) + key)
+                body,
+            ], key=(count, sphereFlat, sphereCut, sphereFaceFriction) + key)
 
     def update_mesh(self):
         self.normals.zero_()
@@ -1003,6 +1066,29 @@ class Cloth(Input):
         t = wp.dot(e2, q) * inv
         if wp.abs(t - d) < 1.0e-6:
             face_out[0] = f
+
+
+def sphere_floor(radius):
+    """Lowest height of the centre of a sphere of this radius: one frame's move above sphereLow (sphereFlat: the cloth
+    near the ground that it does not run into, sphere_lead, then always lies below its centre), or sphereFloorGap
+    between it and the ground."""
+    return sphereLow + sphereMoveLimit if sphereFlat else radius + sphereFloorGap
+
+
+def sphere_pressing():
+    """Whether the flat sphere is at the ground (see sphereFlat): its lowest point, as a whole sphere, is within
+    one frame's move of the cloth that lies on the ground."""
+    return sphereFlat and float(sphere.center[1]) - float(sphere.radius) < sphereLow + sphereMoveLimit
+
+
+def sphere_lead(offset, which, pressing):
+    """How far the surface of the sphere may run ahead of the vertices ``which`` (at ``offset`` [n, 3] from its
+    centre) that do not get out of its way: what the time steps of a frame move cloth out of it, sphereMoveLimit.
+    At the ground (``pressing``), not at all for those within a frame's move of sphereLow (see sphereFlat)."""
+    if not pressing:
+        return sphereMoveLimit
+    low = offset[which, 1] < sphereLow + sphereMoveLimit - float(sphere.center[1])
+    return sphereMoveLimit * ~low
 
 
 def nearest_within(wanted, normals, most):
@@ -1176,6 +1262,7 @@ varying vec3 eyeNormal;
 varying vec3 objectPosition;
 void main() {
     eyePosition = (gl_ModelViewMatrix * gl_Vertex).xyz;
+    gl_ClipVertex = vec4(eyePosition, 1.0);  // for the cut of the flat sphere (Sphere.draw)
     eyeNormal = gl_NormalMatrix * gl_Normal;
     objectPosition = gl_Vertex.xyz;
     gl_Position = ftransform();
@@ -1507,12 +1594,12 @@ class Sphere(Input):
     def translate(self, dc: wp.vec3):
         self.dc += dc
         # At most sphereMoveLimit a frame (Cloth._attach); faster gestures rubber-band, and Cloth.simulate
-        # applies the limit again to the frame. Never closer to the ground than sphereFloorGap, room for cloth
-        # caught under it. That test is on the whole move of the frame (while paused, the moves of several
-        # frames add up), before the limit, so that the part of a move that goes into the ground does not use
-        # the limit up, and again after it: the limit scales down a lift that `resize` gave a sphere growing at
-        # the ground, and the move can then be longer than the limit by that lift.
-        floor_y = self.radius + self.dr + sphereFloorGap
+        # applies the limit again to the frame. Never lower than sphere_floor (sphereFloorGap above the ground, or
+        # the flat sphere's floor). That test is on the whole move of the frame (while paused, the
+        # moves of several frames add up), before the limit, so that the part of a move that goes into the ground
+        # does not use the limit up, and again after it: the limit scales down a lift that `resize` gave a sphere
+        # growing at the ground, and the move can then be longer than the limit by that lift.
+        floor_y = sphere_floor(self.radius + self.dr)
         if self.center[1] + self.dc[1] < floor_y:
             self.dc = wp.vec3(self.dc[0], floor_y - self.center[1], self.dc[2])
         l = wp.length(self.dc)
@@ -1526,8 +1613,8 @@ class Sphere(Input):
 
     def resize(self, dr: float):
         self.dr = max(-sphereGrowLimit, min(sphereGrowLimit, self.dr + dr))
-        # A sphere that grows near the ground is lifted with it (the gap of translate).
-        floor_y = self.radius + self.dr + sphereFloorGap
+        # A sphere that grows near the ground is lifted with it (the gap of translate); a flat one widens its face.
+        floor_y = sphere_floor(self.radius + self.dr)
         if self.center[1] + self.dc[1] < floor_y:
             lift = wp.vec3(0.0, floor_y - self.center[1] - self.dc[1], 0.0)
             self.dc += lift
@@ -1539,6 +1626,14 @@ class Sphere(Input):
         self.draw(self.center + self.dc, self.radius + self.dr, self.dq * self.quat)
 
     def draw(self, pos: wp.vec3, rad: float, quat: wp.quat, fill=True):
+        # The flat sphere (sphereFlat) is cut where it reaches below sphereCut, as its collider is: the part under
+        # that plane is clipped off (the plane is given in world coordinates: the modelview holds the camera's
+        # view here; the programs of ClipLook write gl_ClipVertex) and its face is drawn as a disc, as
+        # examples/cloth_xpbd_dat.py draws its ball.
+        cut = sphereFlat and pos[1] - rad < sphereCut
+        if cut:
+            glClipPlane(GL_CLIP_PLANE0, (0.0, 1.0, 0.0, -sphereCut))
+            glEnable(GL_CLIP_PLANE0)
         rot = wp.quat_to_matrix(quat)
         glPushMatrix()
         glMultMatrixf(wp.mat44(
@@ -1560,6 +1655,18 @@ class Sphere(Input):
             gluSphere(self._quad, rad, 40, 40)
         glUseProgram(0)
         glPopMatrix()
+        if cut:
+            glDisable(GL_CLIP_PLANE0)
+            face = math.sqrt(max(rad * rad - (sphereCut - pos[1]) ** 2, 0.0))
+            colour = ClipLook.SPHERE if fill else ClipLook.SPHERE_LINES
+            glPushMatrix()
+            glTranslatef(pos[0], sphereCut, pos[2])
+            glRotatef(90.0, 1.0, 0.0, 0.0)  # the disc's normal, +z, turned to face the ground
+            clip_look().use_surface(colour, colour, 0.35, 60.0)
+            glPolygonMode(GL_FRONT_AND_BACK, GL_FILL if fill else GL_LINE)
+            gluDisk(self._quad, 0.0, face, 40, 1)
+            glUseProgram(0)
+            glPopMatrix()
 
     def post_render(self, **kwargs):
         if state & (State.RUN | State.STEP):

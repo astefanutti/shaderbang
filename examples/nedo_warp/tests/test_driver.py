@@ -290,6 +290,43 @@ def test_colliders_keep_the_cloth_out():
     return ", ".join(f"{name}: ground {least[0]:+.1e} m, body {least[1]:+.1e} m" for name, least in worst.items())
 
 
+def _cut_sphere_depth(positions, centre, radius, height):
+    """How far each position is inside a sphere cut flat at ``height`` (its face facing down), 0 outside."""
+    offset = positions.astype(np.float64) - np.asarray(centre, dtype=np.float64)
+    return np.maximum(np.minimum(radius - np.linalg.norm(offset, axis=1), positions[:, 1] - height), 0.0)
+
+
+def test_cut_sphere_presses_the_cloth():
+    """A sphere cut flat 2 mm above the ground comes down on a sheet lying on it, presses it, carries it
+    sideways and lifts off: no vertex ends a frame inside it or under the ground, no crossing."""
+    side, radius, face = 41, 0.3, 0.002
+    driver, host, inverse_mass, rest = _sheet(side, 0.002)
+    ground = E.half_space((0, 0, 0), (0, 1, 0), friction=0.65)
+    centre = np.array([0.0, 0.45, 0.0])
+    path = ([np.array([0.0, -0.03, 0.0])] * 9 + [np.zeros(3)] * 3 + [np.array([0.01, 0.0, 0.0])] * 10
+            + [np.zeros(3)] * 2 + [np.array([0.0, 0.03, 0.0])] * 6)
+    under = np.abs(rest[:, 0]) + np.abs(rest[:, 2]) < 0.1  # under the face once it is down
+    deepest, lowest, moved = 0.0, np.inf, 0.0
+    for index, move in enumerate(path):
+        start = centre.copy()
+        centre = centre + move
+        for step in range(driver.steps):
+            at = start + (step + 1) / driver.steps * move
+            driver.set_colliders(step, [ground, E.cut_sphere(at, radius, (0, -1, 0), at[1] - face, friction=0.4,
+                                                             face_friction=2.0, linear=move / driver.steps)])
+        positions = _frame(driver, host, inverse_mass)
+        assert np.isfinite(positions).all()
+        deepest = max(deepest, float(_cut_sphere_depth(positions, centre, radius, face).max()))
+        lowest = min(lowest, float(positions[:, 1].min()))
+        if index == 23:  # the end of the move sideways
+            moved = float(np.median(positions[under, 0] - rest[under, 0]))
+    assert lowest > -1.0e-5, f"a vertex {-lowest:.2e} m under the ground"
+    assert deepest < 1.0e-5, f"a vertex {deepest:.2e} m inside the cut sphere"
+    assert moved > 0.05, f"the pressed cloth went {moved:.3f} m of the 0.1 m the face went"
+    assert diagnostics.count_intersections(driver.positions, driver.model) == 0
+    return f"deepest inside {deepest:.1e} m, lowest {lowest:+.1e} m, pressed cloth carried {moved:.3f} of 0.1 m"
+
+
 def test_pair_lists_grow():
     """Pair lists far too short: the cloth stands still rather than cross, the lists grow, and it goes on."""
     side = 81
@@ -410,11 +447,34 @@ def _nearest_allowed(steps, normals, rooms):
     return best
 
 
+def _cut_surface(offset, face, radius, cut):
+    """Signed distance and outward normal of a sphere cut flat ``cut`` from its centre (face normal ``face``):
+    the nearer of the round part and the face disc outside, the shallower of the two inside."""
+    rim = np.sqrt(max(radius * radius - cut * cut, 0.0))
+    length = np.linalg.norm(offset, axis=1)
+    height = offset @ face
+    across = offset - height[:, None] * face
+    spread = np.linalg.norm(across, axis=1)
+    disc = cut * face + across * np.minimum(1.0, rim / np.maximum(spread, 1e-300))[:, None]
+    to_disc = np.linalg.norm(offset - disc, axis=1)
+    to_ball = np.where(radius * height <= cut * length, np.abs(length - radius), np.inf)
+    outside = (length > radius) | (height > cut)
+    use_disc = np.where(outside, to_disc <= to_ball, cut - height <= radius - length)
+    surface = np.where(use_disc[:, None], disc, radius * offset / length[:, None])
+    distance = np.where(outside, np.minimum(to_disc, to_ball), -np.minimum(cut - height, radius - length))
+    normal = np.where(outside[:, None], (offset - surface) / np.maximum(np.abs(distance), 1e-300)[:, None],
+                      np.where(use_disc[:, None], face, offset / length[:, None]))
+    return distance, normal
+
+
 def _surface(shape, positions):
-    """Signed distance and outward normal of a collider ``(kind, point, direction, radius)`` at each position."""
-    kind, point, direction, radius = shape
+    """Signed distance and outward normal of a collider ``(kind, point, direction, radius[, cut])`` at each
+    position."""
+    kind, point, direction, radius = shape[:4]
     offset = positions - np.asarray(point, dtype=np.float64)
     axis = np.asarray(direction, dtype=np.float64)
+    if kind == "cut":
+        return _cut_surface(offset, axis / np.linalg.norm(axis), radius, shape[4])
     if kind == "plane":
         return offset @ axis, np.broadcast_to(axis, positions.shape)
     if kind == "cylinder":
@@ -491,6 +551,19 @@ def test_step_on_one_collider_next_to_another():
                   [ground, E.half_space((0.0, 1.0e-3, 0.0), lid)], [ground_shape, ("plane", (0.0, 1.0e-3, 0.0), lid, 0.0)],
                   np.stack((along, rng.uniform(0.02, 0.98, count) * (1.0e-3 + along * np.tan(tilt)),
                             rng.uniform(-0.1, 0.1, count)), 1)))
+    # A sphere cut flat 2 mm above the ground: pinched between its face and the ground, and around its rim.
+    face = 2.0e-3
+    flat_centre = (0.0, 0.25, 0.0)
+    flat = ("cut", flat_centre, (0, -1, 0), 0.5, flat_centre[1] - face)
+    flat_body = E.cut_sphere(flat_centre, 0.5, (0, -1, 0), flat_centre[1] - face)
+    rim = np.sqrt(0.25 - (flat_centre[1] - face) ** 2)
+    out = rim * np.sqrt(rng.uniform(0.0, 1.0, count))
+    cases.append(("pinched in the gap of 2 mm under a flat face", [flat_body, ground], [flat, ground_shape],
+                  np.stack((out * np.cos(turn), rng.uniform(2.0e-5, face - 2.0e-5, count), out * np.sin(turn)), 1)))
+    out = rim + rng.uniform(-0.01, 0.01, count)
+    cases.append(("around the rim of a flat face", [flat_body, ground], [flat, ground_shape],
+                  onto(flat, np.stack((out * np.cos(turn), rng.uniform(0.0, 0.01, count), out * np.sin(turn)), 1),
+                       -1.0e-6, 1.0e-4)))
     # Three colliders.
     wall = (-1.0, 0.0, 0.0)
     cases.append(("on a ball on the ground with a wall through it",
@@ -567,11 +640,14 @@ def test_step_on_one_collider_next_to_another():
 def _point_distances(positions, colliders):
     """Signed distance of every position to each collider ``(kind, point, direction, radius)``: ``[n, k]``."""
     out = []
-    for kind, point, direction, radius in colliders:
+    for shape in colliders:
+        kind, point, direction, radius = shape[:4]
         offset = positions - np.asarray(point, dtype=np.float64)
         axis = np.asarray(direction, dtype=np.float64)
         axis = axis / np.linalg.norm(axis)
-        if kind == "plane":
+        if kind == "cut":
+            out.append(_cut_surface(offset, axis, radius, shape[4])[0])
+        elif kind == "plane":
             out.append(offset @ axis)
         elif kind == "sphere":
             out.append(np.linalg.norm(offset, axis=1) - radius)

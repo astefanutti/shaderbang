@@ -80,6 +80,7 @@ COLLIDER_NONE = wp.constant(0)
 COLLIDER_HALF_SPACE = wp.constant(1)
 COLLIDER_SPHERE = wp.constant(2)
 COLLIDER_CYLINDER = wp.constant(3)
+COLLIDER_CUT_SPHERE = wp.constant(4)
 
 DET_FLOOR = wp.constant(1.0e-20)
 """Below this value of ``det = J^2`` the membrane density continues linearly in ``det``."""
@@ -90,13 +91,21 @@ class Collider:
     """An analytic collider, its motion over the step and its contact law."""
 
     kind: int
-    """0 none, 1 half-space, 2 sphere, 3 infinite cylinder."""
+    """0 none, 1 half-space, 2 sphere, 3 infinite cylinder, 4 cut sphere (the part of a sphere on one side of a
+    plane)."""
     point: wp.vec3
-    """Half-space: a point of the plane. Sphere: centre at the end of the step. Cylinder: a point of the axis."""
+    """Half-space: a point of the plane. Sphere, cut sphere: centre at the end of the step. Cylinder: a point of
+    the axis."""
     normal: wp.vec3
-    """Half-space: unit normal pointing out of the solid. Cylinder: unit direction of the axis. Unused for a sphere."""
+    """Half-space: unit normal pointing out of the solid. Cylinder: unit direction of the axis. Cut sphere: unit
+    normal of its flat face, pointing out of the solid. Unused for a sphere."""
     radius: float
-    """Radius of the sphere or of the cylinder at the end of the step."""
+    """Radius of the sphere, cut sphere or cylinder at the end of the step."""
+    cut: float
+    """Cut sphere: distance from ``point`` along ``normal`` of the plane of its flat face (above ``-radius``; from
+    ``radius`` on, the plane misses the sphere)."""
+    face_friction: float
+    """Cut sphere: Coulomb coefficient of its flat face, rim included (``friction`` is that of its round part)."""
     linear: wp.vec3
     """Translation of the body over the step."""
     angular: wp.vec3
@@ -194,15 +203,75 @@ def friction_work(relative: wp.vec3, normal: wp.vec3, load: float, epsilon: floa
 
 
 @wp.func
+def _cut_sphere_surface(collider: Collider, x: wp.vec3):
+    """Signed distance and unit normal of a cut sphere: the round part, the flat face or the rim between them,
+    whichever holds the nearest point of the solid (inside it, whichever surface is nearer)."""
+    face = collider.normal
+    radius = collider.radius
+    cut = wp.min(collider.cut, radius)
+    offset = x - collider.point
+    length = wp.length(offset)
+    height = wp.dot(offset, face)
+    across = offset - height * face
+    spread = wp.length(across)
+    round_normal = -face
+    if length > 0.0:
+        round_normal = offset / length
+    round_distance = length - radius
+    face_distance = height - cut
+    rim = wp.sqrt(wp.max(radius * radius - cut * cut, 0.0))
+    if round_distance <= 0.0 and face_distance <= 0.0:  # inside: the nearer surface
+        if face_distance > round_distance:
+            return face_distance, face
+        return round_distance, round_normal
+    if face_distance >= 0.0 and spread <= rim:  # over the face
+        return face_distance, face
+    if height * radius <= cut * length:  # the nearest point of the whole sphere is on the round part
+        return round_distance, round_normal
+    out = wp.vec3(0.0)
+    if spread > 0.0:
+        out = across / spread
+    # Nearest to the rim. Within float32 rounding of the rim (1e-8 m at 0.5 m) the direction of `corner` is
+    # noise; it is kept between the normals of the two surfaces that meet there (the round part's, at angle
+    # `edge` from the plane of the face, and the face's), where any plane through the rim leaves the solid on
+    # one side: the clip of the solver (solver._clip) bounds a step by that plane.
+    along = spread - rim
+    up = height - cut
+    distance = wp.sqrt(along * along + up * up)
+    edge_along = rim / radius
+    edge_up = cut / radius
+    if along * edge_up > up * edge_along:  # beyond the round part's normal
+        along = edge_along
+        up = edge_up
+    if along < 0.0:  # beyond the face's normal
+        along = 0.0
+        up = 1.0
+    scale = wp.sqrt(along * along + up * up)
+    normal = face
+    if scale > 0.0:
+        normal = (along * out + up * face) / scale
+    return distance, normal
+
+
+@wp.func
 def collider_surface(collider: Collider, x: wp.vec3):
     """Signed distance of ``x`` to the collider, unit normal, and motion over the step of the surface point.
 
-    The surface point is ``p = x - d n``; its motion is ``linear + angular x (p - point) + growth n``.
+    The surface point is ``p = x - d n``; its motion is ``linear + angular x (p - point) + growth n``, and on a
+    cut sphere ``linear + angular x (p - point) + growth (p - point) / radius`` (the body scaled about its
+    centre: ``growth n`` on the round part).
     At the exact centre of a sphere the normal is ``(0, 1, 0)``; on the axis of a cylinder it is a direction
     across the axis.
     """
     normal = collider.normal
     distance = wp.dot(x - collider.point, normal)
+    if collider.kind == COLLIDER_CUT_SPHERE:
+        distance, normal = _cut_sphere_surface(collider, x)
+        surface = x - distance * normal
+        relative = surface - collider.point
+        motion = (collider.linear + wp.cross(collider.angular, relative)
+                  + (collider.growth / wp.max(collider.radius, 1.0e-12)) * relative)
+        return distance, normal, motion
     if collider.kind == COLLIDER_SPHERE:
         offset = x - collider.point
         length = wp.length(offset)
@@ -247,7 +316,12 @@ def body_contact_terms(
                 energy += value
                 contact_gradient -= load * normal
                 relative = (x_i - current_i) - motion
-                f_value, f_gradient = friction_work(relative, normal, collider.friction * load, epsilon)
+                friction = collider.friction
+                if collider.kind == COLLIDER_CUT_SPHERE:  # the nearest point on the plane: the face or its rim
+                    level = wp.dot(x_i - distance * normal - collider.point, collider.normal)
+                    if level >= wp.min(collider.cut, collider.radius) - 1.0e-6 * wp.max(collider.radius, 1.0):
+                        friction = collider.face_friction
+                f_value, f_gradient = friction_work(relative, normal, friction * load, epsilon)
                 work += f_value
                 slip_gradient += f_gradient
     return energy, work, contact_gradient, slip_gradient
@@ -774,6 +848,22 @@ def sphere(centre, radius, *, contact_radius=0.002, stiffness=1000.0, friction=0
     collider.contact_radius = float(contact_radius)
     collider.stiffness = float(stiffness)
     collider.friction = float(friction)
+    return collider
+
+
+def cut_sphere(centre, radius, face_normal, cut, *, contact_radius=0.002, stiffness=1000.0, friction=0.6,
+               face_friction=None, linear=(0.0, 0.0, 0.0), angular=(0.0, 0.0, 0.0), growth=0.0) -> Collider:
+    """A sphere cut flat by a plane: the part of the ball ``|x - centre| <= radius`` with
+    ``(x - centre) . face_normal <= cut``. ``face_normal`` (normalised here) points out of the solid through the
+    flat face; ``face_friction`` (default: ``friction``) is the friction of the face and its rim."""
+    n = np.asarray(face_normal, dtype=np.float64)
+    n = n / np.linalg.norm(n)
+    collider = sphere(centre, radius, contact_radius=contact_radius, stiffness=stiffness, friction=friction,
+                      linear=linear, angular=angular, growth=growth)
+    collider.kind = 4
+    collider.normal = wp.vec3(*map(float, n))
+    collider.cut = float(cut)
+    collider.face_friction = float(friction if face_friction is None else face_friction)
     return collider
 
 
