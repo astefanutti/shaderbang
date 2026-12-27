@@ -175,12 +175,12 @@ class SolverConfig:
     the inner one follow them only by a share of their gap at each hop."""
 
     held_out: bool = False
-    """Read the force that the contact step holds by a size of its own. The network divides every gradient by one root mean
-    square over the whole cloth. Cloth wound tight is locked: the truncation lets next to nothing of its steps through,
+    """Read the force that the contact step holds by a size of its own. The network divides every gradient by one root
+    mean square over the whole cloth. Cloth wound tight is locked: the truncation lets next to nothing of its steps through,
     whatever the network asks, and the force left there is the contacts' to hold, not one that the iterations can lower.
     In the one size it hides the rest: a vertex of a loose fold reads its own weight as nothing, and the fold goes on
-    swinging. With this each vertex's gradient is split by the share of its last step that was let through: that share is
-    read by the size of what acts, the rest by the size of the whole, as without it (`_acting_force`, `_read_force`).
+    swinging. With this each vertex's gradient is split by the share of its last step that was let through: that share
+    is read by the size of what acts, the rest by the size of the whole, as without it (`_acting_force`, `_read_force`).
     The whole gradient by the size of what acts would do for the loose cloth, but it asks steps of the locked cloth many
     times as long, and those grind its closest edges through each other."""
 

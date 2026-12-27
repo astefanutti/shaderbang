@@ -1510,8 +1510,8 @@ def test_stack_lays_the_cloth_inside_at_the_surface():
 
 
 def test_held_force_has_its_own_size():
-    """With `SolverConfig.held_out` the network reads the share of a gradient that acts by the size of what acts, and the
-    share that the contact step holds by the size of the whole, as without the setting; a vertex that was asked nothing
+    """With `SolverConfig.held_out` the network reads the share of a gradient that acts by the size of what acts, and
+    the share that the contact step holds by the size of the whole, as without the setting; a vertex that was asked nothing
     counts whole. Where nothing is held, and where everything is, it reads what it reads without the setting. On a CUDA
     device both forward passes of the network are tried."""
     said = [_held_force(network) for network in (("tiles", "native") if wp.get_device().is_cuda else ("tiles",))]

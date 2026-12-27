@@ -129,14 +129,15 @@ The solver reads these environment variables:
                       time of the cloth, and cloth is wound less far by the same turn. Space, Right and the time-step
                       mode (S) are as before.
                       While the sphere grows in cloth wound 2.5 turns (200 cells drawn off screen at 3840 x 2400 on an
-                      RTX 5090, on a 60 Hz display that is played, not a real one, 3 runs of each): without it, 27
-                      pictures a second at 0.90 of real time, and 36 at 1.19 with --triple-buffer, which lets a long
-                      frame borrow from a short one and shows each picture up to a refresh later; at 1, 59 at 0.78, and
-                      58 at 0.94 with --triple-buffer; at 2 with --triple-buffer, 54 to 57 at 1.04 to 1.07 (about the
-                      pace without it, and the picture keeps its rate). With NEDO_TEAR=1 and --triple-buffer, the
-                      cloth wound 2 turns tore in none of 4 runs at 1 and in 4 of 4 at 2, as without it (9 of 9);
-                      wound 2.5 turns it tore in 1 of 3 runs at 1 (4 of 4 without it), and at 1 a knot of 3.5 turns
-                      cut more edges (344 in the middle of 14 runs, against 180 in 16 without it)
+                      RTX 5090, on a 60 Hz display that is played, not a real one, 3 to 5 runs of each): without it, 28
+                      to 30 pictures a second at 0.94 to 1.00 of real time, and 39 to 40 at 1.29 to 1.35 with
+                      --triple-buffer, which lets a long frame borrow from a short one and shows each picture up to a
+                      refresh later; at 1, 59 to 60 at 0.90 to 0.93, and 60 at 1.00 with --triple-buffer; at 2 with
+                      --triple-buffer, 55 to 58 at 1.18 to 1.27 (a little under the pace without it, and the picture
+                      keeps its rate). A frame that ends with a look for cuts (NEDO_TEAR) keeps time for it, as long as
+                      the last one took: at 2 with --triple-buffer, 54 to 57 pictures a second in the growth that tears
+                      cloth wound 2 and 2.5 turns (4 and 8 runs); it tore in all of them, as without NEDO_PACE (4 and 4
+                      runs)
     NEDO_START        where each time step starts the network's iterations (default: adaptive): adaptive, the
                       NeDO release's start, the inertial position moved down by what the vertex fell in the last
                       step; gravity, the NeDO web demo's, the inertial position moved down by g dt^2
@@ -202,16 +203,12 @@ The solver reads these environment variables:
                       NEDO_SPHERE_THICK and NEDO_TEAR are on unless they are given: the sphere goes where the
                       hand sends it, at the ground too; its round surface carries the cloth in front of it out
                       of its way, layer after layer (SolverConfig.stack in nedo_warp/solver.py), and cloth
-                      stretched round it tears. Headless at 200 cells on an RTX 5090, the hand turning by drawn
-                      frames: with the cloth wound round it 2.5 turns it grew to 1.25 m in 2.4 to 2.7 s on the clock
-                      and tore nothing (5 runs; 1.8 to 1.9 s with the slide, 3 runs); 3.5 turns took 2.7 to 3.2 s and
-                      tore the cloth in 2 of 3 runs (NEDO_TEAR). From saved states, knots of 2.5 and 2.75 turns tore
-                      in none of 16 growths, knots of 3 turns in 12 of 48, of 3.25 turns in 14 of 24 and of 3.5 turns
-                      in 16 of 16 (61 to 511 edges). At the ground, pressed, dragged, grown and shrunk at 0.25, 0.5
-                      and 1 m, it followed the hand at every hold (8 runs). By the clock a 60 Hz display runs the
-                      scene at up to twice real time (NEDO_PACE), and the same hand winds the cloth tighter: with
-                      --triple-buffer a hand that turned the sphere 2, 2.5 and 3 times, 2.5 turns in 4 s, tore the
-                      cloth in 2 of 5, 2 of 2 and 6 of 6 runs (95 to 633 edges)
+                      stretched round it tears (NEDO_TEAR). Headless at 200 cells, grown to 1.25 m from saved states,
+                      knots of 3.5 turns tore in 40 of 40 growths (75 to 499 edges), and knots of 3 turns lost more than
+                      10 edges in 13 of 42. By the clock a 60 Hz display runs
+                      the scene at up to twice real time (NEDO_PACE), and the same hand winds the cloth tighter: with
+                      --triple-buffer a hand that turned the sphere 2.5 turns in 4 s tore the cloth in 12 of 12 runs
+                      (313 to 578 edges)
     NEDO_SPHERE_THICK 1 (the default with NEDO_SPHERE_ROOM=0): the flat face rests on the cloth under it,
                       one contact radius for each layer of the thickest pile there, and an edge that runs into
                       the sphere through the face is pushed out round its rim, by at most one ball radius of the
@@ -236,15 +233,16 @@ The solver reads these environment variables:
                       cloth back). 0 (the default otherwise): it does not tear. Headless at 200 cells,
                       the sphere grown to 1.25 m in cloth wound round it, the hand turning by drawn frames: no edge was
                       cut at 2 turns and at 2.5 (3 runs each; before a slid step was bounded, 4 runs of 9 at 2.5 turns
-                      cut 77 to 106), at 3.5 turns 80, 224 and 526 (3 runs; grown 48 times from four states just
-                      before the growth, 47 of them 54 to 412, half of those 125 or fewer, and one 3082). By the clock
-                      the same hand winds the cloth tighter (NEDO_SPHERE_ROOM): with --triple-buffer a hand that
-                      turned the sphere twice in about 3 s tore the cloth in 8 of 8 runs (164 to 496 edges), and 2.5
-                      times in 4 s in 4 of 4 (129 to 1655).
-                      At most 32 vertices are doubled each time, the most stretched first; the others wait,
-                      held, and so do vertices whose lips cannot start apart. No edge is cut at a triangle of a
-                      held vertex until it is doubled, and one whose lips stayed shut is tried again when a new cut
-                      meets it or the cloth round it moves. With NEDO_PULL_HELD=1 two fingers
+                      cut 77 to 106); grown 128 times from four states of tighter knots (up to 3.5 turns), saved just
+                      before the growth, it cut 37 to 445, half of those 190 or fewer. By the clock the same hand winds
+                      the cloth tighter (NEDO_SPHERE_ROOM): with --triple-buffer a hand that turned the sphere twice in
+                      about 3 s tore the cloth in 4 of 4 runs (102 to 361 edges), and 2.5 times in 4 s in 38 of 38 (54 to
+                      434 in 37 of them, half of all 146 or fewer).
+                      A tear can run away: in the other one a knot stayed stretched to many times its length after the
+                      hands were off, the heap crept 5 m along the ground, cloth went through cloth, and it tore on to
+                      1964 edges. R gives the whole cloth back.
+                      A vertex whose lips cannot start apart is held: no edge is cut at a triangle of it until it is
+                      doubled, and it is tried again when the cloth round it moves. With NEDO_PULL_HELD=1 two fingers
                       cannot tear the sheet: their pull is a bounded spring, and the patches slip first
     NEDO_TEAR_STRETCH the stretch across an edge at which the edge is cut (default: 6; from 2 to 12). A property of
                       the cloth: the lower, the weaker. 6 is no measured strength of a fabric: it was fitted so that
@@ -1332,13 +1330,16 @@ class Cloth(Input):
         wp.synchronize_stream()
         if running:
             self.pace.ran(count, self.pace.clock() - began, usual and driver.grown == grown)
+            began = self.pace.clock()
         if tear_due:
             self._tear()
+        if running and self.tearing is not None:
+            self.pace.look(driver.steps - self._untested, self.pace.clock() - began if tear_due else None)
 
     def _tear_due(self, count):
         """Whether a running frame of ``count`` time steps ends with a look for edges to cut: once every nedoSteps time
-        steps, so that how fast the cloth tears (tear.DOUBLED_LIMIT vertices a look), and what the cuts cost, do not
-        depend on how many time steps a frame has."""
+        steps, so that how fast the cloth tears, and what the cuts cost, do not depend on how many time steps a frame
+        has."""
         self._untested += count
         if self._untested < self.driver.steps:
             return False
@@ -1351,8 +1352,8 @@ class Cloth(Input):
         solver made anew with room keeps the next one. Without room (NEDO_TEAR_ROOM=0) every cut makes the solver
         anew, and the frames after it run without a graph until one passes without another cut (a graph captured in
         a frame that cuts would serve that frame alone)."""
-        edges, stretch = self.tearing.found()
-        torn = self.tearing.cut(edges, self.hostPos.numpy(), stretch) if len(edges) or self.tearing.held else None
+        edges, _ = self.tearing.found()
+        torn = self.tearing.cut(edges, self.hostPos.numpy()) if len(edges) or self.tearing.held else None
         if torn is None:
             # the cuts wait for others to meet them, or for their lips to start apart
             self.driver.capture = True

@@ -70,23 +70,34 @@ def _crosses(p, q, a, b, c) -> np.ndarray:
     triangle with a coordinate that is not finite crosses nothing.
     """
     corners = ((a, b, c, p), (a, b, c, q), (p, q, a, b), (p, q, b, c), (p, q, c, a))
-    finite = np.isfinite(np.concatenate((p, q, a, b, c), axis=1)).all(axis=1)
+    crossing = np.isfinite(np.concatenate((p, q, a, b, c), axis=1)).all(axis=1)
     signs = np.zeros((5, len(p)), dtype=np.int64)
-    unsure = np.zeros(len(p), dtype=bool)
-    for k, points in enumerate(corners):
-        with np.errstate(invalid="ignore", over="ignore"):
-            value, bound = _orient(*points)
-        signs[k, finite] = np.sign(value[finite])
-        unsure |= (np.abs(value) <= bound) & (bound > 0.0)  # a bound of zero: every product was zero, exactly
-    for row in np.nonzero(unsure & finite)[0]:
-        signs[0, row] = _orient_exact(a[row], b[row], c[row], p[row])
-        if signs[0, row] == 0:  # an end on the plane: no crossing, whatever the rest
-            continue
-        signs[1, row] = _orient_exact(a[row], b[row], c[row], q[row])
-        if signs[0, row] * signs[1, row] < 0:
-            for k in (2, 3, 4):
+    sure = np.zeros((5, len(p)), dtype=bool)
+
+    def rule_out(ks):
+        """No crossing where signs that are known say so: an end on the plane, a segment through an edge's line, both
+        ends on one side, or two edges passed on different sides."""
+        for k in ks:
+            crossing[sure[k] & (signs[k] == 0)] = False
+            for m in ((1 - k,) if k < 2 else (2, 3, 4)):
+                same = sure[k] & sure[m] & (signs[k] != 0)
+                crossing[same & (signs[k] == signs[m] if k < 2 else signs[k] == -signs[m])] = False
+
+    for ks in ((0, 1), (2, 3, 4)):
+        rows = np.nonzero(crossing)[0]
+        for k in ks:
+            value, bound = _orient(*(points[rows] for points in corners[k]))
+            signs[k, rows] = np.sign(value)
+            sure[k, rows] = (np.abs(value) > bound) | (bound == 0.0)  # a bound of zero: every product was zero, exactly
+        rule_out(ks)
+    for row in np.nonzero(crossing & ~sure.all(axis=0))[0]:
+        for k in range(5):
+            if not sure[k, row]:
                 signs[k, row] = _orient_exact(*(points[row] for points in corners[k]))
-    return finite & (signs[0] * signs[1] < 0) & ((signs[2:] > 0).all(axis=0) | (signs[2:] < 0).all(axis=0))
+            if signs[k, row] == 0 or signs[k, row] == (signs[0, row] if k == 1 else -signs[2, row] if k > 2 else 0):
+                crossing[row] = False
+                break
+    return crossing
 
 
 def find_intersections(positions, model, capacity: int = 1 << 20) -> np.ndarray:

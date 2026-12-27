@@ -31,7 +31,8 @@ class Pace:
         clock: a function that gives the time [s].
 
     Every frame calls `begin` first, then `steps` when the scene runs or `skip` when it does not, `ran` when the time
-    steps are done, and `end` when the picture is drawn.
+    steps are done, and `end` when the picture is drawn. A scene that does something more once in several time steps
+    says so with `look` (a cloth that tears looks for edges to cut).
     """
 
     FRAMES = 30
@@ -53,7 +54,11 @@ class Pace:
         self.cost = 0.0
         """What a time step of the last frame took [s]."""
         self.rest = 0.0
-        """What the last frame took beside its time steps [s]."""
+        """What the last frame took beside its time steps and its look [s]."""
+        self.looked = 0.0
+        """What the last look took [s]: the next one is expected to take as long."""
+        self.until_look = math.inf
+        """Time steps until the next look."""
         self.dropped = 0
         """Time steps that were due and that no frame had time for."""
         self._due = 0.0  # time steps the clock has made due, a part of one included
@@ -61,6 +66,7 @@ class Pace:
         self._start = self._end = None
         self._until = math.inf  # the refresh this frame's picture is for
         self._ran = None
+        self._look = 0.0  # what this frame's look took
 
     def begin(self):
         """A frame starts."""
@@ -68,7 +74,7 @@ class Pace:
         elapsed = 0.0 if self._start is None else max(now - self._start, 0.0)
         # Whether it starts at a refresh: it waited for one.
         waited = self._end is not None and (self.loop == "wait" or now - self._end > self.WAITED)
-        self._start, self._ran = now, None
+        self._start, self._ran, self._look = now, None, 0.0
         self._starts.append((now, waited))
         known, before = self.refresh < math.inf, self._until
         self._find_refresh()
@@ -124,7 +130,11 @@ class Pace:
             return 1
         if self._until == math.inf or self.cost <= 0.0:
             return self.most
-        return max(1, min(self.most, int((self._until - self.SPARE - self._start - self.rest) / self.cost)))
+        time = self._until - self.SPARE - self._start - self.rest
+        count = int(time / self.cost)
+        if count >= self.until_look:  # with the look, or else the steps before it
+            count = max(int((time - self.looked) / self.cost), self.until_look - 1)
+        return max(1, min(self.most, count))
 
     def steps(self) -> int:
         """The time steps this frame runs, one at least."""
@@ -141,6 +151,13 @@ class Pace:
         will not (a graph was captured), and say nothing about it."""
         self._ran = (count, seconds, usual)
 
+    def look(self, until: int, seconds: float | None = None):
+        """The scene looks once in several time steps, next after ``until`` more. ``seconds``: what this frame's look
+        took, None when it had none."""
+        self.until_look = until
+        if seconds is not None:
+            self.looked = self._look = seconds
+
     def end(self):
         """The frame's picture is drawn."""
         if self._start is None:
@@ -150,4 +167,4 @@ class Pace:
             count, seconds, usual = self._ran
             if usual:
                 self.cost = seconds / count
-            self.rest = max(self._end - self._start - seconds, 0.0)
+            self.rest = max(self._end - self._start - seconds - self._look, 0.0)

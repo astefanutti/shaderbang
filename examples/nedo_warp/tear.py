@@ -162,65 +162,70 @@ def _fans(faces: np.ndarray, vertices) -> dict:
     return {int(v): rows[bounds[k]:bounds[k + 1]].tolist() for k, v in enumerate(vertices)}
 
 
-def _parts(faces: np.ndarray, v: int, fan: list, cut: set):
-    """The parts that the cut pairs split the fan of ``v`` into: lists of faces, the largest first (the one with the
-    smallest face among equals)."""
-    parent = {f: f for f in fan}
-
-    def root(f):
-        while parent[f] != f:
-            parent[f] = parent[parent[f]]
-            f = parent[f]
-        return f
-
-    others = {f: set(corners) - {v} for f, corners in zip(fan, faces[fan].tolist())}
-    for i, f in enumerate(fan):
-        for g in fan[i + 1:]:
-            if others[f] & others[g] and (min(f, g), max(f, g)) not in cut:
-                parent[root(f)] = root(g)
-    parts = {}
-    for f in fan:
-        parts.setdefault(root(f), []).append(f)
-    return sorted(parts.values(), key=lambda part: (-len(part), min(part)))
-
-
 def _still_shared(faces: np.ndarray, pairs) -> set:
     """The pairs ``(f, g)`` whose faces still share two vertices."""
     if not pairs:
         return set()
-    both = np.array(sorted(pairs), dtype=np.int64)
+    both = np.array(list(pairs), dtype=np.int64)
     common = (faces[both[:, 0]][:, :, None] == faces[both[:, 1]][:, None, :]).sum(axis=(1, 2))
-    return {(int(f), int(g)) for f, g in both[common == 2]}
+    return set(map(tuple, both[common == 2].tolist()))
 
 
 def splits(faces: np.ndarray, cut: set, vertices, fans: dict | None = None) -> dict:
     """The vertices of ``vertices`` where the cut edges split the fan of faces round them into parts, each with its
-    parts (lists of faces, the largest first: the one that keeps the vertex). ``cut``: face pairs ``(f, g)``,
-    ``f < g``, whose shared edge is cut. Whether a vertex splits depends only on the cut edges at it. ``fans``: the
-    faces round each of ``vertices``, sorted, when the caller has them."""
+    parts (lists of faces, the largest first, the one with the smallest face among equals: the first keeps the
+    vertex). ``cut``: face pairs ``(f, g)``, ``f < g``, whose shared edge is cut. Whether a vertex splits depends only
+    on the cut edges at it. ``fans``: the faces round each of ``vertices``, sorted, when the caller has them."""
+    faces = np.asarray(faces, dtype=np.int64)
+    vertices = np.asarray(sorted(vertices), dtype=np.int64)
     if fans is None:
-        faces = np.asarray(faces, dtype=np.int64)
         fans = _fans(faces, vertices)
-    out = {}
-    for v in sorted(vertices):
-        ranked = _parts(faces, v, fans.get(v, []), cut)
-        if len(ranked) >= 2:
-            out[v] = ranked
-    return out
+    round_each = [fans.get(v, []) for v in vertices.tolist()]
+    face = np.array([f for fan in round_each for f in fan], dtype=np.int64)
+    if not len(face):
+        return {}
+    at = np.repeat(np.arange(len(vertices)), [len(fan) for fan in round_each])
+    count = len(face)
+    # Two faces round a vertex are neighbours when they share another vertex too: each row has two others.
+    corner = np.argmax(faces[face] == vertices[at][:, None], axis=1)
+    others = np.concatenate((faces[face, (corner + 1) % 3], faces[face, (corner + 2) % 3]))
+    key = np.tile(at, 2) * (int(faces.max()) + 1) + others
+    order = np.argsort(key, kind="stable")
+    same = key[order[1:]] == key[order[:-1]]
+    one, two = order[:-1][same], order[1:][same]
+    f, g = face[one % count], face[two % count]
+    if cut:
+        pairs = np.array(list(cut), dtype=np.int64)
+        joined = ~np.isin(np.minimum(f, g) * len(faces) + np.maximum(f, g), pairs[:, 0] * len(faces) + pairs[:, 1])
+        one, two = one[joined], two[joined]
+    beside = np.tile(np.arange(count), 2)  # a row's neighbour across each of its two others, or itself
+    beside[one], beside[two] = two % count, one % count
+    first = np.arange(count)  # the first row of each row's part: its smallest face
+    while True:
+        lower = np.minimum(first, np.minimum(first[beside[:count]], first[beside[count:]]))
+        if np.array_equal(lower, first):
+            break
+        first = lower
+    heads = np.nonzero(first == np.arange(count))[0]
+    split = np.bincount(at[heads], minlength=len(vertices)) >= 2
+    out = {int(v): {} for v in vertices[split]}
+    rows = np.nonzero(split[at])[0]
+    for v, head, f in zip(vertices[at[rows]].tolist(), first[rows].tolist(), face[rows].tolist()):
+        out[v].setdefault(head, []).append(f)
+    return {v: sorted(parts.values(), key=lambda part: (-len(part), part[0])) for v, parts in out.items()}
 
 
 def double(faces: np.ndarray, vertex_count: int, cut: set, split: dict, chosen):
     """The mesh with the vertices of ``chosen`` (keys of ``split``, from `splits`) doubled: ``(faces, origin,
     waiting)`` as `split_vertices` returns them."""
+    parts = [(v, part) for v in sorted(chosen) for part in split[v][1:]]
+    copies = np.array([v for v, _ in parts], dtype=np.int64)
+    renamed = np.array([f for _, part in parts for f in part], dtype=np.int64)
+    copy = np.repeat(np.arange(len(parts)), [len(part) for _, part in parts])
+    corner = np.argmax(faces[renamed] == copies[copy][:, None], axis=1)
     faces = np.array(faces, dtype=np.int32)
-    copies = []
-    for v in sorted(chosen):
-        for part in split[v][1:]:
-            corners = faces[part]
-            corners[corners == v] = vertex_count + len(copies)
-            faces[part] = corners
-            copies.append(v)
-    origin = np.concatenate((np.arange(vertex_count, dtype=np.int64), np.asarray(copies, dtype=np.int64)))
+    faces[renamed, corner] = vertex_count + copy
+    origin = np.concatenate((np.arange(vertex_count, dtype=np.int64), copies))
     return faces, origin, _still_shared(faces, cut)
 
 
@@ -276,6 +281,13 @@ def _apart_along(axis: wp.vec3, p: wp.vec3, q: wp.vec3, a: wp.vec3, b: wp.vec3, 
 
 
 @wp.func
+def _boxes_apart(least: wp.vec3, most: wp.vec3, low: wp.vec3, high: wp.vec3):
+    """Whether two boxes do not meet (they do not either when a side of ``low`` or ``high`` is not a number)."""
+    return not (least[0] <= high[0] and most[0] >= low[0] and least[1] <= high[1] and most[1] >= low[1]
+                and least[2] <= high[2] and most[2] >= low[2])
+
+
+@wp.func
 def _within(p: wp.vec3, q: wp.vec3, a: wp.vec3, b: wp.vec3, c: wp.vec3, slack: float):
     """False only when the segment ``pq`` and the triangle ``abc`` are farther apart than ``slack``: along the
     triangle's normal, or along a direction perpendicular to the segment and to a side of the triangle."""
@@ -287,62 +299,75 @@ def _within(p: wp.vec3, q: wp.vec3, a: wp.vec3, b: wp.vec3, c: wp.vec3, slack: f
                 or _apart_along(wp.cross(d, v - u), s, t, u, v, slack))
 
 
+BLOCK = 16
+"""Parts of a block of `near_pairs`: a triangle looks at the parts of a block when it meets the box round them. Any
+number finds the same pairs."""
+
+
 @wp.kernel
-def _near_pairs(x: wp.array[wp.vec3], faces: wp.array2d[wp.int32], parts: wp.array[wp.vec3i], lo: wp.vec3, hi: wp.vec3,
-                slack: float, count: wp.array[wp.int32], found: wp.array[wp.vec2i]):
+def _near_pairs(x: wp.array[wp.vec3], faces: wp.array2d[wp.int32], parts: wp.array[wp.vec3i],
+                block_lo: wp.array[wp.vec3], block_hi: wp.array[wp.vec3], lo: wp.vec3, hi: wp.vec3, slack: float,
+                count: wp.array[wp.int32], found: wp.array[wp.vec2i]):
     """The pairs of a part and a primitive of the mesh that may come within ``slack`` of each other: a part that is an
     edge ``(p, q, -1)`` and a triangle, a part that is a triangle and a side of a triangle; none that share a vertex.
     ``found``: the part and ``3 f + k`` (triangle ``f``; for a triangle part its side ``k``, from corner ``k`` to the
-    next), in no order; ``count`` can pass the length of ``found``. ``lo``, ``hi``: the box round the parts."""
+    next), in no order; ``count`` can pass the length of ``found``. ``block_lo``, ``block_hi``: the box round each
+    `BLOCK` parts, in their order; ``lo``, ``hi``: the box round all of them."""
     f = wp.tid()
     corner = wp.vec3i(faces[f, 0], faces[f, 1], faces[f, 2])
     a, b, c = x[corner[0]], x[corner[1]], x[corner[2]]
     least, most = wp.min(a, wp.min(b, c)) - wp.vec3(slack), wp.max(a, wp.max(b, c)) + wp.vec3(slack)
     if not (wp.isfinite(a) and wp.isfinite(b) and wp.isfinite(c)):
         return
-    for i in range(3):
-        if least[i] > hi[i] or most[i] < lo[i]:
-            return
-    for k in range(parts.shape[0]):
-        part = parts[k]
-        p, q = x[part[0]], x[part[1]]
-        r = q
-        if part[2] >= 0:
-            r = x[part[2]]
-        low, high = wp.min(p, wp.min(q, r)), wp.max(p, wp.max(q, r))
-        if not (least[0] <= high[0] and most[0] >= low[0] and least[1] <= high[1] and most[1] >= low[1]
-                and least[2] <= high[2] and most[2] >= low[2]):
+    if _boxes_apart(least, most, lo, hi):
+        return
+    for block in range(block_lo.shape[0]):
+        if _boxes_apart(least, most, block_lo[block], block_hi[block]):
             continue
-        if part[2] < 0:
-            if (corner[0] == part[0] or corner[1] == part[0] or corner[2] == part[0] or corner[0] == part[1]
-                    or corner[1] == part[1] or corner[2] == part[1]):
+        for k in range(BLOCK * block, wp.min(BLOCK * (block + 1), parts.shape[0])):
+            part = parts[k]
+            p, q = x[part[0]], x[part[1]]
+            r = q
+            if part[2] >= 0:
+                r = x[part[2]]
+            if _boxes_apart(least, most, wp.min(p, wp.min(q, r)), wp.max(p, wp.max(q, r))):
                 continue
-            if _within(p, q, a, b, c, slack):
-                slot = wp.atomic_add(count, 0, 1)
-                if slot < found.shape[0]:
-                    found[slot] = wp.vec2i(k, 3 * f)
-        else:
-            for side in range(3):
-                u, v = corner[side], corner[(side + 1) % 3]
-                if (u == part[0] or u == part[1] or u == part[2] or v == part[0] or v == part[1] or v == part[2]):
+            if part[2] < 0:
+                if (corner[0] == part[0] or corner[1] == part[0] or corner[2] == part[0] or corner[0] == part[1]
+                        or corner[1] == part[1] or corner[2] == part[1]):
                     continue
-                if _within(x[u], x[v], p, q, r, slack):
+                if _within(p, q, a, b, c, slack):
                     slot = wp.atomic_add(count, 0, 1)
                     if slot < found.shape[0]:
-                        found[slot] = wp.vec2i(k, 3 * f + side)
+                        found[slot] = wp.vec2i(k, 3 * f)
+            else:
+                for side in range(3):
+                    u, v = corner[side], corner[(side + 1) % 3]
+                    if (u == part[0] or u == part[1] or u == part[2] or v == part[0] or v == part[1] or v == part[2]):
+                        continue
+                    if _within(x[u], x[v], p, q, r, slack):
+                        slot = wp.atomic_add(count, 0, 1)
+                        if slot < found.shape[0]:
+                            found[slot] = wp.vec2i(k, 3 * f + side)
 
 
 def near_pairs(positions: np.ndarray, faces: np.ndarray, parts: np.ndarray, slack: float, capacity: int = 1 << 14):
-    """The pairs that `_near_pairs` finds, int [P, 2] (it waits for the device)."""
+    """The pairs that `_near_pairs` finds, int [P, 2] (it waits for the device). Parts that are near each other are best
+    given one after the other."""
     x = wp.array(np.ascontiguousarray(positions, dtype=np.float32), dtype=wp.vec3)
     tri = wp.array(np.ascontiguousarray(faces, dtype=np.int32), dtype=wp.int32)
     corners = positions[np.where(parts < 0, parts[:, :1], parts)]
-    lo, hi = np.nanmin(corners, axis=(0, 1)), np.nanmax(corners, axis=(0, 1))
+    starts = np.arange(0, len(parts), BLOCK)
+    # fmin and fmax leave out coordinates that are not numbers
+    block_lo = np.fmin.reduceat(np.fmin.reduce(corners, axis=1), starts, axis=0)
+    block_hi = np.fmax.reduceat(np.fmax.reduce(corners, axis=1), starts, axis=0)
+    lo, hi = np.fmin.reduce(block_lo, axis=0), np.fmax.reduce(block_hi, axis=0)
     parts_wp = wp.array(np.ascontiguousarray(parts, dtype=np.int32), dtype=wp.vec3i)
+    block_lo, block_hi = (wp.array(box.astype(np.float32), dtype=wp.vec3) for box in (block_lo, block_hi))
     while True:
         count, found = wp.zeros(1, dtype=wp.int32), wp.empty(capacity, dtype=wp.vec2i)
-        wp.launch(_near_pairs, dim=len(faces), inputs=[x, tri, parts_wp, wp.vec3(*lo.tolist()), wp.vec3(*hi.tolist()),
-                                                       slack], outputs=[count, found])
+        wp.launch(_near_pairs, dim=len(faces), inputs=[x, tri, parts_wp, block_lo, block_hi, wp.vec3(*lo.tolist()),
+                                                       wp.vec3(*hi.tolist()), slack], outputs=[count, found])
         total = int(count.numpy()[0])
         if total <= capacity:
             return found[:total].numpy() if total else np.zeros((0, 2), dtype=np.int32)
@@ -370,50 +395,55 @@ def open_lips(positions: np.ndarray, faces: np.ndarray, old_faces: np.ndarray, o
     """
     from .diagnostics import _crosses
 
-    x = np.array(positions, dtype=np.float64)
+    moved = np.array(positions, dtype=np.float32)
     origin = np.asarray(origin, dtype=np.int64)
     count, old_count = len(origin), int(np.max(old_faces)) + 1
-    groups = {}
-    for copy, v in enumerate(origin[old_count:].tolist(), old_count):
-        groups.setdefault(v, [v]).append(copy)
-    if not groups:
-        return x.astype(np.float32), set()
-    # A lip has a doubled vertex or a copy at one of its ends at least: only the edges at those are looked at
-    # (all the faces of such an edge are then among them, so that its count is exact). They are the edges of the
-    # faces at a doubled vertex (the same rows before and after the split), in the faces' order.
-    doubled = np.zeros(old_count, dtype=bool)
-    doubled[list(groups)] = True
-    a, b, c = np.take(doubled, old_faces).T
-    rows = np.nonzero(a | b | c)[0]
-    faces = np.asarray(faces)
-    old_keys, old_p, old_q, _ = _edge_keys(old_faces[rows], old_count)
-    near = doubled[old_p] | doubled[old_q]
-    unique, times = np.unique(old_keys[near], return_counts=True)
-    shared_before = unique[times == 2]
-    keys, p, q, o = _edge_keys(faces[rows], count)
-    near = doubled[origin[p]] | doubled[origin[q]]
-    keys, p, q, o = keys[near], p[near], q[near], o[near]
-    unique, times = np.unique(keys, return_counts=True)
-    before = np.minimum(origin[p], origin[q]) * old_count + np.maximum(origin[p], origin[q])
-    lip = np.isin(keys, unique[times == 1]) & np.isin(before, shared_before)
-    p, q, o = p[lip], q[lip], o[lip]
-
-    def unit(v):
-        return v / np.maximum(np.linalg.norm(v, axis=-1, keepdims=True), 1.0e-30)
-
-    # the members of the groups (the doubled vertices and their copies), group after group
-    group_index = {v: k for k, v in enumerate(groups)}
-    members = np.array([u for group in groups.values() for u in group], dtype=np.int64)
-    sizes = np.array([len(group) for group in groups.values()])
+    if count == old_count:
+        return moved, set()
+    # the groups (the doubled vertices, each with its copies), and their members, group after group
+    copies = np.arange(old_count, count)
+    vertices, group_of_copy = np.unique(origin[copies], return_inverse=True)
+    groups = len(vertices)
+    group_of = np.concatenate((np.arange(groups), group_of_copy))
+    order = np.argsort(group_of, kind="stable")
+    members, group_of = np.concatenate((vertices, copies))[order], group_of[order]
+    sizes = np.bincount(group_of)
     starts = np.cumsum(sizes) - sizes
-    group_of = np.repeat(np.arange(len(groups)), sizes)
     member_of = np.full(count, -1, dtype=np.int64)
     member_of[members] = group_of
     slot = np.full(count, -1, dtype=np.int64)
     slot[members] = np.arange(len(members))
 
-    along = unit(x[q] - x[p])
-    inward = x[o] - x[p]
+    # A lip has a doubled vertex or a copy at one of its ends at least: only the edges at those are looked at
+    # (all the faces of such an edge are then among them, so that its count is exact). They are the edges of the
+    # faces at a doubled vertex (the same rows before and after the split), in the faces' order.
+    doubled = np.zeros(old_count, dtype=bool)
+    doubled[vertices] = True
+    a, b, c = np.take(doubled, old_faces).T
+    rows = np.nonzero(a | b | c)[0]
+    near_corner = np.asarray(faces)[rows].astype(np.int64)
+    old_keys, old_p, old_q, _ = _edge_keys(old_faces[rows], old_count)
+    unique, times = np.unique(old_keys[doubled[old_p] | doubled[old_q]], return_counts=True)
+    shared_before = unique[times == 2]
+    keys, p, q, o = _edge_keys(near_corner, count)
+    near = (slot[p] >= 0) | (slot[q] >= 0)
+    keys, p, q, o = keys[near], p[near], q[near], o[near]
+    unique, once, times = np.unique(keys, return_index=True, return_counts=True)
+    edges = np.stack((p[once], q[once], np.full(len(once), -1)), axis=1)  # each edge at a member once
+    before = np.minimum(origin[p], origin[q]) * old_count + np.maximum(origin[p], origin[q])
+    lip = np.isin(keys, unique[times == 1]) & np.isin(before, shared_before)
+    p, q, o = p[lip], q[lip], o[lip]
+
+    def place(at):
+        """The vertices ``at`` as the solver gets them (float32), in float64."""
+        return moved[at].astype(np.float64)
+
+    def unit(v):
+        return v / np.maximum(np.linalg.norm(v, axis=-1, keepdims=True), 1.0e-30)
+
+    from_p = place(p)
+    along = unit(place(q) - from_p)
+    inward = place(o) - from_p
     inward = unit(inward - np.einsum("ij,ij->i", inward, along)[:, None] * along)
     hint = np.zeros((len(members), 3))
     for end in (p, q):
@@ -421,99 +451,66 @@ def open_lips(positions: np.ndarray, faces: np.ndarray, old_faces: np.ndarray, o
         np.add.at(hint, at[at >= 0], inward[at >= 0])
 
     # each member's own triangles, and the mean of the directions to their other corners
-    near_corner = faces[rows].astype(np.int64)
     at_member = slot[near_corner]
     row, col = np.nonzero(at_member >= 0)
-    fan_slot, fan_row = at_member[row, col], row
-    pairs = np.unique((fan_slot[:, None] * count + near_corner[fan_row]).ravel())
+    pairs = np.unique((at_member[row, col][:, None] * count + near_corner[row]).ravel())
     owner, other = pairs // count, pairs % count
     others = other != members[owner]
     owner, other = owner[others], other[others]
-    direction = unit(x[other] - x[origin[members[owner]]])
+    direction = unit(place(other) - place(origin[members[owner]]))
     spread = np.zeros((len(members), 3))
     np.add.at(spread, owner, direction)
     spread /= np.bincount(owner, minlength=len(members))[:, None]
-    mean = np.empty_like(spread)
-    for k, start in enumerate(starts.tolist()):
-        if sizes[k] == 2:
-            mean[start], mean[start + 1] = spread[start] - spread[start + 1], spread[start + 1] - spread[start]
-        else:
-            group = range(start, start + int(sizes[k]))
-            for i in group:
-                mean[i] = spread[i] - np.mean([spread[j] for j in group if j != i], axis=0)
-    trials = (gap * unit(hint), gap * unit(mean))
+    # every two members of a group: the i-th and the j-th of the groups that have as many
+    twos = [(starts[both] + i, starts[both] + j, both) for j in range(int(sizes.max())) for i in range(j)
+            for both in [np.nonzero(sizes > j)[0]]]
+    rest = np.zeros_like(spread)  # the sum over the other members of the group
+    for i, j, _ in twos:
+        rest[i] += spread[j]
+        rest[j] += spread[i]
+    mean = spread - rest / (sizes[group_of] - 1)[:, None]
+    trials = np.stack((gap * unit(hint), gap * unit(mean), np.zeros((len(members), 3))))
+
+    # a move that leaves two members of a group nearer than half the gap is not tried
+    usable = np.ones((groups, 3), dtype=bool)
+    for i, j, both in twos:
+        usable[both, :2] &= (np.linalg.norm(trials[:2, i] - trials[:2, j], axis=-1) >= 0.5 * gap).T
 
     # An edge can cross a triangle after the moves only if the two come within twice the gap of each other before them
     # (a move takes a vertex ``gap`` away, and float32 rounds it by far less): only such pairs, one of the two at a
-    # copy, are tested. They are found once, on the device.
-    keys, p, q, _ = _edge_keys(near_corner, count)
-    near = (member_of[p] >= 0) | (member_of[q] >= 0)
-    keys, p, q = keys[near], p[near], q[near]
-    _, once = np.unique(keys, return_index=True)
-    parts = np.concatenate((np.stack((p[once], q[once], np.full(len(once), -1)), axis=1), near_corner))
-    largest = float(np.abs(x[near_corner]).max(initial=0.0, where=np.isfinite(x[near_corner])))
-    found = near_pairs(positions, faces, parts, 2.0 * gap + 1.0e-6 * max(1.0, largest))
+    # copy, are tested. They are found once, on the device, the parts near one vertex after the other.
+    parts = np.concatenate((edges, near_corner))
+    parts = parts[np.argsort(np.where(parts < 0, -1, member_of[parts]).max(axis=1), kind="stable")]
+    reach = np.abs(moved[near_corner])
+    largest = float(reach.max(initial=0.0, where=np.isfinite(reach)))
+    found = near_pairs(moved, faces, parts, 2.0 * gap + 1.0e-6 * max(1.0, largest))
     k, f, side = found[:, 0], found[:, 1] // 3, found[:, 1] % 3
-    of_edge = (k < len(once))[:, None]
+    of_edge = (parts[k, 2] < 0)[:, None]
     ends = np.where(of_edge, parts[k, :2], np.stack((faces[f, side], faces[f, (side + 1) % 3]), axis=1))
     tris = np.where(of_edge, faces[f], parts[k])
     pair_group = member_of[np.concatenate((ends, tris), axis=1)]  # [P, 5], -1: not a group
 
-    def crossing(at, which):
-        """The groups of ``which`` where an edge or a triangle at one of the copies (the vertex too) crosses a
-        triangle or an edge of the mesh."""
-        if not which:
-            return set()
-        active = np.zeros(len(groups) + 1, dtype=bool)  # the last one for -1: not a group
-        active[[group_index[v] for v in which]] = True
-        mine = active[pair_group].any(axis=1)
-        seg, tri = at[ends[mine]], at[tris[mine]]
-        hit = _crosses(seg[:, 0], seg[:, 1], tri[:, 0], tri[:, 1], tri[:, 2])
-        hit_groups = set(np.unique(pair_group[mine][hit]).tolist())
-        return {v for v in which if group_index[v] in hit_groups}
-
-    def parted(steps):
-        return all(np.linalg.norm(steps[i] - steps[j]) >= 0.5 * gap
-                   for i in range(len(steps)) for j in range(i + 1, len(steps)))
-
-    usable = [[parted(trial[start:start + size]) for trial in trials]
-              for start, size in zip(starts.tolist(), sizes.tolist())]
-
-    def next_choice(k, trial):
-        while trial < 2 and not usable[k][trial]:
-            trial += 1
-        return trial
-
-    choice = np.array([next_choice(k, 0) for k in range(len(groups))])
-    moved, start = x, x[members]
-    for _ in range(4):
+    # Each group's move: along its lips (0), else along the means (1), else none (2), until nothing crosses. A group
+    # whose copies cross something takes its next move; the pairs at the groups that changed are looked at again.
+    choice = np.argmax(usable, axis=1)
+    start = place(members)
+    hit = np.zeros(len(pair_group), dtype=bool)
+    look = np.ones(len(pair_group), dtype=bool)
+    while True:
         # Checked as the solver gets them, in float32: lips folded flat onto each other can cross by its last bit.
-        chosen = choice[group_of][:, None]
-        to = np.where(chosen == 0, start + trials[0], np.where(chosen == 1, start + trials[1], start))
-        moved[members] = to.astype(np.float32)
-        failed = crossing(moved, [v for v, k in group_index.items() if choice[k] < 2])
-        if not failed:
+        moved[members] = (start + trials[choice[group_of], np.arange(len(members))]).astype(np.float32)
+        seg, tri = place(ends[look]), place(tris[look])
+        hit[look] = _crosses(seg[:, 0], seg[:, 1], tri[:, 0], tri[:, 1], tri[:, 2])
+        failed = np.zeros(groups + 1, dtype=bool)  # the last one for -1: not a group
+        failed[pair_group[hit]] = True
+        failed[:-1] &= choice < 2
+        failed[-1] = False
+        if not failed.any():
             break
-        for v in failed:
-            k = group_index[v]
-            choice[k] = next_choice(k, int(choice[k]) + 1)
-    else:
-        for v in crossing(moved, [v for v, k in group_index.items() if choice[k] < 2]):  # what still crosses stays shut
-            k = group_index[v]
-            choice[k] = 2
-            moved[groups[v]] = start[starts[k]:starts[k] + sizes[k]]
-    return moved.astype(np.float32), {v for v, k in group_index.items() if choice[k] >= 2}
-
-
-DOUBLED_LIMIT = 32
-"""Most vertices `Tearing.cut` doubles in one call: the others that its cuts split wait, held, for the next calls
-(the most stretched go first). It bounds how many groups of copies the lips' check moves and tests, not the pairs
-that it tests, which grow with how packed and how stretched the cloth round them is. A limit of the method; its
-value is chosen on runs: with 16 the cuts fall behind a sphere grown inside a twist of two and a half turns."""
-
-TRIES = 3
-"""Most splits of one call to `Tearing.cut` (each try leaves out the vertices whose lips the last one could not
-open): when the last still shuts some, nothing is doubled in that call. A limit of the method."""
+        first = choice == 0
+        choice = np.where(failed[:-1], np.where(first & usable[:, 1], 1, 2), choice)
+        look = failed[pair_group].any(axis=1)
+    return moved, set(vertices[choice == 2].tolist())
 
 
 class Tearing:
@@ -555,15 +552,11 @@ class Tearing:
         self.root = np.arange(len(self.rest), dtype=np.int64)
         self.waiting = set()
         self.held = set()
-        """Vertices that cuts split but that are not doubled yet: their lips could not start apart (`open_lips`), or
-        the call had doubled `DOUBLED_LIMIT` vertices already."""
-        self._rank = {}
+        """Vertices that cuts split but that are not doubled yet: their lips could not start apart (`open_lips`)."""
         self._ring_v, self._ring_u = np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64)
         self._ring_x = np.zeros((0, 3), dtype=np.float32)
         """Where each held vertex's ring (it and the vertices of the faces round it) was at its last try."""
         self.cuts = 0
-        self.shut_calls = 0
-        """Calls whose last try still shut vertices (`TRIES`): nothing was doubled in them."""
         self._tables()
 
     @property
@@ -680,21 +673,21 @@ class Tearing:
         fresh = ~self._cut[edges]
         return edges[fresh], stretch[fresh]
 
-    def cut(self, edges, positions=None, stretch=None):
+    def cut(self, edges, positions=None):
         """Cut these shared edges (indices of the last search; none: the held vertices are tried again).
 
         Without ``positions``: returns ``origin`` (see `split_vertices`), or None when no vertex was doubled (the
         cuts wait for others). With ``positions`` [N, 3] of the mesh as it is, the lips are opened too
         (`open_lips`), and a vertex whose lips cannot start apart is not doubled this time but held (`held`; its
-        cuts wait): returns ``(origin, positions)`` of the new mesh, or None. At most `DOUBLED_LIMIT` vertices are
-        doubled, those at the edges of largest ``stretch`` (the stretches of ``edges``) first; the others are held
-        too, and tried at the next call. A vertex held because its lips could not start apart is tried again when
-        it or a vertex of the faces round it has moved by more than `LIP_GAP` since its last try (where none of
-        them moved, the lips' check says the same unless the other cloth near the copies moved: a vertex held still,
-        as in a locked patch, waits for its own ring to move). Cloth that keeps moving round a vertex that stays
-        shut has it tried at every call. At most `TRIES` splits are made. An edge of ``edges`` with a
-        triangle at a held vertex is not cut yet (it is found again): cuts round a vertex that cannot open would
-        leave the triangles between them hanging on it, free as soon as it opens.
+        cuts wait): returns ``(origin, positions)`` of the new mesh, or None. Every other vertex that the cuts split
+        is doubled at once: a cut edge that is not open yet still pulls on its two triangles, and cuts that waited
+        for their turn would have the cloth between them stretched on.
+        A held vertex is tried again when it or a vertex of the faces round it has moved by more than `LIP_GAP` since
+        its last try (where none of them moved, the lips' check says the same unless the other cloth near the copies
+        moved: a vertex held still, as in a locked patch, waits for its own ring to move). Cloth that keeps moving
+        round a vertex that stays shut has it tried at every call. An edge of ``edges`` with a triangle at a held
+        vertex is not cut yet (it is found again): cuts round a vertex that cannot open would leave the triangles
+        between them hanging on it, free as soon as it opens.
         """
         edges = np.asarray(edges, dtype=np.int64)
         if len(edges) and self.held:
@@ -702,46 +695,29 @@ class Tearing:
             mark = np.zeros(len(self.rest), dtype=bool)
             mark[np.asarray(sorted(self.held), dtype=np.int64)] = True
             quad = np.concatenate((self.sides[edges, 0], self.sides[edges, 1, 2:3]), axis=1)
-            near = mark[quad].any(axis=1)
-            edges = edges[~near]
-            stretch = None if stretch is None else np.asarray(stretch)[~near]
+            edges = edges[~mark[quad].any(axis=1)]
         retry = self._moved_held(positions)
         if not len(edges) and not retry:
             return None
         self.cuts += len(edges)
         self._cut[edges] = True
-        cut = self.waiting | {(int(f), int(g)) for f, g in self._pairs[edges]}
-        ends = set(retry)
-        if len(edges):
-            tips = self.sides[edges, 0, :2].astype(np.int64)
-            ends.update(np.unique(tips).tolist())
-            if stretch is not None:
-                for (a, b), s in zip(tips.tolist(), np.asarray(stretch, dtype=np.float64).tolist()):
-                    self._rank[a] = max(self._rank.get(a, 0.0), s)
-                    self._rank[b] = max(self._rank.get(b, 0.0), s)
+        cut = self.waiting | set(map(tuple, self._pairs[edges].tolist()))
+        ends = retry | set(self.sides[edges, 0, :2].ravel().tolist())
         n = len(self.rest)
         split = splits(self.faces, cut, ends, self._fan(ends))
-        ranked = sorted(split, key=lambda u: (-self._rank.get(u, 0.0), u))
-        chosen, deferred, keep = set(ranked[:DOUBLED_LIMIT]), set(ranked[DOUBLED_LIMIT:]), set()
-        for _ in range(TRIES):
+        chosen, shut = set(split), set()
+        while True:  # a try leaves out those whose lips the last one could not start apart
             faces, origin, waiting = double(self.faces, n, cut, split, chosen)
             if len(origin) == n or positions is None:
                 break
             positions = np.asarray(positions)
-            moved, shut = open_lips(np.concatenate((positions, positions[origin[n:]])), faces, self.faces, origin)
-            if not shut:
+            moved, still = open_lips(np.concatenate((positions, positions[origin[n:]])), faces, self.faces, origin)
+            if not still:
                 break
-            keep |= shut
-            chosen -= shut  # the next try leaves them out, and takes in no other
-        else:
-            # The last try still shut some: the others were checked beside their moves, so none is doubled now.
-            self.shut_calls += 1
-            keep |= chosen
-            faces, origin = self.faces, np.arange(n, dtype=np.int64)
-            waiting = _still_shared(faces, cut)
-        self.waiting, self.held = waiting, (self.held - ends) | keep | deferred
-        self._rank = {v: self._rank[v] for v in self.held if v in self._rank}
-        self._ring_at(keep, deferred, positions)
+            shut |= still
+            chosen -= still
+        self.waiting, self.held = waiting, (self.held - ends) | shut
+        self._ring_at(shut, positions)
         self._keep_rings()
         if len(origin) == n:
             return None
@@ -751,16 +727,15 @@ class Tearing:
         self._tables(old_faces)
         return origin if positions is None else (origin, moved)
 
-    def _ring_at(self, vertices, untried, positions):
-        """Note where ``vertices`` and the vertices of the faces round them are, at their try; forget the rings of
-        ``untried`` (held without a try: they are tried at the next call)."""
-        if positions is None or not (vertices or untried):
+    def _ring_at(self, vertices, positions):
+        """Note where ``vertices`` and the vertices of the faces round them are, at their try."""
+        if positions is None or not vertices:
             return
         tried = np.asarray(sorted(vertices), dtype=np.int64)
         k, face, _ = self._whole_fans.corners_of(self.faces, tried, self.root[tried])
         count = len(positions)
         key = np.unique(np.repeat(tried[k], 3) * count + self.faces[face].ravel())
-        old = ~np.isin(self._ring_v, np.asarray(sorted(vertices | untried), dtype=np.int64))
+        old = ~np.isin(self._ring_v, tried)
         at = np.asarray(positions, dtype=np.float32)[key % count]
         self._ring_v = np.concatenate((self._ring_v[old], key // count))
         self._ring_u = np.concatenate((self._ring_u[old], key % count))
@@ -772,10 +747,9 @@ class Tearing:
         self._ring_v, self._ring_u, self._ring_x = self._ring_v[mine], self._ring_u[mine], self._ring_x[mine]
 
     def _moved_held(self, positions):
-        """The held vertices to try again: all of them without ``positions``, else those whose ring moved, and those
-        with no ring noted (left out by `DOUBLED_LIMIT`)."""
+        """The held vertices to try again: all of them without ``positions``, else those whose ring moved."""
         if positions is None or not self.held:
             return set(self.held)
         x = np.asarray(positions, dtype=np.float32)
-        moved = np.abs(x[self._ring_u] - self._ring_x).max(axis=1) > LIP_GAP if len(self._ring_u) else np.zeros(0, bool)
-        return (set(np.unique(self._ring_v[moved]).tolist()) & self.held) | (self.held - set(self._ring_v.tolist()))
+        moved = np.abs(x[self._ring_u] - self._ring_x).max(axis=1) > LIP_GAP
+        return set(self._ring_v[moved].tolist()) & self.held

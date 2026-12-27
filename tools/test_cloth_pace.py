@@ -230,6 +230,36 @@ def test_a_throw_has_the_hands_speed():
         C.nedoSphereMass = saved
 
 
+def test_the_look_is_no_part_of_a_frames_rest():
+    """What a look takes is kept apart: the frame after it has all its steps, and a frame that would end with a look
+    has time for it, or runs the steps before it."""
+    now = [0.0]
+    pace = Pace(1.0, STEP, 5, loop="wait", clock=lambda: now[0])
+    pace.refresh, pace.cost, pace.rest, pace._until = 1.0 / 60.0, 0.003, 0.001, 0.0
+
+    def frame(look=0.0):  # at a refresh, with more steps due than fit; ``look``: what its look takes if it has one [s]
+        pace._due = 9.0
+        now[0] = max(now[0], pace._until)
+        pace.begin()
+        count, until = pace.steps(), pace.until_look
+        now[0] += count * 0.003
+        pace.ran(count, count * 0.003)
+        now[0] += look if count >= until else 0.0
+        pace.look(5 if count >= until else until - count, look if count >= until else None)
+        now[0] += 0.001
+        pace.end()
+        return count, now[0] < pace._until
+
+    pace.look(1)
+    assert frame(0.008) == (4, False)  # the first look that takes long is not foreseen: this frame is late
+    assert abs(pace.rest - 0.001) < 1e-9 and abs(pace.looked - 0.008) < 1e-9, (pace.rest, pace.looked)
+    assert frame() == (4, True)  # no look in it: as many as fit
+    assert frame(0.008) == (2, True)  # those that fit with the look
+    pace.look(3)
+    assert frame() == (2, True)  # three steps and a look do not fit: the two before it
+    assert frame(0.0) == (2, True) and frame() == (4, True) and frame(0.0) == (4, True)  # the last look took nothing
+
+
 def main():
     failed = 0
     for name, test in [(k, v) for k, v in globals().items() if k.startswith("test_") and callable(v)]:

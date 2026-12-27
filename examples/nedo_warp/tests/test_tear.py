@@ -410,31 +410,19 @@ def test_near_pairs_hold_every_crossing():
     return f"{len(got)} of {len(segments)} pairs kept; {crossed} crossings, all among them"
 
 
-def test_cut_doubles_at_most_the_limit():
-    """A call doubles at most `DOUBLED_LIMIT` vertices, those at the most stretched edges first; the others are held
-    and doubled by the next calls, even with nothing moved, and the cloth ends as one uncapped call leaves it."""
-    side = 9
+def test_a_cut_doubles_every_vertex_it_splits():
+    """Every vertex that the cuts split is doubled in the call that cuts them, however many they are: none waits for
+    the next call but those whose lips cannot start apart, and the cut edges between doubled vertices are open."""
+    side = 41
     rest, faces = _sheet(side)
     v = lambda i, j: j * side + i  # noqa: E731
-    saved = T.DOUBLED_LIMIT
-    try:
-        T.DOUBLED_LIMIT = 4
-        tearing = T.Tearing(rest, faces, 2.0, device=DEVICE)
-        edges = [_edge(tearing, v(4, j), v(4, j + 1)) for j in range(side - 1)]
-        stretch = np.arange(len(edges), dtype=np.float64)  # the far end of the line is the most stretched
-        positions = rest.astype(np.float32)
-        origin, positions = tearing.cut(edges, positions, stretch)
-        counts = [len(origin) - side * side]
-        assert counts[0] == 4 and sorted(origin[side * side:].tolist()) == [v(4, j) for j in range(5, 9)], origin
-        while tearing.held:
-            torn = tearing.cut([], positions)  # nothing moved: the vertices left out had no try yet
-            assert torn is not None
-            counts.append(len(torn[0]) - len(positions))
-            positions = torn[1]
-    finally:
-        T.DOUBLED_LIMIT = saved
-    assert counts == [4, 4, 1] and _pieces(tearing.faces, len(tearing.rest)) == 2, counts
-    return f"{counts} vertices doubled a call, two pieces"
+    tearing = T.Tearing(rest, faces, 2.0, device=DEVICE)
+    columns = (10, 20, 30)
+    edges = [_edge(tearing, v(i, j), v(i, j + 1)) for i in columns for j in range(side - 1)]
+    origin, positions = tearing.cut(edges, rest.astype(np.float32))
+    assert len(origin) - side * side == len(columns) * side, len(origin) - side * side
+    assert not tearing.held and not tearing.waiting and _pieces(tearing.faces, len(tearing.rest)) == 4
+    return f"{len(origin) - side * side} vertices doubled by one call, four pieces"
 
 
 def test_held_vertex_waits_for_motion():
