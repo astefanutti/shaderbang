@@ -3058,6 +3058,48 @@ def test_lower_and_raise():
     _note(f"{count} numbers into {size} places: the smallest and the largest of each as numpy finds them")
 
 
+def test_slide_bound():
+    """`dat.slide_move` makes no step longer than the step asked for by more than `dat.SLIDE_BANDS` separation tolerances,
+    whatever pushes it, and leaves a vertex that asks for no step where it is; and every plane that a step so long
+    could come too close to is kept for the later passes (`dat._within_reach`). The first pass drops pairs by both."""
+    with wp.ScopedDevice("cpu"):
+        rng = np.random.default_rng(59)
+        n = 4000
+        origin = rng.uniform(-3.0, 3.0, (n, 3)).astype(np.float32)
+        away = rng.normal(size=(2, n, 3))
+        away /= np.linalg.norm(away, axis=2, keepdims=True)
+        asked = (away[0] * 10.0 ** rng.uniform(-8.0, -2.0, (n, 1))).astype(np.float32)
+        asked[::7] = 0.0
+        need = 10.0 ** rng.uniform(-8.0, -2.0, n)
+        displacement, changed = vec3_array(asked), wp.zeros(n, dtype=wp.int32)
+        wp.launch(dat.slide_move, n,
+                  inputs=[vec3_array(origin), vec3_array(asked), wp.array(need[:, None] * away[1], dtype=wp.vec3d),
+                          wp.array(need.astype(np.float32), dtype=float)], outputs=[displacement, changed])
+        made = np.linalg.norm(displacement.numpy().astype(float), axis=1)
+        length = np.linalg.norm(asked.astype(float), axis=1)
+        most = length + float(dat.SLIDE_BANDS) * np.maximum(1.0e-6, 4.8e-7 * np.abs(origin).max(1))
+        assert (made <= most * (1.0 + 1.0e-6)).all(), f"a step {(made - most).max():.2e} m longer than the most"
+        assert (made[length == 0.0] == 0.0).all()
+        held = int((made > most * (1.0 - 1.0e-5)).sum())
+        assert held > 100, held
+
+        kept = 0
+        for _ in range(3000):
+            normal = rng.normal(size=3)
+            normal = wp.vec3(*(normal / np.linalg.norm(normal)))
+            eps, size = 1.0e-6, 10.0 ** rng.uniform(-6.0, -2.0)
+            step = rng.normal(size=3)
+            step = wp.vec3(*(step * size / np.linalg.norm(step)))
+            room = 10.0 ** rng.uniform(-7.0, -2.0)  # from the plane, along its normal
+            longest = -normal * (size + float(dat.SLIDE_BANDS) * eps)
+            needs = [dat.slide_need(room - eps, wp.dot(normal, d), wp.length(d), room, GAMMA) for d in (step, longest)]
+            if needs[1] > 0.0:
+                kept += 1
+                assert dat._within_reach(needs[0], step, normal, eps), (room, size, needs)
+        assert 500 < kept < 2900, kept
+    _note(f"{held} of {n} steps held at the bound; {kept} of 3000 planes in reach, all kept")
+
+
 def test_slide_graph_capture():
     """A captured slide replayed with new inputs equals the eager launches, bit for bit (on each device)."""
     lines = []
@@ -3127,6 +3169,7 @@ TESTS = [
     test_slide_safety_meshes,
     test_slide_float64_pairs,
     test_slide_sandwich,
+    test_slide_bound,
     test_slide_graph_capture,
     test_lower_and_raise,
 ]
