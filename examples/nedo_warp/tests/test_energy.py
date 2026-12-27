@@ -393,10 +393,10 @@ def run_elasticity(model, x, mu, bulk, slope, bending_weight=None):
     dim = max(model.face_count, model.hinge_count)
     xs = vec3(x)
     wp.launch(E.elasticity_gradient, dim=dim, inputs=[xs, model.faces_wp, model.dm_inverse_wp, model.area_wp,
-              model.hinges_wp, weights_wp, mu, bulk, slope, out])
+              model.strap_wp, model.hinges_wp, weights_wp, mu, bulk, slope, out])
     partials = new_partials()
     wp.launch(E.elasticity_energy, dim=dim, inputs=[xs, model.faces_wp, model.dm_inverse_wp, model.area_wp,
-              model.hinges_wp, weights_wp, mu, bulk, slope, partials])
+              model.strap_wp, model.hinges_wp, weights_wp, mu, bulk, slope, partials])
     return out.numpy().astype(np.float64), reduced(partials)
 
 
@@ -1205,6 +1205,44 @@ def test_material_per_triangle():
                        mat.tri_ke, mat.bulk, mat.slope)
     assert abs(terms["membrane"] - (each * patch).sum()) < 1e-5 * terms["membrane"]
     return f"gradient within {np.abs(g0 - g1).max() / np.abs(g0).max():.1e} of the scaled material's"
+
+
+@reported
+def test_strap():
+    """A webbing sewn along a direction of the rest shape: stretched evenly s times along it, a sheet pulls with
+    ``k (s^2 - 1) s`` per unit width more than without it, whatever the direction; across it, or shorter than at rest,
+    no more than without. The gradient is the energy's derivative."""
+    k = 700.0
+    rest, faces = grid_mesh(9, 9, 0.03)
+    base = dict(density=0.2, tri_ke=200.0, tri_ka=400.0, edge_ke=0.0)
+    area = 0.24 ** 2
+
+    def energies(x, strap):
+        energy = E.Energy(ClothModel(rest, faces, Material(**base, strap=strap)), gravity=0.0)
+        out = wp.zeros(len(rest), dtype=wp.vec3)
+        energy.gradient(vec3(x), vec3(x), vec3(x), DT, out)
+        return energy.terms_dict(vec3(x), vec3(x), vec3(x), DT)["membrane"], out.numpy().astype(np.float64)
+
+    for way in (np.array([1.0, 0.0, 0.0]), np.array([0.0, 0.0, 1.0]), np.array([0.6, 0.0, 0.8])):
+        side = np.array([-way[2], 0.0, way[0]])
+        strap = np.tile(k * way, (len(faces), 1))
+        for stretch in (0.7, 1.0, 1.5, 4.0):
+            for along, extra in ((way, 0.25 * k * area * max(stretch * stretch - 1.0, 0.0) ** 2), (side, 0.0)):
+                x = f32(rest + (stretch - 1.0) * np.outer(rest @ along, along))
+                (plain, g0), (sewn, g1) = energies(x, None), energies(x, strap)
+                assert abs(sewn - plain - extra) < 1e-4 * (plain + extra) + 1e-7, (way, stretch, sewn - plain, extra)
+                force = ((g1 - g0) * x).sum()  # the work of the webbing's pull per unit of a further even stretch
+                wanted = k * area * max(stretch * stretch - 1.0, 0.0) * stretch * stretch * (extra > 0.0)
+                assert abs(force - wanted) < 1e-3 * wanted + 1e-4 * np.abs(g0 * x).sum() + 1e-5, (way, stretch, force)
+
+    rng = np.random.default_rng(16)
+    strap = k * rng.normal(size=(len(faces), 3)) * [1.0, 0.0, 1.0]
+    x = f32(1.6 * rest + rng.normal(0, 3e-3, rest.shape))
+    step = rng.normal(0, 1.0, rest.shape)
+    up, down = energies(f32(x + 1e-4 * step), strap)[0], energies(f32(x - 1e-4 * step), strap)[0]
+    slope, found = (up - down) / 2e-4, (energies(x, strap)[1] * step).sum()
+    assert abs(slope - found) < 2e-3 * abs(slope), (slope, found)
+    return f"the gradient's slope within {abs(slope - found) / abs(slope):.1e} of the energy's"
 
 
 @reported

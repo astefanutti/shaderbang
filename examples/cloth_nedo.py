@@ -155,27 +155,21 @@ The solver reads these environment variables:
     NEDO_DENSITY      mass of the cloth per area [kg/m^2] (default: 0.2)
     NEDO_STRETCH      membrane shear modulus mu [N/m] (default: 200); the first Lame parameter is twice it
     NEDO_BEND         bending stiffness per length of hinge [N] (default: 0.003)
-    NEDO_HEM          1: a band is sewn into the cloth's border, in the place of the strap or the rope in a tarpaulin's
-                      hem; 0 (default): none. The band is NEDO_HEM_WIDTH wide (default: 0.06 m; whole rows of cells,
-                      one at least, so wider on a grid coarser than that), NEDO_HEM_TIMES as stiff as the cloth there
-                      (default: 20) and NEDO_HEM_WEIGHT times as heavy (default: 10, which is 120 g a metre of border
-                      and adds 2.6 kg to the sheet's 7.2). The two factors are fitted to the runs below, not a real
-                      strap's: the network is not told the stiffness, and a band much stiffer for its weight waves.
+    NEDO_HEM          1: a webbing is sewn onto the cloth's border, as onto a tarpaulin's; 0 (default): none. It is
+                      NEDO_HEM_WIDTH wide (default: 0.06 m; whole rows of cells, one at least, so wider on a grid
+                      coarser than that), weighs 0.8 kg/m^2 on top of the cloth (48 g a metre of border) and pulls
+                      along the border alone, only when longer than at rest, the more the farther it is drawn: next to
+                      nothing in a sheet that hangs. Its stiffness is no setting: it follows from NEDO_STRETCH,
+                      NEDO_TEAR_STRETCH and the width, so that a corner holds half of the pull at which the cloth
+                      bursts round the largest sphere (Cloth._hem).
                       With NEDO_TEAR=1, a sheet locked at its four corners then holds at them while the sphere,
-                      pushed into it, makes a hole. Headless at 200 cells (two adjacent corners locked 2.5 to 4.5 m
-                      up, the two others on the ground, a sphere of 0.5 to 0.6 m moved level into the sheet): it
-                      broke through after 10 to 11.2 m, the four corners holding (13 of 13 runs); without the band
-                      the sheet tore off its corners after 5.1 m (7 of 7). It must be sent that far, in several swipes
-                      (less far with a lower NEDO_TEAR_STRETCH). The sheet snaps back, and the hole, a slit about a
-                      metre long in the flat sheet, lies in its folds, nearly shut.
-                      Two fingers do not tear the cloth at such a border, and a tear that comes to it runs along it.
-                      What the band costs: a sheet locked at four corners may go on moving, or move again after it has
-                      been still for many seconds: later than 10 s after the hands were off, some part of it still went
-                      more than 5 cm in 2 s (up to 20 cm) in 8 of 19 runs watched for about 40 s (without the band too:
-                      14 and 19 cm in 2 runs of 3, there after it tore off). With NEDO_TEAR=1 a cloth wound tight tears
-                      more: in knots of 3.5 turns a median of 178 edges against 125 (44 and 45 growths), and wound two
-                      turns it tore in 3 runs of 21, one, one and 101 edges (in none of 6 without the band). A finger
-                      that draws the band sideways leads it by 11 to 14 cm (1 to 2 cm without the band; 1 run each)
+                      pushed into it, makes a hole. It must be sent far, in several swipes. Headless at 200 cells, up
+                      into the middle of a level sheet: it broke through after 11.7 to 13 m with a radius of 0.5 m, 14
+                      to 14.2 m with 0.8 m and 15.7 to 15.8 m with 1.25 m; level into a sheet held by two raised
+                      corners and two on the ground, after 9.9 to 10.3 m (5 runs). No edge was cut near a corner.
+                      The hole of a large sphere is large, near 1900 edges at 1.25 m, and frames are slow while it
+                      opens.
+                      A sheet locked at four corners comes to rest within 15 s after the hands are off
                       The band is drawn as a dark webbing strap with a light stripe near either edge and metal
                       eyelets, one at each corner and the others about every half metre between, on both sides of
                       the cloth and in the wireframe. The eyelets are drawn only: the cloth has no hole there
@@ -246,10 +240,11 @@ The solver reads these environment variables:
                       cannot tear the sheet: their pull is a bounded spring, and the patches slip first
     NEDO_TEAR_STRETCH the stretch across an edge at which the edge is cut (default: 6; from 2 to 12). A property of
                       the cloth: the lower, the weaker. 6 is no measured strength of a fabric: it was fitted so that
-                      ordinary play cuts nothing. Headless at 200 cells, the sphere pushed into the sheet with
-                      NEDO_HEM=1 broke through after 10 to 11.2 m at 6 (13 runs), 8.4 to 9 m at 4 and 7.2 to 7.6 m
-                      at 3 (3 runs each), cutting 119 to 218, 255 to 347 and 401 to 1107 edges, the corners holding
-                      in all. The sphere grown to 1.25 m in cloth wound two turns by a hand that turned by drawn
+                      ordinary play cuts nothing. Headless at 200 cells, a sphere of 0.5 m pushed up into a
+                      sheet with NEDO_HEM=1, locked at its corners, broke through after 11.7 to 13 m at 6, 9.7 to
+                      9.8 m at 4, 8.5 m at 3 and 6.8 m at 2 (2 runs or more each), the corners holding in all; one of
+                      1.25 m cuts thousands of edges at 4 and less, at 2 some of them beside the corners.
+                      The sphere grown to 1.25 m in cloth wound two turns by a hand that turned by drawn
                       frames (by the clock: NEDO_TEAR) tore it in none of 8 runs at 6, 1 of 7 at 4 (310 edges), 1 of
                       7 at 3 (one edge) and both runs at 2 (236 and 1934 edges), where ordinary play also loses
                       single edges; two fingers pulling apart in the middle tore it sooner (after 17 frames of pull
@@ -430,17 +425,15 @@ nedoStats = os.environ.get("NEDO_STATS", "0") == "1"          # a line every 2 s
 nedoDensity = float(os.environ.get("NEDO_DENSITY", "0.2"))    # cloth mass per area [kg/m^2]
 nedoStretch = float(os.environ.get("NEDO_STRETCH", "200.0"))  # membrane shear modulus mu [N/m]; the first Lame parameter is twice it
 nedoBend = float(os.environ.get("NEDO_BEND", "0.003"))        # bending stiffness per length of hinge [N]
-# A band sewn into the border (NEDO_HEM): the triangles within nedoHemWidth of it are nedoHemTimes as stiff and
-# nedoHemWeight times as heavy as the cloth (Cloth._hem).
+# A webbing sewn onto the border (NEDO_HEM): the triangles within nedoHemWidth of it also pull along the border
+# (Cloth._hem, nedo_warp/energy.py: strap), as strongly as the four corners need for the sphere to go through the sheet.
 nedoHem = os.environ.get("NEDO_HEM") or "0"
 if nedoHem not in ("0", "1"):
     raise ValueError(f"NEDO_HEM={nedoHem}: choose 0 or 1")
 nedoHemWidth = float(os.environ.get("NEDO_HEM_WIDTH") or "0.06")  # [m]
-nedoHemTimes = float(os.environ.get("NEDO_HEM_TIMES") or "20")
-nedoHemWeight = float(os.environ.get("NEDO_HEM_WEIGHT") or "10")
-for name, value in (("WIDTH", nedoHemWidth), ("TIMES", nedoHemTimes), ("WEIGHT", nedoHemWeight)):
-    if not 0.0 < value < math.inf:
-        raise ValueError(f"NEDO_HEM_{name}={value}: a number above 0")
+hemWebbing = 0.8  # what the webbing weighs [kg/m^2]: 48 g a metre at 6 cm, about a polyester strap of that width
+if not 0.0 < nedoHemWidth < math.inf:
+    raise ValueError(f"NEDO_HEM_WIDTH={nedoHemWidth}: a number above 0")
 nedoPull = float(os.environ.get("NEDO_PULL", "6.0e4"))        # stiffness per area of a pointer's pull on its patch [N/m^3]
 nedoPullReach = float(os.environ.get("NEDO_PULL_REACH", "0.22"))  # farthest the pointer leads the cloth [m]
 # The two bound the force of a pull: stiffness x patch area (about 0.02 m^2) x reach, about 250 N. The rim of
@@ -625,6 +618,7 @@ if not 1.0 <= nedoPullHeld < math.inf:
 # frame, and holds the sphere back from cloth that did not get away (Cloth.simulate).
 sphereMoveLimit = 0.0
 sphereGrowLimit = 0.0
+sphereLargest = 1.25  # the radius that a pinch can give it [m]
 
 # The sphere's mass (NEDO_SPHERE_MASS) [kg], at its start radius of 0.5 m: it follows the cube of the radius (a solid
 # of one density), and its moment of inertia is 2/5 of it times the radius squared. 0, the default: it has none, and
@@ -848,8 +842,14 @@ class Cloth(Input):
         print(f"{self.numParticles} vertices, {self.numTris} triangles")
 
     def _hem(self):
-        """The factors of `Material` for a band sewn into the border (NEDO_HEM): the rows of cells within
-        NEDO_HEM_WIDTH of it, one at least."""
+        """The webbing of `Material` sewn onto the border (NEDO_HEM): the rows of cells within NEDO_HEM_WIDTH of it, one
+        at least, each pulling along its side of the sheet.
+
+        Its stiffness is worked out from what it has to hold. Cloth bursts round a sphere of radius r where its tension,
+        about mu times its stretch, passes mu tearStretch along the ring in which the cone of cloth leaves the sphere:
+        a pull of 2 pi r mu tearStretch at most. The corners share it, unevenly; one of them takes up to half when the
+        sphere comes at the sheet toward it. The two webbings that meet there carry it at a stretch halfway from their
+        rest length to the one that tears: the cloth sewn to them, which follows their stretch, then holds too."""
         rest = self.restPos.numpy()
         width = max(1, round(nedoHemWidth / self.spacing)) * self.spacing
         middle, half = rest[self.hostTriIds].mean(axis=1), rest.max(axis=0)
@@ -858,8 +858,13 @@ class Cloth(Input):
             raise ValueError(f"NEDO_HEM_WIDTH={nedoHemWidth}: the border would be the whole sheet; choose a narrower "
                              "one, or more cells (--resolution)")
         self.border = float(half[0]), width  # for the drawing: the same triangles
-        return dict(stiffness_factor=np.where(band, nedoHemTimes, 1.0),
-                    weight_factor=np.where(band, nedoHemWeight, 1.0))
+        longest = 0.5 * (1.0 + tearStretch)
+        load = math.pi * sphereLargest * nedoStretch * tearStretch  # on one corner [N]
+        stiffness = load / (2.0 * width * (longest * longest - 1.0) * longest)  # [N/m]
+        toward = half - np.abs(middle)
+        along = np.where((toward[:, 0] < toward[:, 2])[:, None], [0.0, 0.0, stiffness], [stiffness, 0.0, 0.0])
+        return dict(strap=np.where(band[:, None], along, 0.0),
+                    weight_factor=np.where(band, 1.0 + hemWebbing / nedoDensity, 1.0))
 
     def _attach(self):
         """Make the NeDO solver of the cloth; its positions become the cloth's, and the sphere's limits its."""
@@ -2316,7 +2321,7 @@ class Touchscreen(shaderbang.input.MultiTouch[ParticleSlot]):
                 sphere.rotate(qx * qy * qr)
                 # Of the radius the sphere is asked to have: while paused, the pinches of several frames add up.
                 asked = sphere.radius + sphere.dr
-                sphere.resize(wp.clamp(asked * scale, 0.25, 1.25) - asked)
+                sphere.resize(wp.clamp(asked * scale, 0.25, sphereLargest) - asked)
 
 
 class Trackpad(shaderbang.input.MultiTouch[TouchSlot]):
@@ -2367,7 +2372,7 @@ class Trackpad(shaderbang.input.MultiTouch[TouchSlot]):
                 sphere.rotate(qx * qy * qr)
                 # Of the radius the sphere is asked to have: while paused, the pinches of several frames add up.
                 asked = sphere.radius + sphere.dr
-                sphere.resize(wp.clamp(asked * scale, 0.25, 1.25) - asked)
+                sphere.resize(wp.clamp(asked * scale, 0.25, sphereLargest) - asked)
 
 
 class Keyboard(shaderbang.input.Keyboard):

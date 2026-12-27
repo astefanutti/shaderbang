@@ -369,6 +369,21 @@ def membrane(a: wp.vec3, b: wp.vec3, dm: wp.mat22, area: float, mu: float, bulk:
 
 
 @wp.func
+def strap(a: wp.vec3, b: wp.vec3, dm: wp.mat22, sewn: wp.vec3):
+    """A webbing sewn along the direction ``(sewn[0], sewn[1])`` of a triangle's rest frame, ``sewn[2]`` its stiffness
+    times the area: the energy ``sewn[2] (s^2 - 1)^2 / 4`` at the stretch ``s > 1`` along it, none when shorter.
+
+    Returns the energy and the gradients by ``x_j`` and ``x_k``, as `membrane`.
+    """
+    u = dm[0, 0] * sewn[0] + dm[0, 1] * sewn[1]
+    v = dm[1, 0] * sewn[0] + dm[1, 1] * sewn[1]
+    along = a * u + b * v
+    longer = wp.max(wp.dot(along, along) - 1.0, 0.0)
+    pull = (sewn[2] * longer) * along
+    return 0.25 * sewn[2] * longer * longer, pull * u, pull * v
+
+
+@wp.func
 def membrane_energy64(a: wp.vec3, b: wp.vec3, dm: wp.mat22, area: float, mu: float, bulk: float, slope: float):
     """The energy of ``membrane``, evaluated in float64 from the same float32 inputs (for the diagnostics).
 
@@ -630,8 +645,8 @@ def vertex_gradient(
 @wp.kernel
 def elasticity_gradient(
     x: wp.array(dtype=wp.vec3), faces: wp.array2d(dtype=wp.int32), dm_inverse: wp.array(dtype=wp.mat22),
-    area: wp.array(dtype=float), hinges: wp.array2d(dtype=wp.int32), bending_weight: wp.array(dtype=float),
-    mu: float, bulk: float, slope: float,
+    area: wp.array(dtype=float), sewn: wp.array(dtype=wp.vec3), hinges: wp.array2d(dtype=wp.int32),
+    bending_weight: wp.array(dtype=float), mu: float, bulk: float, slope: float,
     gradient: wp.array(dtype=wp.vec3),
 ):
     """Adds the membrane and bending gradients. Launch over ``max(face count, hinge count)``."""
@@ -643,6 +658,10 @@ def elasticity_gradient(
         x_i = x[i]
         _value, g1, g2 = membrane(x[j] - x_i, x[k] - x_i, dm_inverse[index], area[index], mu, bulk, slope,
                                   False, True)
+        if index < sewn.shape[0] and sewn[index][2] > 0.0:
+            _value, s1, s2 = strap(x[j] - x_i, x[k] - x_i, dm_inverse[index], sewn[index])
+            g1 += s1
+            g2 += s2
         wp.atomic_add(gradient, i, -g1 - g2)
         wp.atomic_add(gradient, j, g1)
         wp.atomic_add(gradient, k, g2)
@@ -741,8 +760,8 @@ def vertex_energy(
 @wp.kernel
 def elasticity_energy(
     x: wp.array(dtype=wp.vec3), faces: wp.array2d(dtype=wp.int32), dm_inverse: wp.array(dtype=wp.mat22),
-    area: wp.array(dtype=float), hinges: wp.array2d(dtype=wp.int32), bending_weight: wp.array(dtype=float),
-    mu: float, bulk: float, slope: float,
+    area: wp.array(dtype=float), sewn: wp.array(dtype=wp.vec3), hinges: wp.array2d(dtype=wp.int32),
+    bending_weight: wp.array(dtype=float), mu: float, bulk: float, slope: float,
     partials: wp.array2d(dtype=wp.float64),
 ):
     """Adds membrane and bending energies. Launch over ``max(face count, hinge count)``."""
@@ -752,6 +771,9 @@ def elasticity_energy(
         _add_term(partials, _MEMBRANE, index,
                   membrane_energy64(x[faces[index, 1]] - x_i, x[faces[index, 2]] - x_i, dm_inverse[index],
                                     area[index], mu, bulk, slope))
+        if index < sewn.shape[0] and sewn[index][2] > 0.0:
+            value, _g1, _g2 = strap(x[faces[index, 1]] - x_i, x[faces[index, 2]] - x_i, dm_inverse[index], sewn[index])
+            _add_term(partials, _MEMBRANE, index, wp.float64(value))
     if index < hinges.shape[0]:
         value, _gi, _gj, _gk, _gl = bending(x[hinges[index, 0]], x[hinges[index, 1]], x[hinges[index, 2]],
                                             x[hinges[index, 3]], bending_weight[index], True, False)
@@ -964,7 +986,7 @@ class Energy:
 
     def _elastic_inputs(self, x):
         m = self.model
-        return [x, m.faces_wp, m.dm_inverse_wp, m.area_wp, m.hinges_wp, m.bending_weight_wp,
+        return [x, m.faces_wp, m.dm_inverse_wp, m.area_wp, m.strap_wp, m.hinges_wp, m.bending_weight_wp,
                 self.mu, self.bulk, self.slope]
 
     def _contact_launches(self, x, current, dt, pairs, vt_kernel, ee_kernel, out):

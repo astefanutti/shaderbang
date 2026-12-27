@@ -42,6 +42,11 @@ class Material:
     """Of the membrane, both ``tri_ke`` and ``tri_ka``."""
     weight_factor: np.ndarray | None = field(default=None, compare=False)
     """Of ``density``."""
+    strap: np.ndarray | None = field(default=None, compare=False)
+    """float [T, 3]: a webbing sewn onto the cloth. For each triangle a vector of the rest shape: its direction is the
+    webbing's length, its size the webbing's stiffness ``k`` per unit width [N/m] (0: none there). It pulls along its
+    length alone, ``k (s^2 - 1) s`` per unit width at the stretch ``s``, and only when longer than at rest: next to
+    nothing in cloth that hangs, the more the farther it is drawn (`energy.strap`)."""
 
     @property
     def bulk(self) -> float:
@@ -196,10 +201,24 @@ class ClothModel:
         self.dm_inverse_wp = wp.array(self.dm_inverse, dtype=wp.mat22, device=d)
         self.area_wp = wp.array(self.area if stiffness is None else (area * stiffness).astype(np.float32),
                                 dtype=wp.float32, device=d)
+        self.strap_wp = wp.array(self._strap(basis0, basis1, area), dtype=wp.vec3, device=d)
         self.mass_wp = wp.array(self.mass, dtype=wp.float32, device=d)
         self.bending_weight_wp = wp.array(self.bending_weight, dtype=wp.float32, device=d)
         self.adjacency_offsets_wp = wp.array(self.adjacency_offsets, dtype=wp.int32, device=d)
         self.adjacency_wp = wp.array(self.adjacency, dtype=wp.int32, device=d)
+
+    def _strap(self, basis0, basis1, area):
+        """float32 [T, 3], or [0, 3] without a strap: its unit direction in each triangle's rest frame, and its
+        stiffness times the triangle's area."""
+        if self.material.strap is None:
+            return np.zeros((0, 3), dtype=np.float32)
+        strap = np.asarray(self.material.strap, dtype=np.float64)
+        if strap.shape != (self.face_count, 3) or not np.isfinite(strap).all():
+            raise ValueError(f"strap: a vector for each of the {self.face_count} triangles")
+        along = np.stack(((strap * basis0).sum(1), (strap * basis1).sum(1)), axis=1)
+        size = np.linalg.norm(along, axis=1)
+        return np.concatenate((along / np.maximum(size, 1.0e-30)[:, None], (size * area)[:, None]),
+                              axis=1).astype(np.float32)
 
     def weighed(self, vertex_area: np.ndarray, faces: np.ndarray) -> np.ndarray:
         """`face_weight` lumped at the vertices of ``faces`` (these triangles, perhaps cut): ``vertex_area``, the area
