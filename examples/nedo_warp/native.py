@@ -405,7 +405,7 @@ FINISH = r"""
     if (tid < 3) {
         float z = bs2.data[tid];
         for (int j = 0; j < 96; ++j) z += s2.data[tid * 96 + j] * hid[j];
-        const float l = fminf(fmaxf(log_scale.data[tid] + 2.0f * tanhf(0.5f * z) - 1.0f, -20.0f), -2.3f);
+        const float l = fminf(fmaxf(log_scale.data[tid] + 2.0f * tanhf(0.5f * z) - 1.0f, -15.25f), -2.3f);  /* MIN_LOG_SCALE, MAX_LOG_SCALE */
         nls[tid] = l;
         if (blockIdx.x == 0) new_log_scale.data[tid] = l;
     }

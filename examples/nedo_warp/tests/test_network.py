@@ -143,6 +143,13 @@ def test_many_parts():
     _compare(70, 70, seed=5)
 
 
+def test_lowest_step_is_a_step():
+    """The longest step at the lowest scale moves a place 3 m from the origin in float32: a shorter one is dropped."""
+    place, step = np.float32(3.0), np.float32(np.exp(MIN_LOG_SCALE))
+    assert place + step > place and place - step < place
+    assert step < 2.0 * np.spacing(place)  # and it is no longer than it takes
+
+
 def test_captured_graph():
     """The forward pass recorded in a CUDA graph and replayed gives the same result."""
     _compare(33, 31, seed=4, capture=True)

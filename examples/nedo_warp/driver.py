@@ -401,8 +401,8 @@ class ClothDriver:
             # pointer first goes farther than an edge of the cloth from where it pressed, and when its patch is
             # farther from the pointer than the reach. The scales are one per axis for the whole cloth, and the
             # network sets them from its mean over all the vertices. On cloth that has lain still for a second
-            # under the release's start of the iterations ("adaptive"), the vertical one is at its floor (e^-20 m
-            # an iteration): steps that small move nothing, the gradient repeats, and from that the network keeps
+            # under the release's start of the iterations ("adaptive"), the vertical one is at its floor (2.4e-7 m
+            # an iteration): steps that small move little, the gradient repeats, and from that the network keeps
             # the scale where it is. A pointer's patch, some twenty vertices of tens of thousands, cannot move
             # that mean: the cloth stays on the ground under a pointer that rises. Lifted at the pointer's first
             # move, the cloth follows as cloth that has just landed does. A press, or a finger that trembles by a

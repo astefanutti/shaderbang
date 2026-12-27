@@ -22,7 +22,7 @@ and the logarithm of one step scale per world axis, shared by all vertices::
     n  = LayerNorm(h)
     direction = tanh(Linear(96, 3)(SiLU(Linear(96, 96)(n))))
     control   = Linear(96, 3)(SiLU(Linear(96, 96)(mean of n over all vertices)))
-    log_scale = clamp(log_scale + 2 tanh(control / 2) - 1, -20, -2.3)
+    log_scale = clamp(log_scale + 2 tanh(control / 2) - 1, -15.25, -2.3)
     update    = exp(log_scale) * direction        (zero for pinned vertices)
 
 Hidden states are float16 arrays of ``tile`` rows per thread block (on CUDA each row padded with 8 zeros, which
@@ -53,7 +53,10 @@ PART = 256
 parts are thread blocks of this size, Warp's default: in Warp 1.17 a module launched with two block dimensions can
 fail on a fresh compile."""
 TINY = 1.1754943508222875e-38
-MIN_LOG_SCALE = -20.0
+MIN_LOG_SCALE = -15.25
+"""Floor of the step scales: 2.4e-7 m per iteration, float32's step for a place 2 to 4 m from the origin (2^-22 m).
+Rounding drops shorter steps: with a lower scale an axis stands still whatever the network asks while the others move,
+and a sphere pushed slowly into a drawn sheet crumples and tears it. The release's floor is -20."""
 MAX_LOG_SCALE = -2.3
 """Ceiling of the step scales: 0.1 m per iteration. Not in the release. Measured peaks in ordinary motion:
 -4.7 and lower in the cloth demo's setting (drop, pulls, release, moving sphere), -3.8 in the release's own

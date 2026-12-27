@@ -553,7 +553,7 @@ sphereFaceFriction = 2.0
 # network moves the whole cloth with one step scale per axis, set from its mean over all the vertices. From the
 # NeDO release's start of each time step's iterations ("adaptive": the inertial position moved down by what the
 # vertex fell in the last step, nothing for cloth that lies still), every step starts at the cloth's own minimum,
-# the gradient repeats, and the network takes its vertical scale down to its floor (e^-20 m) within 1 to 3 s of
+# the gradient repeats, and the network takes its vertical scale down to its floor (2.4e-7 m) within 1 to 3 s of
 # the landing (at 5 iterations a time step); the pull of a fingertip's patch, some 20 of the 40,401 vertices, does
 # not raise it again. Two switches free it (what each costs is in the docstring, under Settings):
 #   NEDO_START=gravity  each step starts from the inertial position moved down by g dt^2, the NeDO web demo's
