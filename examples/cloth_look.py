@@ -15,17 +15,15 @@ What an example gives them:
 - draw_background(target_distance), from Scene.render, first in the frame: the clear and the background, under
   the camera of the frame (the modelview matrix holds its view);
 - draw_ground(cloth, sphere, wireframe), from Ground.render: the ground and the shadows. It reads the sphere's
-  ``center``, ``dc``, ``radius`` and ``dr``, and the cloth of the frame: from Warp's arrays ``pos`` and ``triIds``,
-  with ``numParticles`` and, if its triangles can change, ``meshChanges``, how many times they have, it makes the
-  finer mesh that is drawn; for the ``wireframe`` it reads the cloth's GL buffers (``pos_gl_buffer``,
-  ``triIds_gl_buffer``, ``numTris``); under top or sun also ``hostPos``, the cloth's positions on the host;
+  ``center``, ``dc``, ``radius`` and ``dr``, and takes the cloth of the frame: from Warp's arrays ``pos`` and
+  ``triIds``, with ``numParticles`` and, if its triangles can change, ``meshChanges``, how many times they have, it
+  makes the mesh that is drawn, the finer one or for the ``wireframe`` the cloth's own; and it reads ``hostPos``, the
+  same positions on the host, and ``restPos``, the vertices in the rest sheet;
 - draw_sphere(sphere, paused, cut), from Sphere.render: the sphere (also ``quat`` and ``dq``), cut flat at the
   height ``cut`` (None: never cut);
-- draw_cloth(cloth, wireframe, anchors), from Cloth.render: the cloth, the finer mesh or for the wireframe its GL
-  buffers (also ``normals_gl_buffer``), and its anchors. A cloth with a band sewn into its border also has
-  ``border``, half the side of its rest sheet and the band's width, ``restPos``, its vertices in the rest sheet, whose
-  x and z are measured from its middle, and ``rest_gl_buffer``, these x and z; and the band is drawn. Without a
-  ``border``, or with None, none is;
+- draw_cloth(cloth, wireframe, anchors), from Cloth.render: the cloth as draw_ground took it, and its anchors. A cloth
+  with a band sewn into its border also has ``border``, half the side of its rest sheet, whose x and z are measured
+  from its middle, and the band's width; and the band is drawn. Without a ``border``, or with None, none is;
 - load_kernels(), before a display is taken: the kernels of the finer mesh, compiled or loaded from Warp's cache;
 - next_light(), from Keyboard.pre_render (key L): the next of the lights, from the next frame drawn on.
 """
@@ -86,7 +84,7 @@ def _gl_program(vertex: str, fragment: str, defines=()):
     return program
 
 
-# The finer mesh that the cloth is drawn as
+# The mesh that the cloth is drawn as
 
 wp.set_module_options({"enable_backward": False})
 
@@ -147,6 +145,15 @@ def _starts(vertex: wp.array(dtype=wp.int32), start: wp.array(dtype=wp.int32)):
 
 
 @wp.kernel
+def _keep_corners(rest: wp.array(dtype=wp.vec3), low: wp.vec3, high: wp.vec3, start: wp.array(dtype=wp.int32)):
+    # A corner of the whole sheet: it gets no neighbours, and _split leaves it where it is
+    tid = wp.tid()
+    x, z = rest[tid][0], rest[tid][2]
+    if (x == low[0] or x == high[0]) and (z == low[2] or z == high[2]):
+        start[tid] = -1
+
+
+@wp.kernel
 def _split_faces(faces: wp.array2d(dtype=wp.int32), count: int, edge_of: wp.array(dtype=wp.int32),
                  fine: wp.array2d(dtype=wp.int32)):
     tid = wp.tid()
@@ -161,6 +168,12 @@ def _split_faces(faces: wp.array2d(dtype=wp.int32), count: int, edge_of: wp.arra
         corners = wp.vec3i(ca, bc, faces[face, 2])
     for k in range(3):
         fine[tid, k] = corners[k]
+
+
+@wp.kernel
+def _places(rest: wp.array(dtype=wp.vec3), place: wp.array(dtype=wp.vec2)):
+    tid = wp.tid()
+    place[tid] = wp.vec2(rest[tid][0], rest[tid][2])
 
 
 @wp.kernel
@@ -180,7 +193,7 @@ def _split(count: int, edges: wp.array(dtype=wp.vec4i), start: wp.array(dtype=wp
            x: wp.array(dtype=wp.vec3), over: wp.array(dtype=float), fine_x: wp.array(dtype=wp.vec3),
            fine_over: wp.array(dtype=float)):
     # Loop's rules, with his weights: an edge's new vertex; a vertex of the mesh, moved toward its neighbours; along a
-    # border, the same from the border alone. What is `over` goes along in proportion.
+    # border, the same from the border alone, and the sheet's corners stay. What is `over` goes along in proportion.
     tid = wp.tid()
     if tid >= count:
         edge = edges[tid - count]
@@ -209,7 +222,7 @@ def _split(count: int, edges: wp.array(dtype=wp.vec4i), start: wp.array(dtype=wp
         weight = 3.0 / 16.0 if number == 3 else 3.0 / (8.0 * float(number))
         fine_x[tid] = (1.0 - float(number) * weight) * x[tid] + weight * around
     else:
-        fine_x[tid] = x[tid]  # where borders meet, and a vertex without a face
+        fine_x[tid] = x[tid]  # where borders meet, the sheet's corners, and a vertex without a face
 
 
 @wp.kernel
@@ -241,10 +254,16 @@ def _add_normals(x: wp.array(dtype=wp.vec3), faces: wp.array2d(dtype=wp.int32), 
     wp.atomic_add(normals, c, normal)
 
 
+@wp.kernel
+def _unit_normals(normals: wp.array(dtype=wp.vec3)):
+    tid = wp.tid()
+    normals[tid] = wp.normalize(normals[tid])
+
+
 class _Split:
     """Each triangle of a mesh cut into four (Loop's subdivision): what depends on the mesh's faces alone."""
 
-    def __init__(self, faces, count: int):
+    def __init__(self, faces, count: int, rest, low, high):
         sides = 3 * len(faces)
         keys, order = wp.empty(2 * sides, dtype=wp.int64), wp.empty(2 * sides, dtype=wp.int32)
         wp.launch(_half_edges, dim=sides, inputs=[faces, count, keys, order])
@@ -261,6 +280,7 @@ class _Split:
         wp.utils.radix_sort_pairs(self.vertex, self.neighbour, self.slots, end_bit=count.bit_length())
         self.start = wp.full(count, -1, dtype=wp.int32)
         wp.launch(_starts, dim=self.slots, inputs=[self.vertex, self.start])
+        wp.launch(_keep_corners, dim=len(rest), inputs=[rest, low, high, self.start])
         self.source = count
         self.faces = wp.empty((4 * len(faces), 3), dtype=wp.int32)
         wp.launch(_split_faces, dim=len(self.faces), inputs=[faces, count, edge_of, self.faces])
@@ -278,39 +298,45 @@ class _Split:
                                                   self.slots, x, over, self.x, self.over])
 
 
-class FineCloth:
-    """The cloth as it is drawn when it is filled: the simulation's mesh cut finer and rounded, SPLITS times over
-    (Loop's subdivision, a smooth surface in the limit).
+class DrawnCloth:
+    """The cloth in OpenGL's buffers: the simulation's mesh as it is (``splits`` = 0, for the wireframe), or cut finer
+    and rounded that many times over (Loop's subdivision, a smooth surface in the limit).
 
     The cloth's own triangles show where it is folded as tightly as they are large: a fold that runs across the
     mesh, as those of a twisted cloth do, goes over it in steps of a triangle, in its outline, in the light along its
-    ridge and in the edge of its shadow, however the triangles are shaded. The simulation knows nothing of the
-    finer mesh, which lies inside the cloth's folds by a part of a triangle's height; it is kept over the sphere.
+    ridge and in the edge of its shadow, however the triangles are shaded. With one split, which makes 4 triangles of
+    each, the steps of a tight fold still show; with two they do not. The simulation knows nothing of the finer mesh,
+    which lies inside the cloth's folds by a part of a triangle's height; it is kept over the sphere, and the sheet's
+    corners stay where they are.
     """
 
-    SPLITS = 2  # each splits a triangle into 4: with one, the steps of a tight fold still show
-
-    def __init__(self):
+    def __init__(self, splits: int):
         self.vertices, self.triangles, self.places = (int(b) for b in glGenBuffers(3))
         self.rows = 0  # the rows of the vertices' storage: the positions, then as many normals
         self.mesh = None  # the mesh that the splits are of: the cloth's count of changes, and its vertices
-        self.splits = []
+        self.splits = [None] * splits
+        self.updates = 0  # how many times what is drawn has changed
+        self._held = None  # what it was made from: the sphere, and the cloth's positions on the host
+        self._sheet = None  # the lowest and the highest place in the rest sheet, whose corners stay
         self._views = {}  # CUDA's view of each buffer, and its rows
 
     def _take_mesh(self, cloth):
         faces, count = cloth.triIds, cloth.numParticles
-        self.splits = []
-        for _ in range(self.SPLITS):
-            self.splits.append(_Split(faces, count))
-            faces, count = self.splits[-1].faces, self.splits[-1].count
+        if self._sheet is None:
+            rest = cloth.restPos.numpy()
+            self._sheet = wp.vec3(*rest.min(axis=0)), wp.vec3(*rest.max(axis=0))
+        for k in range(len(self.splits)):
+            self.splits[k] = _Split(faces, count, cloth.restPos, *self._sheet)
+            faces, count = self.splits[k].faces, self.splits[k].count
         self.over = wp.zeros(cloth.numParticles, dtype=float)
         self.normals = wp.empty(count, dtype=wp.vec3)
-        self.count, self.numTris = count, len(faces)
+        self.count, self.faces, self.numTris = count, faces, len(faces)
         if self.rows < count:
             self.rows = count + count // 16  # room for the vertices of later cuts
         self._copy(self.triangles, faces.flatten(), len(faces) * 3)
         if getattr(cloth, "border", None) is not None:
-            place = wp.array(cloth.restPos.numpy()[:, [0, 2]], dtype=wp.vec2)
+            place = wp.empty(cloth.numParticles, dtype=wp.vec2)
+            wp.launch(_places, dim=len(place), inputs=[cloth.restPos, place])
             for split in self.splits:
                 place = split.places(place)
             self._copy(self.places, place, self.rows)
@@ -330,22 +356,31 @@ class FineCloth:
         mapped = view.map(dtype=values.dtype, shape=(rows * (1 + len(more)),))
         for k, part in enumerate((values, *more)):
             wp.copy(mapped, part, dest_offset=k * rows)
-        view.unmap()  # OpenGL draws from it after the copy
+        view.unmap()  # OpenGL draws from it after the copy, and after all that CUDA was given before it
 
     def update(self, cloth, center, radius: float, most: float):
-        """The finer mesh of the cloth where it is, over the sphere that is drawn, by ``most`` at most."""
+        """Take the cloth where it is; the finer mesh over the sphere that is drawn, by ``most`` at most. A cloth that
+        has not moved is not taken again."""
         mesh = getattr(cloth, "meshChanges", 0), cloth.numParticles
+        host, sphere = cloth.hostPos.numpy(), (*center, radius)
         if self.mesh != mesh:
             self._take_mesh(cloth)
             self.mesh = mesh
+        elif self._held[0] == sphere and np.array_equal(self._held[1], host):
+            return
+        self._held = sphere, host.copy()
+        self.updates += 1
         x, over = cloth.pos, self.over
-        wp.launch(_over_sphere, dim=len(over), inputs=[x, center, radius, over])
-        for split in self.splits:
-            split.move(x, over)
-            x, over = split.x, split.over
-        wp.launch(_keep_over_sphere, dim=self.count, inputs=[center, radius, most, over, x])
+        if self.splits:
+            wp.launch(_over_sphere, dim=len(over), inputs=[x, center, radius, over])
+            for split in self.splits:
+                split.move(x, over)
+                x, over = split.x, split.over
+            wp.launch(_keep_over_sphere, dim=self.count, inputs=[center, radius, most, over, x])
         self.normals.zero_()
-        wp.launch(_add_normals, dim=self.numTris, inputs=[x, self.splits[-1].faces, self.normals])
+        wp.launch(_add_normals, dim=self.numTris, inputs=[x, self.faces, self.normals])
+        if not self.splits:
+            wp.launch(_unit_normals, dim=self.count, inputs=[self.normals])
         self._copy(self.vertices, x, self.rows, self.normals)
 
 
@@ -369,7 +404,7 @@ class ClipLook:
       grey below;
     - light is added up in linear light and written with gamma 1/2.2.
 
-    The cloth is drawn as a finer mesh than the simulation's, rounded (FineCloth). Its wireframe is the simulation's
+    The cloth is drawn as a finer mesh than the simulation's, rounded (DrawnCloth). Its wireframe is the simulation's
     mesh: wires shade nothing, so that they and the sphere are drawn under the light 0 whatever the light is (the
     ground keeps the light's shadows, those of the whole cloth).
 
@@ -650,7 +685,9 @@ void main() {{
         self.eye = np.zeros(3)
         self.fade = 4.0 * self.EXTENT
         self.pixelAngle = 1.0e-3
-        self.fine = FineCloth()
+        self.filled, self.wires = DrawnCloth(2), DrawnCloth(0)
+        self.drawn = self.filled  # the one of the frame (draw_ground)
+        self.mapped = None  # what the shadow map holds, under the light in use: the mesh, and its count of updates
         self.quad = gluNewQuadric()  # the sphere's and the anchors' balls
 
     def _locate(self, program, *names):
@@ -662,6 +699,7 @@ void main() {{
         if self.lightName == clothShadows:
             return
         self.lightName = clothShadows
+        self.mapped = None
         self.light = self.LIGHTS.get(clothShadows)  # None: it follows the camera
         self.defines = () if self.light is None else self.shadowed
         if self.light is not None:
@@ -739,7 +777,13 @@ void main() {{
     def _draw_shadow_map(self, cloth):
         """Draw the cloth's depth from the light into the shadow map, and leave the map bound for the frame. The map
         covers the square of whole metres that holds the cloth; it keeps its size while the cloth fills it to within
-        two metres, and moves by whole texels, so that the shadows' edges do not crawl over cloth that lies still."""
+        two metres, and moves by whole texels, so that the shadows' edges do not crawl over cloth that lies still.
+        A map that holds what is drawn already stays."""
+        holds = self.drawn, self.drawn.updates
+        if self.mapped == holds:
+            glBindTexture(GL_TEXTURE_2D, self.shadowMap)
+            return
+        self.mapped = holds
         across = self.lightAxes @ cloth.hostPos.numpy().T
         low, high = across.min(axis=1).astype(float), across.max(axis=1).astype(float)
         margin = 1.0 + 4.0 * self.MAP_TAPS / self.MAP_SIZE  # empty texels round the cloth: what is outside is lit
@@ -768,7 +812,7 @@ void main() {{
         glPolygonMode(GL_FRONT_AND_BACK, GL_FILL)
         glUseProgram(self.map)
         glUniformMatrix4fv(self.uniforms[self.map, "toMap"], 1, GL_TRUE, self.toMap.astype(np.float32))
-        self.draw_triangles(cloth)
+        self.draw_triangles()
         if cull:
             glEnable(GL_CULL_FACE)
         if offset:
@@ -788,42 +832,36 @@ void main() {{
         glUniform4f(u[program, "ball"], *center, self.ball[3] if ball else 0.0)
         glUniform2f(u[program, "texel"], 1.0 / self.MAP_SIZE, self.mapSide / self.MAP_SIZE)
 
-    def draw_triangles(self, cloth, normals=False, places=False):
-        """The cloth's triangles, those of the finer mesh or, in the wireframe, its own, with the ``normals`` and the
-        ``places`` in the rest sheet if they are asked for."""
-        fine, wireframe = self.fine, self.wireframe
-        if wireframe:
-            positions, triangles, count = cloth.pos_gl_buffer, cloth.triIds_gl_buffer, cloth.numTris
-        else:
-            positions, triangles, count = fine.vertices, fine.triangles, fine.numTris
+    def draw_triangles(self, normals=False, places=False):
+        """The triangles of the cloth of the frame, with the ``normals`` and the ``places`` in the rest sheet if they
+        are asked for."""
+        drawn = self.drawn
         glEnableClientState(GL_VERTEX_ARRAY)
-        glBindBuffer(GL_ARRAY_BUFFER, positions)
+        glBindBuffer(GL_ARRAY_BUFFER, drawn.vertices)
         glVertexPointer(3, GL_FLOAT, 0, ctypes.c_void_p(0))
         if normals:
             glEnableClientState(GL_NORMAL_ARRAY)
-            if wireframe:
-                glBindBuffer(GL_ARRAY_BUFFER, cloth.normals_gl_buffer)
-            glNormalPointer(GL_FLOAT, 0, ctypes.c_void_p(0 if wireframe else 12 * fine.rows))
+            glNormalPointer(GL_FLOAT, 0, ctypes.c_void_p(12 * drawn.rows))
         if places:
             glEnableClientState(GL_TEXTURE_COORD_ARRAY)
-            glBindBuffer(GL_ARRAY_BUFFER, cloth.rest_gl_buffer if wireframe else fine.places)
+            glBindBuffer(GL_ARRAY_BUFFER, drawn.places)
             glTexCoordPointer(2, GL_FLOAT, 0, ctypes.c_void_p(0))
         glBindBuffer(GL_ARRAY_BUFFER, 0)
-        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, triangles)
-        glDrawElements(GL_TRIANGLES, 3 * count, GL_UNSIGNED_INT, None)
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, drawn.triangles)
+        glDrawElements(GL_TRIANGLES, 3 * drawn.numTris, GL_UNSIGNED_INT, None)
         glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0)
         glDisableClientState(GL_VERTEX_ARRAY)
         glDisableClientState(GL_NORMAL_ARRAY)
         glDisableClientState(GL_TEXTURE_COORD_ARRAY)
 
     def draw_ground(self, cloth, sphere, wireframe: bool):
-        """The ground and, on it, the shadow of the cloth (its GL buffers must hold this frame's mesh) and of the
-        sphere, cast straight down. Under top and sun, first the shadow map of the frame, from which the ground's
-        shadows come too, cast along the light. ``wireframe``: the cloth is drawn as its wires in this frame."""
+        """Take the cloth of the frame, and draw the ground and, on it, the shadow of the cloth and of the sphere, cast
+        straight down. Under top and sun, first the shadow map of the frame, from which the ground's shadows come
+        too, cast along the light. ``wireframe``: the cloth is drawn as its wires in this frame."""
         u, ground = self.uniforms, self.grounds[self.defines]
         self.wireframe = wireframe
-        if not wireframe:
-            self.fine.update(cloth, sphere.center + sphere.dc, sphere.radius + sphere.dr, self.MAP_LIFT)
+        self.drawn = self.wires if wireframe else self.filled
+        self.drawn.update(cloth, sphere.center + sphere.dc, sphere.radius + sphere.dr, self.MAP_LIFT)
         if self.light is not None:
             self._draw_shadow_map(cloth)
             self.ball = np.array((*(sphere.center + sphere.dc), sphere.radius + sphere.dr), dtype=np.float64)
@@ -858,7 +896,7 @@ void main() {{
             glUniform1f(u[ground, "shade"], self.SHADOW)
             depth = glIsEnabled(GL_DEPTH_TEST)
             glDisable(GL_DEPTH_TEST)
-            self.draw_triangles(cloth)
+            self.draw_triangles()
             center = sphere.center + sphere.dc
             radius = sphere.radius + sphere.dr
             glBegin(GL_TRIANGLE_FAN)
@@ -1031,7 +1069,7 @@ def draw_cloth(cloth, wireframe: bool, anchors):
     offset = glIsEnabled(GL_POLYGON_OFFSET_FILL)
     glDisable(GL_POLYGON_OFFSET_FILL)
     glDisable(GL_CULL_FACE)
-    look.draw_triangles(cloth, normals=True, places=border is not None)
+    look.draw_triangles(normals=True, places=border is not None)
     glEnable(GL_CULL_FACE)
     if offset:
         glEnable(GL_POLYGON_OFFSET_FILL)

@@ -1,0 +1,153 @@
+# SPDX-License-Identifier: Apache-2.0
+"""How many time steps a drawn frame runs, for a scene that keeps its pace by the clock.
+
+A display shows a picture at a refresh, never between two. An application that advances its scene by a fixed time
+every drawn frame therefore changes pace with its frames' cost: twice as fast when a frame fits one refresh as when it
+takes two. :class:`Pace` counts the time steps that the clock has made due since the last frame instead, and lets a
+frame run no more of them than it can finish in time for its refresh: the scene then slows down where the device
+cannot follow, and the picture does not. What a frame had no time for is dropped, never made up later.
+
+It is plain Python, reads one clock (``clock``, which a test can replace) and knows the display from the frames' own
+times alone.
+"""
+
+import math
+import time
+from collections import deque
+
+LOOPS = ("wait", "ahead", "free")
+
+
+class Pace:
+    """The time steps of each frame.
+
+    Args:
+        pace: scene time over clock time (1: real time).
+        step: duration of a time step [s].
+        most: most time steps of a frame. The fewest is one.
+        loop: how the display's loop runs: ``"wait"``, a frame starts when the last picture is shown; ``"ahead"``, it
+            starts as soon as the last frame is drawn, while that picture waits for its refresh (triple buffering);
+            ``"free"``, pictures wait for no refresh, and the frames are held to no time.
+        clock: a function that gives the time [s].
+
+    Every frame calls `begin` first, then `steps` when the scene runs or `skip` when it does not, `ran` when the time
+    steps are done, and `end` when the picture is drawn.
+    """
+
+    FRAMES = 30
+    """Frames whose starts give the refresh: the median time between two frames in a row that both waited for one is a
+    whole number of refreshes. A median, so that a few starts that were taken for one at a refresh and were not, as
+    where the display starts, do not count."""
+    SPARE = 0.001
+    """Time a frame is to be ready before its refresh [s]: what its cost changes by from the last frame's, and what the
+    loop does before and after the calls to this class."""
+    WAITED = 0.002
+    """With ``loop="ahead"``, a frame that starts this much after the last one was drawn waited for a refresh [s]: more
+    than the loop does between the two."""
+
+    def __init__(self, pace: float, step: float, most: int, *, loop: str = "wait", clock=time.perf_counter):
+        self.pace, self.step, self.most = float(pace), float(step), int(most)
+        self.loop, self.clock = loop, clock
+        self.refresh = math.inf
+        """Time between two refreshes of the display [s], once `FRAMES` frames have shown it."""
+        self.cost = 0.0
+        """What a time step of the last frame took [s]."""
+        self.rest = 0.0
+        """What the last frame took beside its time steps [s]."""
+        self.dropped = 0
+        """Time steps that were due and that no frame had time for."""
+        self._due = 0.0  # time steps the clock has made due, a part of one included
+        self._starts = deque(maxlen=self.FRAMES + 1)
+        self._start = self._end = None
+        self._until = math.inf  # the refresh this frame's picture is for
+        self._ran = None
+
+    def begin(self):
+        """A frame starts."""
+        now = self.clock()
+        elapsed = 0.0 if self._start is None else max(now - self._start, 0.0)
+        # Whether it starts at a refresh: it waited for one.
+        waited = self._end is not None and (self.loop == "wait" or now - self._end > self.WAITED)
+        self._start, self._ran = now, None
+        self._starts.append((now, waited))
+        known, before = self.refresh < math.inf, self._until
+        self._find_refresh()
+        if self.refresh == math.inf:
+            self._due += elapsed * self.pace / self.step
+            return
+        # The refresh this frame's picture is for: the next one, or with "ahead" the one after the last picture's.
+        if self.loop != "ahead":
+            self._until = now + self.refresh
+        elif waited or not known:
+            self._until = now + 2.0 * self.refresh
+        else:
+            while self._until < self._end:  # the last picture came late
+                self._until += self.refresh
+            self._until += self.refresh
+        # Due is the time between the refreshes of the two pictures, whatever the jitter of the frames' starts.
+        if known:
+            self._due += max(1, round((self._until - before) / self.refresh)) * self._each()
+        else:
+            self._due = self._each()
+
+    def _find_refresh(self):
+        """The refresh, from the starts of the last frames."""
+        starts = list(self._starts)
+        between = sorted(b - a for (a, first), (b, second) in zip(starts, starts[1:]) if first and second)
+        if self.loop == "free" or len(starts) <= self.FRAMES or 2 * len(between) < self.FRAMES:
+            return
+        middle = between[len(between) // 2]
+        if self.refresh < math.inf:
+            middle /= max(1, round(middle / self.refresh))
+        if abs(middle - self.refresh) > 0.02 * middle:  # not known yet, or found wrong
+            self.refresh = middle
+        (first, waited), (last, waits) = starts[0], starts[-1]
+        if waited and waits:  # finer: the mean over all these frames, unless one of the two was no start at a refresh
+            mean = (last - first) / round((last - first) / self.refresh)
+            if abs(mean - middle) < 0.005 * middle:
+                self.refresh += (mean - self.refresh) / self.FRAMES
+
+    def _each(self) -> float:
+        """Time steps that a refresh makes due."""
+        return self.refresh * self.pace / self.step
+
+    def skip(self):
+        """The scene does not run by the clock in this frame (paused, or stepped by hand)."""
+        self._due = 0.0
+
+    def _fit(self) -> int:
+        """Time steps that this frame has time for before its refresh."""
+        if self._until == math.inf and self.loop != "free":
+            # One until the refresh is known. The frames that show it have to fit in it: a display whose first frames
+            # all took two refreshes would be taken for one of half its rate, and the frames after them, made to fit in
+            # those two, would never show otherwise.
+            return 1
+        if self._until == math.inf or self.cost <= 0.0:
+            return self.most
+        return max(1, min(self.most, int((self._until - self.SPARE - self._start - self.rest) / self.cost)))
+
+    def steps(self) -> int:
+        """The time steps this frame runs, one at least."""
+        # A quarter of a step early or late is on time: where a refresh makes two steps and a half due, two and three
+        # then run in turn, though the refresh is known only nearly.
+        due = int(self._due + 0.25)
+        count = max(1, min(due, self._fit(), self.most))
+        self.dropped += max(due - count, 0)
+        self._due = max(self._due - max(due, count), -0.25)
+        return count
+
+    def ran(self, count: int, seconds: float, usual: bool = True):
+        """The frame's ``count`` time steps took ``seconds``. Not ``usual``: they took something that the next frame's
+        will not (a graph was captured), and say nothing about it."""
+        self._ran = (count, seconds, usual)
+
+    def end(self):
+        """The frame's picture is drawn."""
+        if self._start is None:
+            return
+        self._end = self.clock()
+        if self._ran is not None:
+            count, seconds, usual = self._ran
+            if usual:
+                self.cost = seconds / count
+            self.rest = max(self._end - self._start - seconds, 0.0)

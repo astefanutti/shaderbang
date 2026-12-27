@@ -330,13 +330,20 @@ class Rig:
         return None
 
     def frame(self):
-        """One frame as the demo's loop runs it: the touchscreen, the cloth, then the sphere commits its move."""
+        """One frame as the demo's loop runs it: the touchscreen, the cloth, then the sphere commits its move. With
+        NEDO_PACE the frames start 1/60 s apart by the clock that the cloth's pace reads, as on a 60 Hz display."""
+        pace = getattr(self.cloth, "pace", None)
+        if pace is not None:
+            self.frames = getattr(self, "frames", 0) + 1
+            pace.clock = lambda: self.frames / 60.0
         self.ts.pre_render()
         counted = self.counted()
         t = time.perf_counter()
         self.cloth.pre_render()
         self.wp.synchronize()
         ms = 1e3 * (time.perf_counter() - t)
+        if pace is not None:
+            self.cloth.post_render()
         self._follow_mesh()
         turned = twist_y(self.sph.dq)
         c0 = self.center()

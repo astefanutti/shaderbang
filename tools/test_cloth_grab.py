@@ -41,14 +41,18 @@ DRAG = [(2.0 * k, -1.5 * k) for k in range(1, 31)]  # a pointer's move: 60 px ri
 
 def _frames(count=1):
     """Frames as the demo runs them: the input handlers, the cloth (a frame of the solver), the sphere's
-    commit, then the handlers' post_render in reverse. Returns the cloth's positions after the last one."""
+    commit, then the handlers' post_render in reverse. Returns the cloth's positions after the last one. With
+    NEDO_PACE the frames start 1/60 s apart by the clock that the cloth's pace reads, as on a 60 Hz display."""
     for _ in range(count):
         frame, now = FRAME[0], FRAME[0] / 30.0
+        if C.cloth.pace is not None:
+            C.cloth.pace.clock = lambda: FRAME[0] / 60.0
         try:
             for device in (C.keyboard, C.mouse, C.touchscreen):
                 device.pre_render(frame=frame, time=now)
             C.cloth.pre_render(frame=frame, time=now)
             wp.synchronize()
+            C.cloth.post_render(frame=frame, time=now)
             C.sphere.post_render(frame=frame, time=now)
             for device in (C.touchscreen, C.mouse, C.keyboard):
                 device.post_render(frame=frame, time=now)
@@ -183,6 +187,8 @@ def _scene():
     C.cloth.init_headless()
     C.keyboard, C.mouse, C.touchscreen = C.Keyboard(), C.Mouse(), C.Touchscreen()
     C.mouse.resolution = C.touchscreen.resolution = (WIDTH, HEIGHT)
+    if C.cloth.pace is not None:
+        _frames(C.cloth.pace.FRAMES + 1)  # they run one time step each, until the display's refresh is known
     clearances = []
     for attempt in range(1, 21):  # about one scene in two passes
         _build()

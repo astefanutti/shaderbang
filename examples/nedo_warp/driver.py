@@ -191,10 +191,16 @@ class ClothDriver:
             found[id(kernel.module)] = kernel.module
         wp.force_load(device=self.solver.device, modules=list(found.values()))
 
-    def record(self):
-        """Capture the CUDA graph of a whole frame, so that the first `frame` does not pay for it. Nothing runs."""
+    def record(self, every: bool = False):
+        """Capture the CUDA graph of a whole frame, so that the first `frame` does not pay for it. Nothing runs. With
+        ``every``, also those of the frames of fewer time steps."""
         if self.capture and self.solver.device.is_cuda:
-            self.solver.record(self.steps)
+            for steps in range(1 if every else self.steps, self.steps + 1):
+                self.solver.record(steps)
+
+    def recorded(self, steps: int) -> bool:
+        """Whether a frame of ``steps`` time steps has its CUDA graph."""
+        return steps in self.solver._graphs
 
     def set_colliders(self, step: int, colliders, key=None):
         """Colliders of time step ``step`` of the next frames. With a ``key``, an unchanged key skips the upload."""

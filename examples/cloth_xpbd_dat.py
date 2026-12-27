@@ -178,7 +178,6 @@ Trackpad Controls
 
 
 import argparse
-import ctypes
 import glob
 import os
 import math
@@ -786,12 +785,7 @@ class Cloth(Input):
         self.retired = []  # replaced arrays, kept alive
 
         self.pos = None
-        self.pos_gl_buffer = GLuint()
-        self.normals = None
-        self.normals_gl_buffer = GLuint()
         self.triIds = None
-        self.triIds_gl_buffer = GLuint()
-        self.gl_buffers = []
 
         self.grid = wp.HashGrid(128, 128, 128)
         self.mesh = None
@@ -810,27 +804,6 @@ class Cloth(Input):
         p0 = pos[const_ids[tid, 0]]
         p1 = pos[const_ids[tid, 1]]
         rest_lengths[tid] = wp.length(p1 - p0)
-
-    @staticmethod
-    @wp.kernel
-    def add_normals(
-            pos: wp.array(dtype=wp.vec3),
-            tri_ids: wp.array2d(dtype=wp.int32),
-            normals: wp.array(dtype=wp.vec3)):
-        tid = wp.tid()
-        id0 = tri_ids[tid, 0]
-        id1 = tri_ids[tid, 1]
-        id2 = tri_ids[tid, 2]
-        normal = wp.cross(pos[id1] - pos[id0], pos[id2] - pos[id0])
-        wp.atomic_add(normals, id0, normal)
-        wp.atomic_add(normals, id1, normal)
-        wp.atomic_add(normals, id2, normal)
-
-    @staticmethod
-    @wp.kernel
-    def normalize_normals(normals: wp.array(dtype=wp.vec3)):
-        tid = wp.tid()
-        normals[tid] = wp.normalize(normals[tid])
 
     @staticmethod
     @wp.func
@@ -2276,51 +2249,8 @@ class Cloth(Input):
         self.keepA = wp.empty(room, dtype=wp.int32)
         self.keepB = wp.empty(room, dtype=wp.int32)
 
-    def update_mesh(self):
-        self.mesh.refit()
-        self.normals.zero_()
-        wp.launch(kernel=Cloth.add_normals,
-                  dim=self.numTris,
-                  inputs=[self.pos, self.triIds, self.normals])
-        wp.launch(kernel=Cloth.normalize_normals,
-                  dim=self.numParticles,
-                  inputs=[self.normals])
-
     def init(self, **kwargs):
-        host_pos = self.hostPos.numpy()
-        glGenBuffers(1, ctypes.pointer(self.pos_gl_buffer))
-        glBindBuffer(GL_ARRAY_BUFFER, self.pos_gl_buffer)
-        glBufferData(GL_ARRAY_BUFFER, host_pos.nbytes, host_pos, GL_DYNAMIC_DRAW)
-        glBindBuffer(GL_ARRAY_BUFFER, 0)
-        buffer = wp.RegisteredGLBuffer(int(self.pos_gl_buffer.value),
-                                       flags=wp.RegisteredGLBuffer.NONE,
-                                       fallback_to_copy=False)
-        self.gl_buffers.append(buffer)
-        self.pos = buffer.map(dtype=wp.vec3, shape=(self.numParticles,))
-
-        normals = wp.zeros(self.numParticles, dtype=wp.vec3).numpy()
-        glGenBuffers(1, ctypes.pointer(self.normals_gl_buffer))
-        glBindBuffer(GL_ARRAY_BUFFER, self.normals_gl_buffer)
-        glBufferData(GL_ARRAY_BUFFER, normals.nbytes, normals, GL_DYNAMIC_DRAW)
-        glBindBuffer(GL_ARRAY_BUFFER, 0)
-        buffer = wp.RegisteredGLBuffer(int(self.normals_gl_buffer.value),
-                                       flags=wp.RegisteredGLBuffer.WRITE_DISCARD,
-                                       fallback_to_copy=False)
-        self.gl_buffers.append(buffer)
-        self.normals = buffer.map(dtype=wp.vec3, shape=(self.numParticles,))
-
-        tri_ids = self.hostTriIds
-        glGenBuffers(1, ctypes.pointer(self.triIds_gl_buffer))
-        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, self.triIds_gl_buffer)
-        glBufferData(GL_ELEMENT_ARRAY_BUFFER, tri_ids.nbytes, tri_ids, GL_STATIC_DRAW)
-        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0)
-        buffer = wp.RegisteredGLBuffer(int(self.triIds_gl_buffer.value),
-                                       flags=wp.RegisteredGLBuffer.READ_ONLY,
-                                       fallback_to_copy=False)
-        self.gl_buffers.append(buffer)
-        self.triIds = buffer.map(dtype=wp.int32, shape=(self.numTris, 3))
-
-        self._attach()
+        self.init_headless()
         cloth_look.load_kernels()
 
     @staticmethod
@@ -2337,9 +2267,8 @@ class Cloth(Input):
         return table
 
     def init_headless(self):
-        # The GL-free counterpart of init(), with the same simulation: plain device arrays instead of GL buffers
+        # The GL-free counterpart of init(), with the same simulation
         self.pos = wp.array(self.hostPos.numpy(), dtype=wp.vec3)
-        self.normals = wp.zeros(self.numParticles, dtype=wp.vec3)
         self.triIds = wp.array(self.hostTriIds, dtype=wp.int32)
         self._attach()
 
@@ -2421,9 +2350,8 @@ class Cloth(Input):
                           self_collision=State.SELF_COLLISION in state and State.SOLVER_STEP not in state,
                           solve_constraints=State.CONTACT_STEP not in state)
 
-        self.update_mesh()
-        # Make sure all the CUDA operations have completed before calling OpenGL, which draws the wireframe from the
-        # cloth's GL buffers
+        self.mesh.refit()  # for the picking
+        # hostPos is pinned: the copy back is asynchronous and host readers (the drawing too) do not wait for it.
         wp.synchronize_stream()
 
     def render(self, **kwargs):
