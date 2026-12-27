@@ -481,9 +481,12 @@ def _bin_coarse(face_lo: wp.array(dtype=wp.vec3), face_hi: wp.array(dtype=wp.vec
     if k >= wp.min(over_count[kind], over_capacity):
         return
     prim = over_list[t]
-    lo = face_lo[prim]
-    hi = face_hi[prim]
-    if kind == 1:
+    lo = wp.vec3()
+    hi = wp.vec3()
+    if kind == 0:
+        lo = face_lo[prim]
+        hi = face_hi[prim]
+    else:
         lo = edge_lo[prim]
         hi = edge_hi[prim]
     level = _coarse_level(lo, hi, coarse_inv, levels, max_span)
@@ -533,10 +536,14 @@ def _scatter_coarse(face_lo: wp.array(dtype=wp.vec3), face_hi: wp.array(dtype=wp
     if k >= wp.min(over_count[kind], over_capacity):
         return
     prim = over_list[t]
-    lo = face_lo[prim]
-    hi = face_hi[prim]
-    level = face_level[prim]
-    if kind == 1:
+    lo = wp.vec3()
+    hi = wp.vec3()
+    level = int(0)
+    if kind == 0:
+        lo = face_lo[prim]
+        hi = face_hi[prim]
+        level = face_level[prim]
+    else:
         lo = edge_lo[prim]
         hi = edge_hi[prim]
         level = edge_level[prim]

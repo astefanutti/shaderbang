@@ -130,6 +130,17 @@ The solver reads these environment variables:
     NEDO_BEND         bending stiffness per length of hinge [N] (default: 0.003)
     NEDO_PULL         stiffness per area of a pointer's pull on its patch [N/m^3] (default: 6.0e4)
     NEDO_PULL_REACH   farthest a pointer leads the cloth it pulls [m] (default: 0.22)
+    NEDO_PULL_HELD    3 (the default with NEDO_TEAR=1): a pull that the cloth holds the other way (another pointer
+                      pulling away from it, or the sphere pressing the cloth to the ground, behind it) also pulls
+                      the cloth around its patch, out to that many times the fingertip's radius in the cloth's
+                      rest layout, the less the farther; 1 (the default otherwise): the patch alone. A pull away
+                      from a locked patch stays its patch's own.
+                      With tearing, two fingers pulled apart tear the sheet between them: at a border from the edge
+                      between them inward, in the middle across the pull between their patches (3 runs each: 30 cm
+                      apart at the far border, pulled 2 cm a frame each, the tear starts when they are 1.5 m apart;
+                      60 cm apart in the middle, 3 cm a frame each, at 3.3 m; each finger pulled 2.7 m instead of
+                      1.8, the tear ran round the ring of one finger and took it out, 158 to 223 vertices, in 3 runs
+                      of 8)
     NEDO_DAMPING      off, minimal, low, medium or high: the cloth presets of the NeDO web demo (default: low)
     NEDO_SPHERE_FLAT  1 (default): the sphere goes down to the ground and flattens there, its face gripping
                       the cloth under it; 0: it stops 2 cm above the ground, as before
@@ -179,8 +190,22 @@ The solver reads these environment variables:
                       start apart are held and tried again at every frame (up to 11 at once in those runs, up
                       to 14 in 3 runs of a slower twist the other way, and up to 21 in 3 runs of it at six
                       turns; a try that opens none took 68 ms of the host's time, one that opens them costs
-                      what a cut costs). Two fingers cannot tear the sheet: their pull is a bounded spring, and
-                      the patches slip first
+                      what a cut costs). With NEDO_PULL_HELD=1 two fingers cannot tear the sheet: their pull is a
+                      bounded spring, and the patches slip first
+    NEDO_SPHERE_MASS  the sphere's mass [kg] at 0.5 m, as the cube of its radius (default: 0, none). With one, the
+                      sphere that no hand holds keeps the motion and the spin that its last held frames gave it; the
+                      cloth it touches slows it by the momentum it gives that cloth (the cloth's own budget over
+                      the frame), never drives it, and the air slows it at 0.9/s whatever the mass (a throw at the
+                      speed limit, 2.68 m/s at 200 cells, goes 3.0 m at most in free air: the hand's choice, not
+                      the air's); it has no weight. A hand that stands still before it lets go gives it no motion:
+                      it ends where the hand sent it, as without a mass. 4 or more fingers that land take it again.
+                      With 2, headless at 200 cells on an RTX 5090 (2 runs of each): a throw at the limit into the
+                      cloth hanging at rest goes on 0.6 m in about half a second, a spin of 7.85 rad/s turns a
+                      quarter of a turn more, a sphere of 0.25 m (0.25 kg) goes 0.1 m; thrown down and along at
+                      the cloth on the ground the sphere comes down onto it and goes on 0.4 to 0.55 m along it;
+                      let go while pressing that cloth, it stops within 1 or 2 frames (the face holds the cloth
+                      with the hand's press). Frames while it flies cost about what they cost while the hand moves
+                      it
 
 When cloth has lain still on the ground for a second or more, the network's vertical step scale, one for the whole
 cloth, has sunk to its floor, and a fingertip's patch cannot raise it: left alone, the cloth would stay there under
@@ -327,11 +352,12 @@ nedoStretch = float(os.environ.get("NEDO_STRETCH", "200.0"))  # membrane shear m
 nedoBend = float(os.environ.get("NEDO_BEND", "0.003"))        # bending stiffness per length of hinge [N]
 nedoPull = float(os.environ.get("NEDO_PULL", "6.0e4"))        # stiffness per area of a pointer's pull on its patch [N/m^3]
 nedoPullReach = float(os.environ.get("NEDO_PULL_REACH", "0.22"))  # farthest the pointer leads the cloth [m]
-# The two bound the force of a pull: stiffness x patch area (about 0.02 m^2) x reach, about 265 N. The rim of
+# The two bound the force of a pull: stiffness x patch area (about 0.02 m^2) x reach, about 250 N. The rim of
 # the patch stretches by about that force over (nedoStretch x the rim's length, 100 N): edges at 1.6 to 2.4
 # times their length in ordinary drags, 3 to 4 times for a moment under a flick, and 4 to 4.5 times for as
 # long as a pull is held against a locked anchor or against another pointer, back to the drape's 1.5 on
-# release (measured at 5 iterations a time step). A reach of 0.083 (100 N) halves the stretch under a flick and
+# release (measured at 5 iterations a time step; with NEDO_PULL_HELD=1: a pull held the other way takes more
+# cloth otherwise, see nedoPullHeld). A reach of 0.083 (100 N) halves the stretch under a flick and
 # triples the lag of a lift; 100 times the stiffness with a reach of 1 m leaves edges stretched 40 to 60 times.
 nedoWeights = os.environ.get("NEDO_WEIGHTS") or None          # NEDW weight file (default: the converted release checkpoint)
 nedoNetwork = (os.environ.get("NEDO_NETWORK") or "native").lower()  # the network's kernels on CUDA: native or tiles
@@ -468,13 +494,29 @@ if nedoSlide not in ("0", "1"):
 # fabric fails). Headless at 200 cells with NEDO_SPHERE_ROOM=0, random play with ground gestures (14 sessions of 1500
 # frames) stretched edges across up to 8.3 in the frames measured (every tenth), and 5 of the 14 sessions cut 1 to 10
 # edges each, every time with the flat sphere grown (0.88 to 1.25 m) on cloth at the ground; two fingers pulling the
-# sheet apart reached 3.25, while without tearing the cloth wound round the sphere in two and a half turns reached 14
-# to 19 as it grew (3 runs). At 6 the knots tear, and so does the play at the ground in 5 sessions of 14: 6 does not
-# separate the two.
+# sheet apart reached 3.25 through their fingertips' patches alone (NEDO_PULL_HELD=1), while without tearing the cloth
+# wound round the sphere in two and a half turns reached 14 to 19 as it grew (3 runs). At 6 the knots tear, and so does
+# the play at the ground in 5 sessions of 14: 6 does not separate the two.
 nedoTear = os.environ.get("NEDO_TEAR") or ("1" if nedoSphereRoom == "0" else "0")
 if nedoTear not in ("0", "1"):
     raise ValueError(f"NEDO_TEAR={nedoTear}: choose 0 or 1")
 tearStretch = 6.0
+# A pull that the cloth holds the other way (another pointer pulling away from it, or the sphere pressing the cloth
+# to the ground, behind it) also pulls the cloth around its patch, out to NEDO_PULL_HELD times
+# fingerRadius from the pressed vertex, each vertex the less the farther it is (Cloth._held_pulls). Through a
+# fingertip's patch alone the pull's bound (about 250 N, 188 N at a border) stops short of what the cloth needs to
+# tear between two fingers, and a patch held harder tears out at its rim first: the rim is where a held patch's
+# force enters the cloth. Headless at 200 cells, two fingers pulling apart (3 runs each) tore the sheet between them
+# when each pulled with 337 to 349 N at a border and 916 to 918 N in the middle. In the middle, patches that did not
+# slip (stiffer, longer or unbounded pulls) cut round their rims at 544 to 552 N (6 runs), and a ring of the patch's
+# own stiffness out to 2 x fingerRadius tore out of the sheet when each finger pulled 2.7 m instead of 1.8 (90 frames
+# of 3 cm a frame instead of 60; 3 runs of 3); the stiffness falling to the ring's edge kept both patches in on that
+# pull in 5 runs of 8. A locked patch holds its vertices still: it is such a rim, and a finger pulled 3 m away from
+# one (100 frames of 3 cm) with the ring tore the sheet round the lock's patch in 3 runs of 3, taking it out in 2.
+# So a lock does not count as holding a pull (the pull stays its patch's own, as without tearing).
+nedoPullHeld = float(os.environ.get("NEDO_PULL_HELD") or ("3" if nedoTear == "1" else "1"))
+if not 1.0 <= nedoPullHeld < math.inf:
+    raise ValueError(f"NEDO_PULL_HELD={nedoPullHeld}: choose a number of 1 or more")
 
 # Farthest the sphere moves, and most its radius changes, in one frame [m]; the rest of a faster gesture waits for the
 # next frames. The cloth sets them when it is attached (Cloth._attach, from prepare, init or init_headless; with
@@ -483,6 +525,22 @@ tearStretch = 6.0
 # frame, and holds the sphere back from cloth that did not get away (Cloth.simulate).
 sphereMoveLimit = 0.0
 sphereGrowLimit = 0.0
+
+# The sphere's mass (NEDO_SPHERE_MASS) [kg], at its start radius of 0.5 m: it follows the cube of the radius (a solid
+# of one density), and its moment of inertia is 2/5 of it times the radius squared. 0, the default: it has none, and
+# goes where the hand sends it and stops with it. With a mass, the sphere that no hand holds keeps the motion and the
+# spin that its last held frames made (Sphere.post_render), and still has no weight: the cloth slows it by the
+# momentum it gives the cloth (Cloth._weigh) and never drives it (slowed). The air slows its move and its spin at
+# sphereAir [1/s], the cloth's own air drag at NEDO_DAMPING=low, whatever the mass and the preset: a real ball's drag
+# would stop a light sphere in a few metres and a heavy one far outside the scene, this rate stops every throw after
+# its speed over the rate (the hand's choice, not the air's). Slower than sphereSleep, the speed under which that
+# preset puts the cloth to sleep, it stops (its surface, for the spin).
+nedoSphereMass = float(os.environ.get("NEDO_SPHERE_MASS") or "0")
+if not nedoSphereMass >= 0.0:
+    raise ValueError(f"NEDO_SPHERE_MASS={nedoSphereMass}: a mass [kg], 0 or more")
+sphereAir = AIR_DRAG
+sphereSleep = nedoDampingPresets["low"][2]
+groundFriction = 0.65
 
 wp.init()
 wp.set_device("cuda")
@@ -586,6 +644,7 @@ class Cloth(Input):
         self.spacing = spacing
         self.anchors: list[Particle] = []
         self.activeGrabs = []  # (pointer, ids, offsets) of each pull of the frame, see update_anchors
+        self.heldWeights = {}  # the springs' factors of the pulls held the other way, by ids[0] (_held_pulls)
 
         self.numParticles = (num_x + 1) * (num_y + 1)
         pos = np.zeros((self.numParticles, 3))
@@ -725,7 +784,8 @@ class Cloth(Input):
         docstring), and inside the first frame it held the screen on a buffer that was never drawn."""
         if self.driver is None:
             self._attach()
-        self.driver.load_kernels(Cloth.add_normals.module, *([tear.stretch_across.module] if self.tearing else []))
+        self.driver.load_kernels(Cloth.add_normals.module, *([tear.stretch_across.module] if self.tearing else []),
+                                 *([Cloth.weigh_cloth.module] if nedoSphereMass > 0.0 else []))
 
     def init_headless(self):
         """The GL-free counterpart of init(), with the same simulation: to test and benchmark it without a
@@ -911,8 +971,63 @@ class Cloth(Input):
                 offsets[k + 1] = (off[0], off[1], off[2])
             pointer = np.array([target[0], target[1], target[2]], dtype=np.float64)
             self.activeGrabs.append((pointer, ids, offsets))
+        self.heldWeights = {}
+        if nedoPullHeld > 1.0 and self.activeGrabs:
+            self.activeGrabs = self._held_pulls(pos)
 
         self.anchors[:] = [anchor for anchor in self.anchors if anchor.flags & (AnchorFlag.ACTIVE | AnchorFlag.LOCKED)]
+
+    def _held_pulls(self, pos):
+        """The pulls of this frame (activeGrabs), those that the cloth holds the other way taking more of it: every
+        vertex within nedoPullHeld times fingerRadius of the pressed one in the cloth's rest layout, joined to it,
+        that no other pointer or lock has, each pulled by the pointer's lead from where it is (its offset is where
+        it is now: its springs keep no shape), with a stiffness falling from the patch's own at fingerRadius to
+        none at the outer radius (heldWeights): no step in the pull where it ends. Held the other way: by another
+        pointer that pulls away from this one, or the sphere that presses the cloth to the ground (cloth inside
+        its ball, under its face), on the side the pull leaves. A locked patch's vertices are no ring's, but it
+        holds no pull (nedoPullHeld)."""
+        x = pos.astype(np.float64)
+        heres = [(x[ids] - offsets).mean(axis=0) for _, ids, offsets in self.activeGrabs]
+        leads = [np.asarray(goal, dtype=np.float64) - here for (goal, _, _), here in zip(self.activeGrabs, heres)]
+        claimed = np.zeros(self.numParticles, dtype=bool)
+        for _, ids, _ in self.activeGrabs:
+            claimed[ids] = True
+        for anchor in self.anchors:
+            if anchor.flags & AnchorFlag.LOCKED and not (anchor.flags & AnchorFlag.ACTIVE and anchor.pulling):
+                claimed[[anchor.id] + [mid for mid, _ in anchor.group]] = True
+        holds = []
+        center = np.array([sphere.center[0], sphere.center[1], sphere.center[2]], dtype=np.float64)
+        radius = float(sphere.radius)
+        if center[1] < radius + self.contactRadius:
+            under = x[x[:, 1] < float(sphere.face) + self.contactRadius] - center
+            if (np.einsum('ij,ij->i', under, under) < radius * radius).any():
+                holds.append(center)
+        rows = cols = None
+        inner, cells = fingerRadius / self.spacing, nedoPullHeld * fingerRadius / self.spacing
+        grabs = []
+        for k, (goal, ids, offsets) in enumerate(self.activeGrabs):
+            here, lead = heres[k], leads[k]
+            held = any(lead @ (here - there) > 0.0 for there in holds) or any(
+                j != k and lead @ (here - heres[j]) > 0.0 and leads[j] @ (heres[j] - here) > 0.0
+                for j in range(len(heres)))
+            if held:
+                p = int(ids[0])
+                if rows is None:
+                    rows, cols = self.root // self.numCols, self.root % self.numCols
+                dist = np.hypot(rows - rows[p], cols - cols[p])
+                ring = (dist < cells) & ~claimed
+                if self.tearing is not None and self.tearing.torn:
+                    among = ring.copy()
+                    among[ids] = True
+                    ring &= self._joined(p, among)
+                more = np.nonzero(ring)[0]
+                claimed[more] = True
+                fall = np.clip((cells - dist[more]) / max(cells - inner, 1.0e-6), 0.0, 1.0)
+                self.heldWeights[p] = np.concatenate((np.ones(len(ids)), fall))
+                ids = np.concatenate((ids, more.astype(ids.dtype)))
+                offsets = np.concatenate((offsets, (x[more] - here).astype(offsets.dtype)))
+            grabs.append((goal, ids, offsets))
+        return grabs
 
     def _pull_from_here(self, particle, pos):
         """Start the pull of a pressed anchor that was locked from where its patch is now: the ray of the
@@ -970,6 +1085,7 @@ class Cloth(Input):
         # frames or steps (while paused, the edits of several frames add up): a faster gesture gets where it
         # asked, later. In the time-step mode the turn waits with them; a running frame makes the whole turn.
         share = count / driver.steps
+        sphere.coast(share)  # with a mass, a sphere that no hand holds moves on (NEDO_SPHERE_MASS)
         keep = 1.0
         moved = wp.length(sphere.dc)
         if moved > sphereMoveLimit * share:
@@ -1012,7 +1128,12 @@ class Cloth(Input):
             sphere.dr = sphere.dr * keep
         sphere.next_face = self._face_height() if sphereThick else sphereCut
         self._write_colliders(count)
-        driver.frame(self.hostPos, self.hostInvMass, self.activeGrabs, steps=count)
+        if nedoSphereMass > 0.0 and sphere.flying:  # the cloth's momentum before and after: what the sphere gave it
+            self._weigh(0)
+        driver.frame(self.hostPos, self.hostInvMass, self.activeGrabs, steps=count,
+                     weights=self.heldWeights if self.activeGrabs else None)
+        if nedoSphereMass > 0.0 and sphere.flying:
+            self._weigh(1)
         if driver.stalled and not self._stalled:
             print("cloth: more cloth pairs than the solver can list; the cloth stands still until it is reset")
         self._stalled = driver.stalled
@@ -1257,9 +1378,63 @@ class Cloth(Input):
                 body = colliders.sphere(end, radius, **motion)
             self.driver.set_colliders(k, [
                 colliders.half_space((0.0, 0.0, 0.0), (0.0, 1.0, 0.0), contact_radius=self.contactRadius,
-                                     friction=0.65),
+                                     friction=groundFriction),
                 body,
             ], key=(count, sphereFlat, sphereCut, sphereFaceFriction) + key)
+
+    def _weigh(self, row):
+        """With a mass of the sphere (NEDO_SPHERE_MASS), while it flies free (Sphere.coast: no hand on it, and moving
+        or turning): the cloth's momentum budget (`weigh_cloth`) at the start (``row`` 0) or at the end (1) of the
+        frame, both about the sphere's centre at the end of the frame, and from the solver's arrays as they are then (a
+        tear between frames makes new ones). At the end, the sphere is told where to read what it gave the cloth
+        (`_given`), once the frame's work on the device is done."""
+        driver = self.driver
+        solver = driver.solver
+        config = driver.config
+        if getattr(self, "_sums", None) is None:
+            self._sums = wp.zeros(20, dtype=wp.vec3)
+            self._hostSums = wp.zeros(20, dtype=wp.vec3, device="cpu", pinned=True)
+            ground = colliders.half_space((0.0, 0.0, 0.0), (0.0, 1.0, 0.0), contact_radius=self.contactRadius,
+                                          friction=groundFriction)
+            self._ground = colliders.collider_array([ground])
+        if row == 0:
+            self._sums.zero_()
+        center = sphere.center + sphere.dc
+        reach = float(sphere.radius) + float(sphere.dr) + self.contactRadius
+        face = float(sphere.next_face) - self.contactRadius if sphereFlat else -math.inf
+        count = solver.vertex_count
+        wp.launch(kernel=Cloth.weigh_cloth, dim=-(-count // 256) * 256, block_dim=256,
+                  inputs=[driver.positions, driver.velocity, driver.model.mass_wp, solver.free,
+                          solver.attach_stiffness, solver.target_end, self._ground,
+                          driver.model.adjacency_offsets_wp, driver.model.adjacency_wp,
+                          1.0 - math.exp(-config.smoothing_rate * config.dt), config.sleep_speed,
+                          math.exp(-config.sleep_rate * config.dt),
+                          config.friction_epsilon * config.dt, config.dt, center, reach, face, count, row],
+                  outputs=[self._sums])
+        if row == 1:
+            wp.copy(self._hostSums, self._sums)  # pinned: read once the frame's work is done (`_given`)
+            sphere.felt = self._given
+
+    def _given(self):
+        """The impulse [N s] and the angular impulse about its centre [N m s] that the sphere gave the cloth over the
+        frame that ran (`_weigh`): the change of the cloth's momentum less what gravity, the solver's air drag
+        (damping_rate) and velocity filters, the ground (by the energy's own law) and the pointers' springs gave it,
+        each taken as the mean of its values at the start and the end of the frame. None when no vertex touches the
+        sphere at the end of the frame: the budget of cloth that the sphere does not touch is not the sphere's."""
+        wp.synchronize_stream()  # the copy of the sums (done already where the frame's end waits for the device)
+        start, end = self._hostSums.numpy().astype(np.float64).reshape(2, 10, 3)
+        if end[7][1] == 0.0:
+            return None
+        config = self.driver.config
+        dt = sphere.dt
+        mean = 0.5 * (start + end)
+        weight = np.array([0.0, -gravity, 0.0])
+        air = 1.0 - math.exp(-config.damping_rate * dt)
+        steps = dt / config.dt
+        given = end[0] - start[0] - (weight * mean[7][0] + mean[3] + mean[5]) * dt + air * mean[0] - steps * mean[8]
+        turned = (end[1] - start[1] - (np.cross(mean[2], weight) + mean[4] + mean[6]) * dt + air * mean[1]
+                  - steps * mean[9])
+        return wp.vec3(*given), wp.vec3(*turned)
 
     def update_mesh(self):
         self.normals.zero_()
@@ -1304,6 +1479,87 @@ class Cloth(Input):
     def normalize_normals(normals: wp.array(dtype=wp.vec3)):
         tid = wp.tid()
         normals[tid] = wp.normalize(normals[tid])
+
+    @staticmethod
+    @wp.kernel(module="unique")  # its own module: without a mass the example's kernels are those it had
+    def weigh_cloth(x: wp.array(dtype=wp.vec3),
+                    v: wp.array(dtype=wp.vec3),
+                    mass: wp.array(dtype=float),
+                    free: wp.array(dtype=wp.int32),
+                    stiffness: wp.array(dtype=float),
+                    target: wp.array(dtype=wp.vec3),
+                    ground: wp.array(dtype=colliders.Collider),
+                    offsets: wp.array(dtype=wp.int32),
+                    adjacency: wp.array(dtype=wp.int32),
+                    blend: float,
+                    sleep_speed: float,
+                    sleep_factor: float,
+                    slip: float,
+                    step: float,
+                    center: wp.vec3,
+                    reach: float,
+                    face: float,
+                    count: int,
+                    row: int,
+                    sums: wp.array(dtype=wp.vec3)):
+        # Over the free vertices, into the row `row` of ten sums: the momentum (0), the angular momentum about `center`
+        # (1), the first moment of the mass about it (2), the force (3) and the torque about it (4) of the ground by the
+        # energy's own law (the vertex's slip over a step taken at its velocity), the same of the pointers' springs
+        # (5, 6), the mass and the vertices that touch the sphere (7: within `reach` of its centre and over its flat
+        # face), and the change of the momentum (8) and of the angular momentum (9) that the solver's velocity filters
+        # make in a step (nedo_warp/solver.py, _calm) at these velocities. Summed in each block first (`_weigh`
+        # launches whole blocks: every thread takes part, those past `count` with nothing).
+        i = wp.tid()
+        momentum = wp.vec3()
+        turning = wp.vec3()
+        moment = wp.vec3()
+        ground_force = wp.vec3()
+        ground_torque = wp.vec3()
+        spring_force = wp.vec3()
+        spring_torque = wp.vec3()
+        weighed = wp.vec3()
+        filtered = wp.vec3()
+        filtered_turning = wp.vec3()
+        if i < count:
+            if free[i] != 0:
+                m = mass[i]
+                p = x[i]
+                r = p - center
+                u = v[i]
+                momentum = m * u
+                turning = wp.cross(r, momentum)
+                moment = m * r
+                _energy, _work, load, rub = colliders.body_contact_terms(p, p - step * u, ground, 1, slip)
+                ground_force = -(load + rub)
+                ground_torque = wp.cross(r, ground_force)
+                spring_force = stiffness[i] * (target[i] - p)
+                spring_torque = wp.cross(r, spring_force)
+                touch = float(0.0)
+                if wp.length(r) < reach and p[1] > face:
+                    touch = 1.0
+                weighed = wp.vec3(m, touch, 0.0)
+                w = u
+                if blend > 0.0:
+                    total = u
+                    for j in range(offsets[i], offsets[i + 1]):
+                        total += v[adjacency[j]]
+                    w += blend * (total / float(offsets[i + 1] - offsets[i] + 1) - u)
+                if sleep_speed > 0.0:
+                    still = 1.0 - wp.smoothstep(0.0, sleep_speed, wp.length(w))
+                    w *= 1.0 + (sleep_factor - 1.0) * still * still
+                filtered = m * (w - u)
+                filtered_turning = wp.cross(r, filtered)
+        base = row * 10
+        wp.tile_atomic_add(sums, wp.tile_sum(wp.tile(momentum, preserve_type=True)), offset=base)
+        wp.tile_atomic_add(sums, wp.tile_sum(wp.tile(turning, preserve_type=True)), offset=base + 1)
+        wp.tile_atomic_add(sums, wp.tile_sum(wp.tile(moment, preserve_type=True)), offset=base + 2)
+        wp.tile_atomic_add(sums, wp.tile_sum(wp.tile(ground_force, preserve_type=True)), offset=base + 3)
+        wp.tile_atomic_add(sums, wp.tile_sum(wp.tile(ground_torque, preserve_type=True)), offset=base + 4)
+        wp.tile_atomic_add(sums, wp.tile_sum(wp.tile(spring_force, preserve_type=True)), offset=base + 5)
+        wp.tile_atomic_add(sums, wp.tile_sum(wp.tile(spring_torque, preserve_type=True)), offset=base + 6)
+        wp.tile_atomic_add(sums, wp.tile_sum(wp.tile(weighed, preserve_type=True)), offset=base + 7)
+        wp.tile_atomic_add(sums, wp.tile_sum(wp.tile(filtered, preserve_type=True)), offset=base + 8)
+        wp.tile_atomic_add(sums, wp.tile_sum(wp.tile(filtered_turning, preserve_type=True)), offset=base + 9)
 
     @staticmethod
     @wp.kernel
@@ -1607,11 +1863,60 @@ class Sphere(Input):
         self.rest_dc = wp.vec3()
         self.rest_dq = wp.quat_identity()
         self.rest_dr = 0.0
+        # With a mass (NEDO_SPHERE_MASS): its velocity [m/s] and its spin [rad/s, the rotation vector's rate], the
+        # fingers that hold it since the last step, at the step before and at the one before that (hold), the motion
+        # of the last steps that they held it with as many fingers, whether the hand moved it while paused (placed),
+        # the simulated time of the last step, the move it was sent since (translate, before the floor: the hand's
+        # moves or its flight, not what waited from earlier steps), whether it flies free in this step (coast), and
+        # the cloth's push on it over that step (Cloth._weigh: None when there is none to feel).
+        self.velocity = wp.vec3()
+        self.spin = wp.vec3()
+        self.held = 0
+        self.fingers = 0
+        self.earlier = 0
+        self.made = []
+        self.placed = False
+        self.dt = frameTime
+        self.sent = wp.vec3()
+        self.flying = False
+        self.felt = None
+
+    @staticmethod
+    def mass(radius: float):
+        """The mass [kg] and the moment of inertia [kg m^2] of the sphere at this radius (NEDO_SPHERE_MASS)."""
+        mass = nedoSphereMass * (radius / 0.5) ** 3
+        return mass, 0.4 * mass * radius * radius
+
+    def hold(self, fingers: int):
+        """The hand holds the sphere with this many fingers in this frame (4 move it, 5 or more turn and resize it):
+        it goes where they send it, and a sphere with a mass takes the motion they give it (post_render)."""
+        self.held = fingers
+
+    def coast(self, share: float):
+        """The motion of a step of ``share`` of a frame, before the cloth's limits and rules cut it (NEDO_SPHERE_MASS):
+        with no hand on it since the last step, its velocity and its spin carry it, and what was left of a gesture's
+        turn is dropped (its growth goes on: the radius has no inertia), and of its move too if it flies: a hand that
+        stood still gave it no motion, and what waited of its move gets it where the hand sent it, as without a mass.
+        Moves and turns that the hand made while paused are kept (`_move_on`)."""
+        if nedoSphereMass == 0.0:
+            return
+        self.dt = share * frameTime
+        self.flying = not self.held and not self.placed and (wp.length(self.velocity) > 0.0 or
+                                                             wp.length(self.spin) > 0.0)
+        if not self.held and not self.placed:
+            self.sent = wp.vec3()
+            if self.flying:
+                self.dc = wp.vec3()
+            if self.flying or self.dr != 0.0:  # a still sphere is not moved (a growth that goes on, by the floor)
+                self.translate(self.velocity * self.dt)  # never into the floor (sphere_floor): it glides along it
+            self.dq = quat_from_rotation(self.spin * self.dt)
 
     def translate(self, dc: wp.vec3):
         # Added to what the frames before left of the moves asked for (Cloth.simulate takes at most
         # sphereMoveLimit a frame), never lower than sphere_floor (sphereFloorGap above the ground, or the flat
         # sphere's floor). Before a cloth is attached (a limit of 0), nothing but the lift off the ground.
+        if nedoSphereMass > 0.0:
+            self.sent += dc
         self.dc += dc
         floor_y = sphere_floor(self.radius + self.dr)
         if self.center[1] + self.dc[1] < floor_y:
@@ -1639,6 +1944,8 @@ class Sphere(Input):
 
     def post_render(self, **kwargs):
         if state & (State.RUN | State.STEP):
+            if nedoSphereMass > 0.0:
+                self._move_on(self.dc, self.dq, float(self.radius + self.dr))
             # One simulation step has run,
             # so changes have been integrated and can be reset
             self.center += self.dc
@@ -1651,6 +1958,55 @@ class Sphere(Input):
             self.rest_dc = wp.vec3()
             self.rest_dq = wp.quat_identity()
             self.rest_dr = 0.0
+        elif nedoSphereMass > 0.0 and self.held:  # paused: a hand that moves the sphere places it (_move_on)
+            self.placed = True
+
+    def _move_on(self, made: wp.vec3, turned: wp.quat, radius: float):
+        """The velocity and the spin for the next step, from the motion ``made`` and ``turned`` of the step that ran
+        (``radius``: the radius it ends with).
+
+        Its velocity is the move made, of the move it was sent in this step (`translate`, before the floor: the hand's,
+        not what waited from earlier steps, so that a hand that stops while the sphere still catches up gives it no
+        motion): the limits, the room rules and the floor take off their part against it, and what they add, aside or up
+        (the floor's lift of a sphere that grows at the ground too), is not kept (`slowed`). Held, the sphere has the
+        mean motion of its last three steps held with as many fingers (touch events come in bursts; a finger that lands
+        or lifts gives the sphere the move of the others, which is not kept, nor the next step's after a lift: a hand
+        lets go over 1 to 3 frames), and none when the hand has just landed on it. Free, it has what the step made of
+        its motion, less what the cloth took (Cloth._weigh) and the air. Moves and turns that the hand made while paused
+        gather into one step, and are a placement: the sphere goes there, as without a mass, and has no motion until
+        what the limits left of them has run."""
+        velocity = slowed(self.sent, made - self.sent) / self.dt
+        spin = rotation_vector(turned) / self.dt
+        if self.placed:
+            self.made = []
+            self.velocity = self.spin = wp.vec3()
+            self.placed = wp.length(self.rest_dc) > 0.0 or wp.length(rotation_vector(self.rest_dq)) > 0.0
+        elif self.held:
+            if self.held == self.fingers and self.earlier <= self.held:
+                self.made = self.made[-2:] + [(velocity, spin)]
+            elif self.held > self.fingers:  # a finger landed: the hand's motion starts again
+                self.made = []
+            count = max(len(self.made), 1)
+            self.velocity = sum((v for v, _ in self.made), wp.vec3()) / float(count)
+            self.spin = sum((w for _, w in self.made), wp.vec3()) / float(count)
+        else:
+            self.made = []
+            mass, inertia = self.mass(radius)
+            given = self.felt() if self.felt is not None else None
+            if given is not None:  # the cloth's push on it is the other way
+                push, twist = given
+                velocity = slowed(velocity, -push / mass)
+                spin = slowed(spin, -twist / inertia)
+            air = math.exp(-sphereAir * self.dt)
+            velocity, spin = velocity * air, spin * air
+            # Slower than the cloth's sleep speed, its centre or its surface stops, as the cloth falls asleep.
+            self.velocity = velocity if wp.length(velocity) >= sphereSleep else wp.vec3()
+            self.spin = spin if wp.length(spin) * radius >= sphereSleep else wp.vec3()
+        self.earlier = self.fingers
+        self.fingers = self.held
+        self.held = 0
+        self.sent = wp.vec3()
+        self.felt = None
 
 
 # The input devices
@@ -1769,11 +2125,13 @@ class Touchscreen(shaderbang.input.MultiTouch[ParticleSlot]):
                 camera.dolly_scale(scale)
                 camera.rotate(wp.sign(camera.pos[1]) * theta, 0.0)
             elif n == 4:
+                sphere.hold(n)
                 dcx = 0.002 * dx * camera.right
                 dcy = -0.002 * dy * camera.up
                 dcz = 1.5 * (1.0 - scale) * camera.forward
                 sphere.translate(dcx + dcy + dcz)
             else:
+                sphere.hold(n)
                 qr = wp.quat_from_axis_angle(camera.forward, wp.PI * theta)
                 qx = wp.quat_from_axis_angle(camera.up, wp.TAU * dx / self.resolution[1])
                 qy = wp.quat_from_axis_angle(camera.right, wp.TAU * dy / self.resolution[1])
@@ -1818,11 +2176,13 @@ class Trackpad(shaderbang.input.MultiTouch[TouchSlot]):
                 camera.dolly_scale(scale)
                 camera.rotate(wp.sign(camera.pos[1]) * theta, 0.0)
             elif n == 4:
+                sphere.hold(n)
                 dcx = 0.002 * dx * camera.right
                 dcy = -0.002 * dy * camera.up
                 dcz = 1.5 * (1.0 - scale) * camera.forward
                 sphere.translate(dcx + dcy + dcz)
             else:
+                sphere.hold(n)
                 qr = wp.quat_from_axis_angle(camera.forward, wp.PI * theta)
                 qx = wp.quat_from_axis_angle(camera.up, wp.TAU * dx / self.resolution[1])
                 qy = wp.quat_from_axis_angle(camera.right, wp.TAU * dy / self.resolution[1])
@@ -1901,6 +2261,37 @@ def quat_fraction(q: wp.quat, f: float) -> wp.quat:
     phi = math.acos(w) * f          # the fraction's half-angle
     sn = math.sin(phi) / s
     return wp.quat(q[0] * sn, q[1] * sn, q[2] * sn, math.cos(phi))
+
+
+def rotation_vector(q: wp.quat) -> wp.vec3:
+    """The rotation of the (normalized) ``q`` as its axis times its angle, the shorter way round [rad]."""
+    sign = 1.0 if q[3] >= 0.0 else -1.0
+    w = min(1.0, sign * float(q[3]))
+    s = math.sqrt(max(0.0, 1.0 - w * w))
+    if s < 1.0e-9:
+        return wp.vec3()
+    return wp.vec3(float(q[0]), float(q[1]), float(q[2])) * (sign * 2.0 * math.acos(w) / s)
+
+
+def quat_from_rotation(r: wp.vec3) -> wp.quat:
+    """The rotation of the rotation vector ``r`` (its axis times its angle) [rad]."""
+    angle = float(wp.length(r))
+    if angle < 1.0e-12:
+        return wp.quat_identity()
+    return wp.quat_from_axis_angle(r / angle, angle)
+
+
+def slowed(motion: wp.vec3, change: wp.vec3) -> wp.vec3:
+    """A velocity or a spin ``motion`` after a ``change`` that the cloth gives it, of which each part along the axes of
+    the scene is only taken toward zero, and never past it: the cloth and its rules slow the sphere and turn it aside
+    from what holds it (cloth pressed on the ground stops its fall into it, not its slide along it), but never drive
+    it (the cloth's weight on it would otherwise carry a sphere that has none down to the ground, and the lift of
+    `_sphere_slide` up)."""
+    out = []
+    for k in range(3):
+        m, c = float(motion[k]), float(change[k])
+        out.append(max(m + min(c, 0.0), 0.0) if m > 0.0 else (min(m + max(c, 0.0), 0.0) if m < 0.0 else 0.0))
+    return wp.vec3(*out)
 
 
 def quat_from_unit_vectors(from_vec: wp.vec3, to_vec: wp.vec3) -> wp.quat:

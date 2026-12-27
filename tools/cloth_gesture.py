@@ -20,6 +20,10 @@ SEQUENCE is how cloth comes to lie under the sphere before the press; each start
               the ground (61 frames), 4 fingers bring the sphere back over the middle and press it down
     flat      control, not a gesture: the sphere is put 4 m aside before the first frame, the cloth falls flat,
               4 fingers bring the sphere back over the middle and press it down
+    throw     none of the steps below: 30 frames after the fall, 4 fingers swipe along the camera's right (--flick px
+              a frame for --flick-frames frames) and leave the screen a finger or two a frame, still moving (--lift),
+              then --rest frames: with NEDO_SPHERE_MASS the sphere flies on under the cloth
+    spin      as throw with 5 fingers: the sphere is spun about the camera's up axis and let go turning
 
 The state where the sphere is out (cleared, reset) or the cloth was pulled off (pulloff) is labelled "out".
 Then, in every sequence: hold 5 frames ("pressed"), the 4-finger move (--move px along the camera's right,
@@ -544,8 +548,59 @@ def to_x(h, target_x, speed, phase, a):
         yield from stroke_drag(h, 4, (gap / 0.002, 0.0), speed, phase, a)
 
 
+def lift_by_turns(h, counts, step, phase):
+    """The hand leaves the screen as a hand does: ``counts`` fingers lift in each frame, the others going on by
+    ``step`` px a frame (the handler then counts fewer fingers for a frame or two)."""
+    for k in counts:
+        leaving = h.fingers[:k]
+        for slot in leaving:
+            slot.drag = False
+            slot.startX = slot.startY = None
+            slot.touchX = slot.touchY = None
+            slot.prevX = slot.prevY = None
+            slot._prevX = slot._prevY = None
+            slot.deltaX = slot.deltaY = 0
+        h.fingers = h.fingers[k:]
+        h.move_fingers(*step)
+        yield phase, None
+    h.lift()
+
+
+def fling(h, a):
+    """throw, spin: the demo's start (61 frames), 30 more, then 4 (throw) or 5 (spin) fingers land off the cloth,
+    swipe along the camera's right at --flick px a frame for --flick-frames frames and leave the screen still moving
+    (--lift: how many fingers lift in each frame, or "all" at once), and --rest frames follow."""
+    n = 4 if a.sequence == "throw" else 5
+    yield from hold("fall", 61)
+    yield from hold("still", 30, "before")
+    step = np.array([a.flick, 0.0])
+    sc, front = h.project(h.center()[None, :])
+    centre = h.find_landing(n, step * (a.flick_frames + 3), sc[0] if front[0] else np.array([W / 2, H / 2]))
+    if centre is None:
+        raise RuntimeError(f"{a.sequence}: no place for {n} fingers off the cloth on the screen")
+    h.landed.append((a.sequence, n, [round(float(k), 1) for k in centre], h.land(n, centre)))
+    yield a.sequence, None
+    if n >= 5:
+        h.start_track()
+    for _ in range(a.flick_frames):
+        h.move_fingers(*step)
+        if n >= 5:
+            h.commanded += 2.0 * math.pi * a.flick / H
+        yield a.sequence, None
+    lift = a.lift or ("1,1,2" if n == 4 else "1,2,2")
+    counts = [n] if lift == "all" else [int(k) for k in lift.split(",")]
+    yield from lift_by_turns(h, counts, step, "release")
+    yield from hold("free", a.rest, "rest")
+
+
+FLINGS = ("throw", "spin")
+
+
 def sequence(h, a):
     wp = h.wp
+    if a.sequence in FLINGS:
+        yield from fling(h, a)
+        return
     if a.sequence == "flat":
         h.sph.center = wp.vec3(4.0, 1.5, 0.0)  # set up before the first frame (not a gesture)
     yield from hold("fall", 61)
@@ -612,7 +667,7 @@ def sequence(h, a):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    p.add_argument("sequence", choices=("draped", "cleared", "reset", "pulloff", "flat"))
+    p.add_argument("sequence", choices=("draped", "cleared", "reset", "pulloff", "flat") + FLINGS)
     p.add_argument("--module", default=os.path.join(os.path.dirname(HERE), "examples", "cloth_nedo.py"),
                    help="the example to drive (default: examples/cloth_nedo.py next to this tools folder)")
     p.add_argument("--resolution", type=int, default=200, help="cells along a side of the cloth (default: 200)")
@@ -636,6 +691,11 @@ def main():
     p.add_argument("--out", default=None, help="folder for the states at the labels")
     p.add_argument("--tag", default="", help="prefix of the state files")
     p.add_argument("--path", action="append", default=[], help="a folder to put on sys.path (for nedo_warp)")
+    p.add_argument("--flick", type=float, default=60.0, help="px a frame of the swipe of throw and spin (default: 60)")
+    p.add_argument("--flick-frames", type=int, default=8, help="frames of the swipe of throw and spin (default: 8)")
+    p.add_argument("--lift", default=None,
+                   help="fingers that leave the screen in each frame after the swipe of throw and spin, or all "
+                        "(default: 1,1,2 for throw's 4, 1,2,2 for spin's 5)")
     a = p.parse_args()
     for folder in reversed(a.path):
         sys.path.insert(0, folder)

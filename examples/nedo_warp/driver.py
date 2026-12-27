@@ -224,8 +224,9 @@ class ClothDriver:
                 wp.copy(array, wp.array(np.asarray(positions, dtype=np.float32), dtype=wp.vec3, device=d))
         self._pulling = False  # the new solver's springs start at zero
 
-    def _pull_patches(self, grabs, positions):
-        """Springs from each pointer to its patch. Nothing is held: a pull is a force, and it is bounded."""
+    def _pull_patches(self, grabs, positions, weights=None):
+        """Springs from each pointer to its patch. Nothing is held: a pull is a force, and it is bounded. A grab
+        named in ``weights`` (by ``ids[0]``) has its springs' stiffness scaled member by member."""
         s, d = self.solver, self.solver.device
         if self._pulling:
             s.attach_stiffness.zero_()
@@ -278,7 +279,8 @@ class ClothDriver:
             ids[members:members + k] = chosen
             owner[members:members + k] = g
             offset[members:members + k] = offsets[fresh][:k]
-            stiffness[members:members + k] = self.pull_stiffness * self.model.vertex_area[chosen]
+            scale = 1.0 if not weights or key not in weights else np.asarray(weights[key], dtype=np.float64)[fresh][:k]
+            stiffness[members:members + k] = self.pull_stiffness * self.model.vertex_area[chosen] * scale
             members += k
         wp.copy(self._start, wp.array(start, dtype=wp.vec3, device=d))
         wp.copy(self._end, wp.array(end, dtype=wp.vec3, device=d))
@@ -311,7 +313,8 @@ class ClothDriver:
         self._pulling = True
         self._led, self._still = led, still
 
-    def frame(self, host_positions: wp.array, host_inverse_mass: wp.array, grabs=(), steps: int | None = None):
+    def frame(self, host_positions: wp.array, host_inverse_mass: wp.array, grabs=(), steps: int | None = None,
+              weights=None):
         """Advance by one frame.
 
         Args:
@@ -322,6 +325,7 @@ class ClothDriver:
                 vertices it pulls, each toward the point ``offsets[k]`` away from the pointer. ``ids[0]``
                 names the grab from frame to frame: its pull starts from where the last frame left it.
             steps: time steps to run (default: a whole frame).
+            weights: ``{ids[0]: factors}``: for the grabs named, a factor of each member's spring stiffness.
         """
         s, n = self.solver, self.solver.vertex_count
         steps = self.steps if steps is None else min(int(steps), self.steps)
@@ -338,7 +342,7 @@ class ClothDriver:
         wp.launch(_adopt, dim=n,
                   inputs=[self._host, self.inverse_mass, self._last, s.positions, s.free, s.target_start,
                           s.target_end, s.refresh], device=s.device)
-        self._pull_patches(list(grabs)[:self.max_grabs], host_positions.numpy() if grabs else None)
+        self._pull_patches(list(grabs)[:self.max_grabs], host_positions.numpy() if grabs else None, weights)
         s.simulate(steps)
         wp.copy(self._last, s.positions)
         wp.copy(host_positions, s.positions)

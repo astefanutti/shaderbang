@@ -54,6 +54,7 @@ def _stand_in(steps, points):
     cloth._sphere_room = lambda share, under=None: C.Cloth._sphere_room(cloth, share, under)
     cloth._sphere_slide = lambda share, under=None: C.Cloth._sphere_slide(cloth, share, under)
     cloth._cloth_under = lambda: None  # no cloth under any vertex: the ground alone
+    cloth._face_height = lambda: C.sphereCut  # nor under the flat face (NEDO_SPHERE_THICK): one layer's thickness
     cloth.slidePlanes, cloth.slideSlack = C.Cloth.slidePlanes, C.Cloth.slideSlack
     return cloth
 
