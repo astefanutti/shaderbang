@@ -16,7 +16,7 @@ mean over the cloth (it reads the mesh's vertex count from the device).
 import numpy as np
 import warp as wp
 
-from .model import ClothModel, mesh_topology
+from .model import ClothModel, lumped, mesh_topology
 from .tear import Fans
 
 PARK = 5000.0
@@ -132,12 +132,10 @@ class Topology:
         self.faces = np.ascontiguousarray(faces, dtype=np.int32).reshape(-1, 3)
         n = len(self.rest)
         self.edges, self.hinges, self.adjacency_offsets, self.adjacency = mesh_topology(self.faces, n)
-        # the triangles' areas are the model's: a cut keeps every triangle's rest shape
-        vertex_area = np.zeros(n)
-        for c in range(3):
-            np.add.at(vertex_area, self.faces[:, c], model.face_area / 3.0)
+        # the triangles' areas and weights are the model's: a cut keeps every triangle's rest shape and material
+        vertex_area = lumped(model.face_area, self.faces, n)
         self.vertex_area = vertex_area.astype(np.float32)
-        self.mass = (vertex_area * model.material.density).astype(np.float32)
+        self.mass = (model.weighed(vertex_area, self.faces) * model.material.density).astype(np.float32)
         rest64 = self.rest.astype(np.float64)
         self.rest_edge_length = np.linalg.norm(
             rest64[self.edges[:, 1]] - rest64[self.edges[:, 0]], axis=1).astype(np.float32)
@@ -225,17 +223,22 @@ class Topology:
         np.add.at(change, lost // KEY + 1, -1)
         self.adjacency_offsets = (offsets + np.cumsum(change)).astype(np.int32)
 
-        # the areas at the vertices whose corners changed, added again in the order of their corners
+        # the areas and masses at the vertices whose corners changed, added again in the order of their corners
         other = f0[changed] != f1[changed]
         touched = np.unique(np.concatenate((f0[changed][other], f1[changed][other]))).astype(np.int64)
         owner, face, corner = new.fans.corners_of(f1, touched, new.root[touched])
         order = np.lexsort((face, corner, owner))
+        owner, face = owner[order], face[order]
         area = np.zeros(len(touched))
-        np.add.at(area, owner[order], model.face_area[face[order]] / 3.0)
+        np.add.at(area, owner, model.face_area[face] / 3.0)
+        weight = area
+        if model.face_weight is not model.face_area:
+            weight = np.zeros(len(touched))
+            np.add.at(weight, owner, model.face_weight[face] / 3.0)
         self.vertex_area = np.concatenate((model.vertex_area, np.zeros(n1 - n0, dtype=np.float32)))
         self.mass = np.concatenate((model.mass, np.zeros(n1 - n0, dtype=np.float32)))
         self.vertex_area[touched] = area.astype(np.float32)
-        self.mass[touched] = (area * model.material.density).astype(np.float32)
+        self.mass[touched] = (weight * model.material.density).astype(np.float32)
         self.sorted = new
         return self
 
@@ -252,10 +255,6 @@ class ClothModelWithRoom(ClothModel):
 
     def __init__(self, rest, faces, material=None, device=None, *, room: int, hinge_rows: int = 0):
         super().__init__(rest, faces, material, device)
-        corner = self.rest.astype(np.float64)[self.faces]
-        cross = np.cross(corner[:, 1] - corner[:, 0], corner[:, 2] - corner[:, 0])
-        self.face_area = 0.5 * np.linalg.norm(cross, axis=1)
-        """float64 [T]: the rest areas as `ClothModel` computes them before it rounds them."""
         self.room = int(room)
         if self.room < 1:
             raise ValueError("room: at least one row")

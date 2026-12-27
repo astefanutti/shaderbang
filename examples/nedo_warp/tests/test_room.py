@@ -9,6 +9,7 @@ but the native network's test, which needs CUDA.
 
 import os
 import sys
+from dataclasses import replace
 
 import numpy as np
 
@@ -186,13 +187,46 @@ def test_out_of_rows_makes_the_solver_anew():
 
 
 
+def _patched(rest, faces):
+    """MATERIAL with a stiff heavy band across the sheet and, over part of it, a heavier patch."""
+    middle = rest[faces].mean(axis=1)
+    band = np.abs(middle[:, 0] - 0.3) < 0.07
+    patch = np.hypot(middle[:, 0] - 0.33, middle[:, 2] - 0.2) < 0.1
+    return replace(MATERIAL, stiffness_factor=np.where(band, 7.0, 1.0),
+                   weight_factor=np.where(band, 3.0, 1.0) * np.where(patch, 1.7, 1.0))
+
+
+def _by_hand(rest, faces, material):
+    """The masses, summed triangle by triangle: what a mesh of this material has."""
+    mass = np.zeros(len(rest))
+    for t, face in enumerate(faces.tolist()):
+        a, b, c = rest[face].astype(np.float64)
+        weight = 0.5 * np.linalg.norm(np.cross(b - a, c - a)) * material.weight_factor[t]
+        for k in range(3):
+            mass[face[k]] += weight * material.density / 3.0
+    return mass
+
+
 def test_topology_of_a_cut_is_the_one_from_scratch():
     """`room.Topology.cut` (only what the renamed corners change made again) gives the arrays `room.Topology` makes
     from the whole mesh, bit for bit, through random cuts that tear a sheet to pieces; the network's slots written
     for the vertices it says moved are those of a table made from scratch, and the device's rows are the mesh's."""
+    return _torn_to_pieces(MATERIAL)
+
+
+def test_a_patch_and_a_band_go_with_the_cuts():
+    """The same for a cloth with a band and a patch of another material: the masses are also those summed
+    triangle by triangle, and the triangles keep their stiffness."""
+    return _torn_to_pieces(_patched)
+
+
+def _torn_to_pieces(material):
     rng = np.random.default_rng(11)
     rest, faces = grid_mesh(21, 21, SPACING)
-    model = R.ClothModelWithRoom(rest, faces, MATERIAL, device=DEVICE, room=4000)
+    differs = callable(material)
+    if differs:
+        material = material(rest, faces)
+    model = R.ClothModelWithRoom(rest, faces, material, device=DEVICE, room=4000)
     tearing = T.Tearing(rest, faces, 2.0, device=DEVICE)
     weights, _ = load_nedw(WEIGHTS)
     net = NedoNetwork(weights, model.edges, model.vertex_count, mesh_count=len(rest), slots=24, device=DEVICE)
@@ -214,6 +248,9 @@ def test_topology_of_a_cut_is_the_one_from_scratch():
         assert net.recut(step.edges, len(origin), adjacency_offsets=step.adjacency_offsets, adjacency=step.adjacency,
                          moved=step.moved)
         model.recut(step)
+        if differs:
+            assert np.allclose(step.mass, _by_hand(step.rest, step.faces, material), rtol=1.0e-6, atol=0.0)
+            assert np.allclose(model.area_wp.numpy(), model.area * material.stiffness_factor, rtol=1.0e-6)
         n, e, h = len(whole.rest), len(whole.edges), len(whole.hinges)
         for array, rows, values in (
                 (model.rest_wp, n, whole.rest), (model.faces_wp, len(faces), whole.faces),

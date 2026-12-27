@@ -1387,8 +1387,8 @@ def test_ball_bound():
 def test_room_along_a_way():
     """`dat.apply_truncation_along`: a vertex ends where its step leaves the points within the ball radius of the
     segment from its anchor to the end of its way, against a float64 bisection (starts anywhere in that room, steps
-    of 10 um to 0.3 m); without a way, the ball of `dat.apply_truncation`; and a step as
-    long as the longest one is told."""
+    of 10 um to 0.3 m); without a way, the ball of `dat.apply_truncation`; a step as long as the longest one is told;
+    and with ``ahead``, so is a vertex that another step like its last would take out."""
     rng = np.random.default_rng(5)
     n, radius = 40000, 0.00765
     way = rng.normal(size=(n, 3)) * rng.choice([0.0, 1.0e-4, 3.0e-3, 1.0e-2, 3.0e-2], size=(n, 1))
@@ -1413,7 +1413,7 @@ def test_room_along_a_way():
     ones = wp.ones(n, dtype=float)
     ends, applied = wp.zeros(n, dtype=wp.vec3), wp.zeros(n, dtype=wp.vec3)
     refresh, held = wp.zeros(1, dtype=wp.int32), wp.zeros(1, dtype=wp.int32)
-    wp.launch(dat.apply_truncation_along, n, inputs=[x, d, ones, zero, w, radius, 0.0],
+    wp.launch(dat.apply_truncation_along, n, inputs=[x, d, ones, zero, w, radius, 0.0, 0],
               outputs=[ends, applied, refresh, held])
     got = ends.numpy().astype(np.float64)
     error = np.linalg.norm(got - want, axis=1).max()
@@ -1430,9 +1430,19 @@ def test_room_along_a_way():
     longest = float(np.linalg.norm(step, axis=1).max())
     for limit, told in ((2.0 * longest, 0), (longest, 1), (0.0, 0)):
         held.zero_()
-        wp.launch(dat.apply_truncation_along, n, inputs=[x, d, ones, x, zero, 1.0e3, limit],
+        wp.launch(dat.apply_truncation_along, n, inputs=[x, d, ones, x, zero, 1.0e3, limit, 0],
                   outputs=[ends, applied, refresh, held])
         assert int(held.numpy()[0]) == told and int(refresh.numpy()[0]) == 0, (limit, told)
+    for reach, ahead, asked in ((1.9, 1, 1), (1.9, 0, 0), (2.1, 1, 0)):  # another step as long would leave the ball
+        refresh.zero_()
+        wp.launch(dat.apply_truncation_along, n, inputs=[x, d, ones, x, zero, reach * longest, 0.0, ahead],
+                  outputs=[ends, applied, refresh, held])
+        assert int(refresh.numpy()[0]) == asked, (reach, ahead)
+    for ahead in (0, 1):  # along a way that covers every step: whole, and no longer than the ball
+        wp.launch(dat.apply_truncation_along, n, inputs=[x, d, ones, x, d, 0.25 * longest, 0.0, ahead],
+                  outputs=[ends, applied, refresh, held])
+        size, room = np.linalg.norm(applied.numpy(), axis=1), 0.25 * longest if ahead else longest
+        assert np.abs(size - np.minimum(np.linalg.norm(step, axis=1), room)).max() < 1.0e-6, ahead
     _note(f"{n} steps end within {error:.1e} m of the bisection, {gap:.1e} m of the plain ball's without a way")
 
 
@@ -2965,6 +2975,35 @@ def test_slide_sandwich():
                          f"slide {moved[True]})")
     _note("; ".join(lines))
 
+
+@wp.kernel
+def _lower_and_raise(slots: wp.array[wp.int32], numbers: wp.array[float], low: wp.array[float],
+                     high: wp.array[float]):
+    i = wp.tid()
+    dat.lower_to(low, slots[i], numbers[i])
+    dat.raise_to(high, slots[i], numbers[i])
+
+
+def test_lower_and_raise():
+    """`dat.lower_to` and `dat.raise_to` against numpy, with thousands of threads at each number, on both devices:
+    numbers from 0 to 1e30, denormal ones and infinity among them."""
+    rng = np.random.default_rng(41)
+    count, size = 400000, 97
+    slots = rng.integers(0, size, count).astype(np.int32)
+    numbers = (10.0 ** rng.uniform(-44.0, 30.0, count)).astype(np.float32)
+    numbers[rng.random(count) < 1.0e-4] = 0.0
+    numbers[rng.random(count) < 1.0e-4] = np.inf
+    low, high = np.ones(size, dtype=np.float32), np.zeros(size, dtype=np.float32)
+    np.minimum.at(low, slots, numbers)
+    np.maximum.at(high, slots, numbers)
+    for device in (["cuda"] if wp.is_cuda_available() else []) + ["cpu"]:
+        a, b = wp.ones(size, dtype=float, device=device), wp.zeros(size, dtype=float, device=device)
+        wp.launch(_lower_and_raise, count, device=device, inputs=[wp.array(slots, dtype=wp.int32, device=device),
+                                                                 wp.array(numbers, dtype=float, device=device), a, b])
+        assert np.array_equal(a.numpy(), low) and np.array_equal(b.numpy(), high), device
+    _note(f"{count} numbers into {size} places: the smallest and the largest of each as numpy finds them")
+
+
 def test_slide_graph_capture():
     """A captured slide replayed with new inputs equals the eager launches, bit for bit (on each device)."""
     lines = []
@@ -3034,6 +3073,7 @@ TESTS = [
     test_slide_float64_pairs,
     test_slide_sandwich,
     test_slide_graph_capture,
+    test_lower_and_raise,
 ]
 
 

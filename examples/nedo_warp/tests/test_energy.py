@@ -1176,6 +1176,38 @@ def _worst_angle(g, w):
 
 
 @reported
+def test_material_per_triangle():
+    """A sheet whose triangles all have one factor is a sheet of the material that many times as stiff and heavy;
+    with a patch of another material, the membrane's energy is the sum over its triangles, each with its own
+    stiffness."""
+    rng = np.random.default_rng(15)
+    rest, faces = grid_mesh(9, 9, 0.03)
+    x = f32(rest + rng.normal(0, 4e-3, rest.shape))
+    inertial, current = f32(x + rng.normal(0, 1e-3, x.shape)), f32(x + rng.normal(0, 1e-3, x.shape))
+    base = dict(density=0.2, tri_ke=200.0, tri_ka=400.0, edge_ke=0.003)
+    count = len(faces)
+    scaled = Material(density=0.6, tri_ke=1400.0, tri_ka=2800.0, edge_ke=0.003)
+    factors = Material(**base, stiffness_factor=np.full(count, 7.0), weight_factor=np.full(count, 3.0))
+    found = []
+    for material in (scaled, factors):
+        energy = E.Energy(ClothModel(rest, faces, material), gravity=GRAVITY)
+        out = wp.zeros(len(rest), dtype=wp.vec3)
+        energy.gradient(vec3(x), vec3(inertial), vec3(current), DT, out)
+        found.append((out.numpy(), energy.terms(vec3(x), vec3(inertial), vec3(current), DT).numpy()))
+    (g0, e0), (g1, e1) = found
+    assert np.abs(g0 - g1).max() < 1e-5 * np.abs(g0).max() and np.allclose(e0, e1, rtol=1e-5)
+
+    patch = np.where(np.arange(count) % 5 == 0, 12.0, 1.0)
+    model = ClothModel(rest, faces, Material(**base, stiffness_factor=patch))
+    terms = E.Energy(model, gravity=GRAVITY).terms_dict(vec3(x), vec3(inertial), vec3(current), DT)
+    mat = model.material
+    each = np_membrane(x.astype(np.float64), faces, model.dm_inverse.astype(np.float64), model.area.astype(np.float64),
+                       mat.tri_ke, mat.bulk, mat.slope)
+    assert abs(terms["membrane"] - (each * patch).sum()) < 1e-5 * terms["membrane"]
+    return f"gradient within {np.abs(g0 - g1).max() / np.abs(g0).max():.1e} of the scaled material's"
+
+
+@reported
 def test_large_coordinates():
     """Near a corner of a 6 m sheet (|x| up to 3 m), every gradient matches the float64 reference.
 

@@ -631,13 +631,42 @@ def boxes_separated(lo0: wp.vec3, hi0: wp.vec3, lo1: wp.vec3, hi1: wp.vec3) -> b
             or hi0[2] < lo1[2] or hi1[2] < lo0[2])
 
 
+@wp.func_native("""
+#if defined(__CUDA_ARCH__)
+    atomicMin(reinterpret_cast<int*>(&wp::index(values, i)), __float_as_int(value));
+#else
+    float& there = wp::index(values, i);
+    there = wp::min(there, value);
+#endif
+""")
+def lower_to(values: wp.array[float], i: int, value: float):
+    """``values[i] = min(values[i], value)``, atomic, for numbers from 0 to infinity only: they order as their bits
+    do, and the GPU has the integer minimum in one instruction, where ``wp.atomic_min`` of floats tries again until
+    no other thread came between (Warp 1.17). Neither the number written nor the one there may be negative or NaN:
+    on the GPU the larger of two negative numbers would stay, and a NaN could stay where ``wp.atomic_min`` drops it."""
+    ...
+
+
+@wp.func_native("""
+#if defined(__CUDA_ARCH__)
+    atomicMax(reinterpret_cast<int*>(&wp::index(values, i)), __float_as_int(value));
+#else
+    float& there = wp::index(values, i);
+    there = wp::max(there, value);
+#endif
+""")
+def raise_to(values: wp.array[float], i: int, value: float):
+    """``values[i] = max(values[i], value)``, as `lower_to` and with its limits."""
+    ...
+
+
 @wp.func
 def clip_vertex(vertex: int, pos: wp.vec3, delta: wp.vec3, normal: wp.vec3, plane: wp.vec3,
                 gamma: float, eps: float, fractions: wp.array[float]):
     """Lower the fraction of ``vertex`` to what the plane allows, if that is less than 1."""
     t = plane_truncation_t(pos, delta, normal, plane, gamma, eps)
     if t < 1.0:
-        wp.atomic_min(fractions, vertex, t)
+        lower_to(fractions, vertex, t)
 
 
 @wp.func
@@ -646,7 +675,7 @@ def clip_vertex_exact(vertex: int, pos: wp.vec3, delta: wp.vec3, normal: wp.vec3
     """`clip_vertex` against a plane held in float64."""
     t = plane_truncation_t_exact(pos, delta, normal, plane, gamma, eps)
     if t < 1.0:
-        wp.atomic_min(fractions, vertex, t)
+        lower_to(fractions, vertex, t)
 
 
 @wp.kernel
@@ -930,7 +959,7 @@ def slide_vertex(vertex: int, pos: wp.vec3, delta: wp.vec3, normal: wp.vec3, pla
                       gamma)
     if need > 0.0:
         wp.atomic_add(push, vertex, wp.float64(need) * _double(normal))
-        wp.atomic_max(worst, vertex, need)
+        raise_to(worst, vertex, need)
     return need
 
 
@@ -944,7 +973,7 @@ def slide_vertex_exact(vertex: int, pos: wp.vec3, delta: wp.vec3, normal: wp.vec
     if need > wp.float64(0.0):
         rounded = wp.float32(need) * (1.0 + 1.2e-7)  # never less than the need
         wp.atomic_add(push, vertex, need * normal)
-        wp.atomic_max(worst, vertex, rounded)
+        raise_to(worst, vertex, rounded)
 
 
 @wp.func
@@ -981,10 +1010,10 @@ def _keep_near(pair: int, near: wp.array[wp.int32], near_normal: wp.array[wp.vec
 
 @wp.func
 def _freeze(fractions: wp.array[float], a: int, b: int, c: int, d: int):
-    wp.atomic_min(fractions, a, 0.0)
-    wp.atomic_min(fractions, b, 0.0)
-    wp.atomic_min(fractions, c, 0.0)
-    wp.atomic_min(fractions, d, 0.0)
+    lower_to(fractions, a, 0.0)
+    lower_to(fractions, b, 0.0)
+    lower_to(fractions, c, 0.0)
+    lower_to(fractions, d, 0.0)
 
 
 @wp.func
@@ -1519,24 +1548,31 @@ def _leaves_way(o: wp.vec3, d: wp.vec3, way: wp.vec3, radius: float):
 @wp.kernel
 def apply_truncation_along(origin: wp.array[wp.vec3], displacement: wp.array[wp.vec3], fractions: wp.array[float],
                            anchor: wp.array[wp.vec3], way: wp.array[wp.vec3], ball_radius: float, longest: float,
-                           positions: wp.array[wp.vec3], applied: wp.array[wp.vec3], refresh: wp.array[wp.int32],
-                           held: wp.array[wp.int32]):
+                           ahead: int, positions: wp.array[wp.vec3], applied: wp.array[wp.vec3],
+                           refresh: wp.array[wp.int32], held: wp.array[wp.int32]):
     """`apply_truncation` for pairs searched along the ways of the vertices (`broadphase.Broadphase.detect`): each
     vertex is kept within ``ball_radius`` of the segment from its anchor to ``anchor + way``, and ``refresh[0]`` is
     set when that cut a step or a vertex ended there. With ``longest > 0`` (a hop, whose steps were no longer than
-    that when asked), ``held[0]`` is set when one is still as long: it may have farther to go."""
+    that when asked), ``held[0]`` is set when one is still as long: it may have farther to go. With ``ahead``,
+    ``refresh[0]`` is also set when another step like this one would take a vertex out of its room (it can then have a
+    new one before the room cuts a step of it), and no step is longer than ``ball_radius``, however long the way: from
+    a room around where it is no vertex goes farther either, and in cloth that springs back longer ones overshoot."""
     i = wp.tid()
     point = origin[i]
     step = displacement[i] * fractions[i]
     if longest > 0.0 and wp.length(step) >= longest * REFRESH_SCALE:
         wp.atomic_max(held, 0, 1)
     o = point - anchor[i]
+    if ahead != 0 and wp.length(step) > ball_radius:
+        step = step * (ball_radius / wp.length(step))
     end = o + step
     offset = way_offset(end, way[i])
     if wp.length(offset) > ball_radius:
         step = _leaves_way(o, step, way[i], ball_radius) * step
         wp.atomic_max(refresh, 0, 1)
     elif wp.length(offset) >= ball_radius * REFRESH_SCALE:
+        wp.atomic_max(refresh, 0, 1)
+    elif ahead != 0 and wp.length(way_offset(end + step, way[i])) > ball_radius:
         wp.atomic_max(refresh, 0, 1)
     pos = point + step
     positions[i] = pos
@@ -1671,7 +1707,8 @@ def launch_slide(origin, displacement, faces, edges, vt_vertex, vt_face, ee_firs
     close_threads = max((size + CLOSE_SHARE - 1) // CLOSE_SHARE, min(size, CLOSE_THREADS), 1)
     if wp.get_device(device).is_cuda:  # no more threads than `pair_threads` gives
         close_threads = max(min(close_threads, pair_threads(size, device)), min(size, CLOSE_THREADS), 1)
-    threads = max(min(size, CLOSE_THREADS), 1)
+    # In the first hops of a step nearly every pair of cloth wound tight is in the near lists: millions.
+    threads = pair_threads(size, device) if wp.get_device(device).is_cuda else max(min(size, CLOSE_THREADS), 1)
     near = [vt_lists.near, ee_lists.near, vt_lists.near_normal, vt_lists.near_point, ee_lists.near_normal,
             ee_lists.near_point]
     close = [vt_lists.close, ee_lists.close, vt_lists.normal, vt_lists.point, ee_lists.normal, ee_lists.point]

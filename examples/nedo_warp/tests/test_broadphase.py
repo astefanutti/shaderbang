@@ -18,6 +18,7 @@ import warp as wp  # noqa: E402
 
 from nedo_warp.broadphase import CELL_SCALE, Broadphase  # noqa: E402
 from nedo_warp.model import ClothModel, grid_mesh, merge_meshes  # noqa: E402
+from nedo_warp.nearby import Nearby  # noqa: E402
 
 TOLERANCE = 1.0e-6
 """Pairs whose float64 distance is within this of the radius may be classified either way: the float32 kernels
@@ -388,6 +389,70 @@ def test_search_along_the_ways():
                 assert not missing, f"seed={seed}: {len(missing)} pairs come near and are not listed, {missing[:3]}"
                 checked += len(near)
     return [f"{checked} near pairs, all listed; (VT, EE) without and with ways {listed}"]
+
+
+def test_search_for_a_few_vertices():
+    """`nearby.Nearby`: after a search along ways, a few vertices ask for new rooms five times over (another place,
+    another way), each time into the same lists. After each, no pair is listed twice, and the float64 brute force finds
+    no pair nearer than the radius that is not listed, with every vertex anywhere on its own way; the same search run
+    from a graph gives the same lists; and more vertices than it takes set ``much``."""
+    radius, checked, added = 0.02, 0, 0
+    for seed in range(3):
+        positions, faces = crumpled(16, seed)
+        rest, _ = grid_mesh(16, 16, SPACING)
+        model, broadphase = make(rest, faces, radius, rings=1 + seed % 2, pair_layers=60.0,
+                                 entry_capacity=200 * (2 * len(faces) + len(rest)))
+        few, d, n = Nearby(broadphase), model.device, len(positions)
+        rng = np.random.default_rng(200 + seed)
+
+        def vectors(a):
+            return wp.array(np.asarray(a, dtype=np.float32), dtype=wp.vec3, device=d)
+
+        def ways():
+            size = rng.choice([0.0, 0.002, 0.01, 0.03], size=(n, 1))
+            return np.clip(size * rng.normal(size=(n, 3)), -0.05, 0.05)
+
+        anchor, way = vectors(positions), vectors(ways())
+        broadphase.detect(anchor, way)
+        first = sum(len(pairs) for pairs in broadphase.pairs())
+        starved, refresh = wp.zeros(1, dtype=wp.int32, device=d), wp.ones(1, dtype=wp.int32, device=d)
+        there, planned = vectors(positions), vectors(positions)
+        with wp.ScopedCapture(device=d) as capture:
+            few.search(there, planned, anchor, way, starved, refresh)
+        for turn in range(5):
+            asks = (rng.uniform(size=n) < rng.choice([1.0 / n, 0.02, 0.1])).astype(np.int32)
+            asks[rng.integers(n)] = 1
+            before = [wp.clone(a) for a in (anchor, way)]
+            counts = wp.clone(broadphase.pair_counts)
+            there.assign(vectors(anchor.numpy() + rng.normal(size=(n, 3)) * 0.01))
+            planned.assign(vectors(ways()))
+            few.asks.assign(asks)
+            few.search(there, planned, anchor, way, starved, refresh)
+            assert int(few.much.numpy()[0]) == 0 and int(refresh.numpy()[0]) == 0
+            assert not broadphase.summary()["incomplete"], broadphase.summary()
+            lists = [set(map(tuple, pairs.tolist())) for pairs in broadphase.pairs()]
+            assert [len(a) for a in lists] == broadphase.pair_counts.numpy().tolist(), "a pair is listed twice"
+            assert np.array_equal((anchor.numpy() != before[0].numpy()).any(axis=1), asks != 0)
+            for array, old in zip((anchor, way, broadphase.pair_counts), before + [counts]):
+                wp.copy(array, old)
+            refresh.fill_(1)
+            wp.capture_launch(capture.graph)
+            assert lists == [set(map(tuple, pairs.tolist())) for pairs in broadphase.pairs()], "not the graph's lists"
+            x, w = anchor.numpy().astype(np.float64), way.numpy().astype(np.float64)
+            for k in range(4):
+                part = rng.choice([0.0, 0.5, 1.0], size=(n, 1)) if k % 2 else rng.uniform(size=(n, 1))
+                for got, near in zip(lists, reference_pairs(x + part * w, model.faces, model.edges, radius,
+                                                            broadphase.rings, broadphase.edge_epsilon, band=0.0)):
+                    missing = [pair for pair, gap in near.items() if gap < radius - TOLERANCE and pair not in got]
+                    assert not missing, f"seed={seed}: {len(missing)} pairs come near and are not listed, {missing[:3]}"
+                    checked += len(near)
+        added += sum(len(pairs) for pairs in lists) - first
+        few.vertices = few.vertices[:3]
+        few.asks.fill_(1)
+        few.search(there, planned, anchor, way, starved, refresh)
+        assert int(few.much.numpy()[0]) == 1
+    assert added > 0
+    return [f"{checked} near pairs, all listed; {added} pairs added to the lists"]
 
 
 def test_both_searches_in_a_graph():

@@ -45,9 +45,9 @@ Against a float64 evaluation with its own float16 weights, the new log scale's e
 kernels' against theirs (they also round their biases to float16); against the stored weights it is not always
 smaller, because the rounding of the matrices to float16, which both paths do, is then most of it.
 
-Speed. Measured on one GPU (compute capability 12.0): at 40,401 vertices a pass takes about 0.45 of the tile
-kernels' time when it starts with the weights and activations in the L2 cache, as in the demo (the frame gain
-matches); after a flush of the L2 cache, about 0.6. At 10,000 vertices, 0.68 warm and 0.9 to 1.1 after a flush.
+Speed. Measured on one GPU (compute capability 12.0): at 40,401 vertices a pass takes about 0.36 of the tile
+kernels' time when it starts with the weights and activations in the L2 cache, as in the demo; at 10,000 vertices,
+about 0.5.
 
 What a reader must know to change it:
   * the CUDA code is text: Warp passes it to NVRTC unparsed (`wp.func_native`); a typo shows up as a compile error
@@ -63,8 +63,8 @@ What a reader must know to change it:
     the PTX for sm_75 ("Feature '.m16n8k16' requires .target sm_80 or higher") and assembles it for sm_80 to
     sm_120; the class refuses older devices. Only 12.0 was run (there, the PTX that Warp makes for sm_80 and for
     sm_86, with ``warp.config.ptx_target_arch``, passes tests/test_native.py too). Warp emits PTX, which the driver
-    compiles; for sm_80 to sm_89 that ptxas gives `update` 179 to 207 registers a thread (134 on 12.0), so fewer
-    resident blocks.
+    compiles. Left to itself, that ptxas gives `update` 179 to 207 registers a thread for sm_80 to sm_89 and 134 for
+    12.0; with `UPDATE_REGISTERS` it takes 207 on 12.0 too (faster there all the same; no other GPU was timed).
   * shapes are fixed: width 96, MLP 384, 9 inputs, 3 step scales; `update` uses 26.6 KB of static shared memory.
 """
 
@@ -77,6 +77,11 @@ TINY = 1.1754943508222875e-38
 BLOCK = 128
 ROWS = 64            # rows per block of `encode` and `update`: 4 warps x 16
 FINISH_ROWS = 512    # rows per block of `finish`
+
+UPDATE_REGISTERS = 208
+"""Registers a thread of `k_update` may use. Left to itself the compiler makes a slower kernel of the same results: a
+forward pass in a graph takes 111 us without the limit, 85 to 89 us with one of 172 to 240 (RTX 5090, CUDA 12.9,
+40401 vertices), and more again below."""
 
 PRELUDE = r"""
 #ifndef NAT_PRELUDE
@@ -470,7 +475,8 @@ def k_encode(gradient: wp.array[wp.vec3], last_gradient: wp.array[wp.vec3], last
                h0, v, rms)
 
 
-@wp.kernel(enable_backward=False, module="unique", module_options={"block_dim": BLOCK})
+@wp.kernel(enable_backward=False, module="unique", module_options={"block_dim": BLOCK},
+           cuda_max_registers=UPDATE_REGISTERS)
 def k_update(v: wp.array2d[f16], neighbours: wp.array[wp.int32], padded: int,
              inverse_degree: wp.array[float], h0: wp.array2d[f16], wpf: wp.array[wp.uint16], bp: wp.array[float],
              w3f: wp.array[wp.uint16], b3: wp.array[float], w4f: wp.array[wp.uint16], b4: wp.array[float],

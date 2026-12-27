@@ -12,10 +12,11 @@
 Units are SI. The membrane stiffness is per unit width (N/m), the density is
 areal (kg/m^2) and the bending stiffness is ``edge_ke`` times the rest length
 of the hinge edge (the energy of a hinge is ``0.5 * edge_ke * length *
-angle^2``).
+angle^2``). A cloth can differ from place to place: `Material` takes factors of its stiffness and of its weight for
+each triangle.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 import warp as wp
@@ -23,7 +24,11 @@ import warp as wp
 
 @dataclass(frozen=True)
 class Material:
-    """Material of the cloth. The defaults are those of the NeDO release."""
+    """Material of the cloth. The defaults are those of the NeDO release.
+
+    The two factors make the cloth differ from place to place: a number above 0 for each triangle (float [T]), or
+    None (1 everywhere). A cut keeps the triangles' count and order, so they go with a torn mesh as they are.
+    """
 
     density: float = 0.2
     """Areal density [kg/m^2]."""
@@ -33,6 +38,10 @@ class Material:
     """Membrane first Lame parameter lambda [N/m]."""
     edge_ke: float = 1.0e-3
     """Bending stiffness per unit length of the hinge edge [N]."""
+    stiffness_factor: np.ndarray | None = field(default=None, compare=False)
+    """Of the membrane, both ``tri_ke`` and ``tri_ka``."""
+    weight_factor: np.ndarray | None = field(default=None, compare=False)
+    """Of ``density``."""
 
     @property
     def bulk(self) -> float:
@@ -102,6 +111,14 @@ def mesh_topology(faces: np.ndarray, vertex_count: int):
             offsets.astype(np.int32), target[order].astype(np.int32))
 
 
+def lumped(per_face: np.ndarray, faces: np.ndarray, vertex_count: int) -> np.ndarray:
+    """float64 [N]: a third of the value of each triangle at each of its corners."""
+    total = np.zeros(vertex_count)
+    for c in range(3):
+        np.add.at(total, faces[:, c], per_face / 3.0)
+    return total
+
+
 class ClothModel:
     """Rest state of a cloth: host arrays (numpy) and their device copies (Warp).
 
@@ -113,7 +130,11 @@ class ClothModel:
         edges: int32 [E, 2], each row sorted, rows unique and sorted.
         hinges: int32 [H, 4] as ``(opposite0, opposite1, edge0, edge1)``.
         dm_inverse: float32 [T, 2, 2], inverse of the rest edge matrix in a 2-D frame of the triangle.
-        area: float32 [T] rest areas.
+        area: float32 [T] rest areas. On the device (``area_wp``, which the membrane alone reads) each is times its
+            triangle's ``stiffness_factor``.
+        face_area, face_weight: float64 [T], the rest areas before they are rounded, and those times the triangles'
+            ``weight_factor`` (the same array without one).
+        vertex_area: float32 [N], a third of the area of each incident triangle.
         mass: float32 [N] lumped masses, a third of the mass of each incident triangle.
         bending_weight: float32 [H], ``edge_ke`` times the rest length of the hinge edge.
         rest_edge_length: float32 [E].
@@ -146,12 +167,17 @@ class ClothModel:
         dm[:, 1, 1] = (basis1 * second).sum(1)
         self.dm_inverse = np.linalg.inv(dm).astype(np.float32)
         self.area = area.astype(np.float32)
+        for name in ("stiffness_factor", "weight_factor"):
+            factor = getattr(self.material, name)
+            if factor is not None and (np.shape(factor) != (self.face_count,) or not (np.asarray(factor) > 0.0).all()):
+                raise ValueError(f"{name}: a number above 0 for each of the {self.face_count} triangles")
+        stiffness, weight = self.material.stiffness_factor, self.material.weight_factor
+        self.face_area = area
+        self.face_weight = area if weight is None else area * weight
 
-        vertex_area = np.zeros(self.vertex_count)
-        for c in range(3):
-            np.add.at(vertex_area, self.faces[:, c], area / 3.0)
+        vertex_area = lumped(area, self.faces, self.vertex_count)
         self.vertex_area = vertex_area.astype(np.float32)
-        self.mass = (vertex_area * self.material.density).astype(np.float32)
+        self.mass = (self.weighed(vertex_area, self.faces) * self.material.density).astype(np.float32)
 
         self.edges, self.hinges, self.adjacency_offsets, self.adjacency = mesh_topology(
             self.faces, self.vertex_count)
@@ -168,11 +194,17 @@ class ClothModel:
         self.edges_wp = wp.array(self.edges, dtype=wp.int32, device=d)
         self.hinges_wp = wp.array(self.hinges, dtype=wp.int32, device=d)
         self.dm_inverse_wp = wp.array(self.dm_inverse, dtype=wp.mat22, device=d)
-        self.area_wp = wp.array(self.area, dtype=wp.float32, device=d)
+        self.area_wp = wp.array(self.area if stiffness is None else (area * stiffness).astype(np.float32),
+                                dtype=wp.float32, device=d)
         self.mass_wp = wp.array(self.mass, dtype=wp.float32, device=d)
         self.bending_weight_wp = wp.array(self.bending_weight, dtype=wp.float32, device=d)
         self.adjacency_offsets_wp = wp.array(self.adjacency_offsets, dtype=wp.int32, device=d)
         self.adjacency_wp = wp.array(self.adjacency, dtype=wp.int32, device=d)
+
+    def weighed(self, vertex_area: np.ndarray, faces: np.ndarray) -> np.ndarray:
+        """`face_weight` lumped at the vertices of ``faces`` (these triangles, perhaps cut): ``vertex_area``, the area
+        lumped there, when no triangle has a weight of its own."""
+        return vertex_area if self.face_weight is self.face_area else lumped(self.face_weight, faces, len(vertex_area))
 
     def edge_ratios(self, positions: np.ndarray) -> np.ndarray:
         """Current length of each edge divided by its rest length."""

@@ -28,9 +28,8 @@ wp.set_module_options({"enable_backward": False})
 
 ROWS = 8
 """Vertices per thread of the sums over the pieces: one group of atomic operations for each run of one piece."""
-MASS, TIED, SUMS = 3, 4, 5
-"""Columns of a piece's sums (float64): its way to where it falls, times mass (3), its mass, and the number of its
-vertices that are in the contact of a body, held or pulled."""
+MASS, SUMS = 3, 4
+"""Columns of a piece's sums (float64): its way to where it falls, times mass (3), and its mass."""
 
 
 def labels(edges, vertex_count: int):
@@ -53,12 +52,10 @@ def labels(edges, vertex_count: int):
 
 
 @wp.func
-def _add(sums: wp.array2d[wp.float64], piece: int, way: wp.vec4d, tied: int):
+def _add(sums: wp.array2d[wp.float64], piece: int, way: wp.vec4d):
     if piece >= 0:
         for k in range(4):
             wp.atomic_add(sums, piece, k, way[k])
-        if tied > 0:
-            wp.atomic_add(sums, piece, TIED, wp.float64(tied))
 
 
 @wp.func
@@ -80,28 +77,38 @@ def _propose(candidate: wp.array[wp.vec3], update: wp.array[wp.vec3], proposed: 
 
 
 @wp.kernel
+def _hold(candidate: wp.array[wp.vec3], update: wp.array[wp.vec3], free: wp.array[wp.int32],
+          piece: wp.array[wp.int32], colliders: wp.array[_energy.Collider], attach_stiffness: wp.array[float],
+          tied: wp.array[wp.int32]):
+    """Marks the pieces with a vertex that is in the contact of a body, held or pulled."""
+    i = wp.tid()
+    p = piece[i]
+    if p < 0 or tied[p] != 0:
+        return
+    if free[i] == 0 or attach_stiffness[i] != 0.0 or _tied(candidate[i] + update[i], colliders):
+        tied[p] = 1
+
+
+@wp.kernel
 def _sum(candidate: wp.array[wp.vec3], update: wp.array[wp.vec3], inertial: wp.array[wp.vec3], fall: float,
-         free: wp.array[wp.int32], mass: wp.array[float], piece: wp.array[wp.int32],
-         colliders: wp.array[_energy.Collider], attach_stiffness: wp.array[float], sums: wp.array2d[wp.float64]):
-    """The sums over the vertices: thread ``t`` takes ``ROWS`` of them from ``ROWS t``."""
+         mass: wp.array[float], piece: wp.array[wp.int32], tied: wp.array[wp.int32], met: wp.array[wp.int32],
+         sums: wp.array2d[wp.float64]):
+    """The sums over the vertices of the pieces that touch nothing: thread ``t`` takes ``ROWS`` vertices from
+    ``ROWS t``."""
     first = wp.tid() * ROWS
-    p = piece[first]
+    p = int(-1)
     way = wp.vec4d()
-    tied = int(0)
     for i in range(first, wp.min(first + ROWS, candidate.shape[0])):
-        if piece[i] != p:
-            _add(sums, p, way, tied)
-            p = piece[i]
-            way = wp.vec4d()
-            tied = 0
-        if p < 0:
+        q = piece[i]
+        if q < 0 or tied[q] != 0 or met[q] != 0:
             continue
-        x = candidate[i] + update[i]
-        if free[i] == 0 or attach_stiffness[i] != 0.0 or _tied(x, colliders):
-            tied += 1
-        d = inertial[i] - x
+        if q != p:
+            _add(sums, p, way)
+            p = q
+            way = wp.vec4d()
+        d = inertial[i] - (candidate[i] + update[i])
         way += wp.vec4d(wp.vec4(d[0], d[1] - fall, d[2], 1.0) * mass[i])
-    _add(sums, p, way, tied)
+    _add(sums, p, way)
 
 
 @wp.kernel
@@ -134,11 +141,11 @@ def _tie(x: wp.array[wp.vec3], faces: wp.array2d[wp.int32], edges: wp.array2d[wp
 
 
 @wp.kernel
-def _translate(piece: wp.array[wp.int32], sums: wp.array2d[wp.float64], met: wp.array[wp.int32],
-               update: wp.array[wp.vec3]):
+def _translate(piece: wp.array[wp.int32], sums: wp.array2d[wp.float64], tied: wp.array[wp.int32],
+               met: wp.array[wp.int32], update: wp.array[wp.vec3]):
     i = wp.tid()
     p = piece[i]
-    if p >= 0 and met[p] == 0 and sums[p, TIED] == wp.float64(0.0):
+    if p >= 0 and met[p] == 0 and tied[p] == 0:
         update[i] += wp.vec3(wp.vec3d(sums[p, 0], sums[p, 1], sums[p, 2]) / sums[p, MASS])
 
 
@@ -162,6 +169,8 @@ class Pieces:
         self.sums = wp.zeros((max(count, model.vertex_count // 3), SUMS), dtype=wp.float64, device=self.device)
         self.met = wp.zeros(self.sums.shape[0], dtype=wp.int32, device=self.device)
         """1 for a piece that touches another one."""
+        self.tied = wp.zeros_like(self.met)
+        """1 for a piece with a vertex that is in the contact of a body, held or pulled."""
         self.update()
 
     def update(self):
@@ -186,8 +195,12 @@ class Pieces:
                       inputs=[x, m.faces_wp, m.edges_wp, pairs.vt_vertex, pairs.vt_face, pairs.ee_first,
                               pairs.ee_second, pairs.pair_counts, e.cloth_radius, e.edge_epsilon, threads, self.piece,
                               self.met])
+        self.tied.zero_()
+        wp.launch(_hold, dim=m.vertex_count, device=d,
+                  inputs=[s.candidate, s.update, s.free, self.piece, colliders, s.attach_stiffness, self.tied])
         self.sums.zero_()
         wp.launch(_sum, dim=(m.vertex_count + ROWS - 1) // ROWS, device=d,
-                  inputs=[s.candidate, s.update, s.inertial, c.gravity * c.dt * c.dt, s.free, m.mass_wp, self.piece,
-                          colliders, s.attach_stiffness, self.sums])
-        wp.launch(_translate, dim=m.vertex_count, inputs=[self.piece, self.sums, self.met, s.update], device=d)
+                  inputs=[s.candidate, s.update, s.inertial, c.gravity * c.dt * c.dt, m.mass_wp, self.piece, self.tied,
+                          self.met, self.sums])
+        wp.launch(_translate, dim=m.vertex_count, device=d,
+                  inputs=[self.piece, self.sums, self.tied, self.met, s.update])
