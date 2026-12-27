@@ -669,10 +669,11 @@ class NativeNetwork:
         self.mesh_count = int(mesh_count)
         return True
 
-    def forward(self, gradient, last_gradient, last_update, free, log_scale, new_log_scale, update):
+    def forward(self, gradient, last_gradient, last_update, free, log_scale, new_log_scale, update, sized_by=None):
         d, n, padded, count = self.device, self.vertex_count, self.padded_count, self.count
         wp.launch_tiled(k_reduce, dim=[self.parts],
-                        inputs=[gradient, free, n, self.part_rows, self.parts, self.stat, self.pool],
+                        inputs=[gradient if sized_by is None else sized_by, free, n, self.part_rows, self.parts,
+                                self.stat, self.pool],
                         block_dim=BLOCK, device=d)
         wp.launch_tiled(k_encode, dim=[self.tiles],
                         inputs=[gradient, last_gradient, last_update, free, log_scale, self.stat, self.parts, n,

@@ -877,7 +877,7 @@ class Cloth(Input):
             gravity=gravity, initialization=nedoStart, dat_gamma=gamma,
             query_radius=query_radius, contact_radius=self.contactRadius, cloth_friction=0.4, network=nedoNetwork,
             dat_slide=nedoSlide == "1", face_edges=sphereThick,
-            stack=sphereStack, room=int(nedoTearRoom) if nedoTear == "1" else 0,
+            stack=sphereStack, held_out=sphereStack, room=int(nedoTearRoom) if nedoTear == "1" else 0,
             search_again=nedoTear == "1",  # cloth that can tear is not left stretched by vertices that wait
             # The search for the few runs between the iterations of a step: with one iteration it never runs, and
             # its bound of one ball a step would hold the cloth back alone.

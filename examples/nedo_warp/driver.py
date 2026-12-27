@@ -281,7 +281,7 @@ class ClothDriver:
             return into
 
         for name in ("positions", "velocity", "previous_velocity", "candidate", "last_gradient", "last_update",
-                     "target_start", "target_end", "free"):
+                     "target_start", "target_end", "free", *s.asked):
             carried(getattr(old, name), getattr(s, name))
         wp.copy(s.log_scale, old.log_scale)
         wp.copy(s.detections, old.detections)
@@ -320,7 +320,7 @@ class ClothDriver:
         history), to run the frame again from."""
         kept = getattr(self, "_kept", None)
         if kept is None or kept[0] is not s:
-            kept = self._kept = (s, {name: wp.empty_like(getattr(s, name)) for name in self._KEPT})
+            kept = self._kept = (s, {name: wp.empty_like(getattr(s, name)) for name in self._KEPT + s.asked})
         for name, array in kept[1].items():
             wp.copy(array, getattr(s, name))
         return kept[1]

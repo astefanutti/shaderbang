@@ -157,20 +157,14 @@ class SolverConfig:
     """Search for pairs after every iteration in which a vertex reached the edge of its room, as the release does. Off,
     a time step makes one search and such a vertex waits for the next step. A waiting vertex leaves stretch in the
     cloth, which the next steps take up; cloth that is cut where it is stretched (`tear.Tearing`) is cut there first.
-    Headless at 200 cells, with the edges cut that the example cuts, the same knots of 3.5 turns lost a median of 128
-    edges with this on and 261 with it off (25 and 81 growths of the sphere in them); the growth took 3.1 and 2.2 s on
-    the clock."""
+    A tight knot in which the sphere grows loses fewer edges with this on, and its frames take longer."""
 
     search_few: bool = False
     """With ``search_again``: give the vertices that are about to leave their room in the iterations another one, along
     the way they are going, and search for the pairs that can meet there for those vertices only (`nearby.Nearby`), or
     for the whole cloth when they are many (`nearby.MOST`, `nearby.COUPLES`). The pairs are added to the lists. Off,
     the whole cloth is searched.
-    Headless at 200 cells, a frame that cuts a knot of 3.5 turns took 51 ms with this and 94 ms without. The knot tears
-    about as much: of two growths of the sphere from the same state, one with and one without, the one with it cut more
-    edges in 0.47 of the pairs (95 % interval 0.37 to 0.58; 137 and 37 growths from four states). With ``stack`` the
-    frames took 100 and 156 ms, and it cut more in 0.58 of the pairs (0.45 to 0.71; 55 and 28 growths from three
-    states)."""
+    A frame that cuts a tight knot is shorter with this, and the knot tears about as much."""
 
     stack: bool = False
     """Carry the cloth in front of a round body with its surface, as a solid carries what lies on it: a vertex that
@@ -179,6 +173,17 @@ class SolverConfig:
     and none carried farther out than it began the step by more than that room (`NedoSolver._stack`). Without it,
     cloth pressed into the body stays there: the layers in front of it start where they are, and the truncation lets
     the inner one follow them only by a share of their gap at each hop."""
+
+    held_out: bool = False
+    """Read the force that the contact step holds by a size of its own. The network divides every gradient by one root mean
+    square over the whole cloth. Cloth wound tight is locked: the truncation lets next to nothing of its steps through,
+    whatever the network asks, and the force left there is the contacts' to hold, not one that the iterations can lower.
+    In the one size it hides the rest: a vertex of a loose fold reads its own weight as nothing, and the fold goes on
+    swinging. With this each vertex's gradient is split by the share of its last step that was let through: that share is
+    read by the size of what acts, the rest by the size of the whole, as without it (`_acting_force`, `_read_force`).
+    The whole gradient by the size of what acts would do for the loose cloth, but it asks steps of the locked cloth many
+    times as long, and those grind its closest edges through each other."""
+
     stack_passes: int = 64
     """Most passes of the stack over the pair lists in one time step; each pass carries it at least one pair farther
     out, and what is left is carried at the next step. A bound on what a step spends on it, not a property of the
@@ -194,6 +199,8 @@ class SolverConfig:
 CLOSE_PART = 16
 """One place in the slide's list of pairs left to float64 (`dat.SlideLists`, 52 bytes a place) for so many places in a
 pair list. Room only: a projection that needs more moves nothing, and the frame runs again with longer lists."""
+
+SUM_PART = 256  # vertices to a block of `_acting_force`
 
 _INIT_MODES = {"inertial": 0, "adaptive": 1, "gravity": 2}
 
@@ -839,6 +846,61 @@ def _starve(incomplete: wp.array[wp.int32], pair_counts: wp.array[wp.int32], ent
         needs[4] = wp.max(needs[4], wp.max(oversized_counts[0], oversized_counts[1]))
 
 
+@wp.func
+def _share_made(asked: wp.vec3, made: wp.vec3) -> float:
+    """The share of the step asked of a vertex which was made, along that step; 1 where none was asked."""
+    length_sq = wp.length_sq(asked)
+    if length_sq > 0.0:
+        return wp.clamp(wp.dot(made, asked) / length_sq, 0.0, 1.0)
+    return 1.0
+
+
+@wp.kernel(enable_backward=False)
+def _acting_force(gradient: wp.array[wp.vec3], asked: wp.array[wp.vec3], made: wp.array[wp.vec3],
+                  free: wp.array[wp.int32], share: wp.array[float], sums: wp.array[wp.float64]):
+    """The share of each vertex's gradient that moves it: of the step that the last iteration asked of it, the share
+    that was made. Adds up over the free vertices the squares of the whole gradients and of those shares of them.
+    Launched over the parts, a thread per vertex of the part (block of ``SUM_PART``)."""
+    p, lane = wp.tid()
+    i = p * SUM_PART + lane
+    whole, acting = wp.float64(0.0), wp.float64(0.0)
+    if i < gradient.shape[0]:
+        share[i] = _share_made(asked[i], made[i])
+        if free[i] != 0:
+            whole = wp.length_sq(wp.vec3d(gradient[i]))
+            acting = wp.float64(share[i]) * wp.float64(share[i]) * whole
+    whole_sum = wp.tile_sum(wp.tile(whole))
+    acting_sum = wp.tile_sum(wp.tile(acting))
+    if lane == 0:
+        wp.atomic_add(sums, 0, whole_sum[0])
+        wp.atomic_add(sums, 1, acting_sum[0])
+
+
+@wp.kernel(enable_backward=False)
+def _acting_force_serial(gradient: wp.array[wp.vec3], asked: wp.array[wp.vec3], made: wp.array[wp.vec3],
+                         free: wp.array[wp.int32], share: wp.array[float], sums: wp.array[wp.float64]):
+    """`_acting_force` for Warp's CPU device: a thread per vertex."""
+    i = wp.tid()
+    share[i] = _share_made(asked[i], made[i])
+    if free[i] != 0:
+        whole = wp.length_sq(wp.vec3d(gradient[i]))
+        wp.atomic_add(sums, 0, whole)
+        wp.atomic_add(sums, 1, wp.float64(share[i]) * wp.float64(share[i]) * whole)
+
+
+@wp.kernel(enable_backward=False)
+def _read_force(gradient: wp.array[wp.vec3], last_gradient: wp.array[wp.vec3], share: wp.array[float],
+                sums: wp.array[wp.float64], read: wp.array[wp.vec3], last_read: wp.array[wp.vec3]):
+    """The gradients as the network reads them, which divides by the size of the whole: the acting share is read by its
+    own size instead. Where nothing acts, all of it by the size of the whole."""
+    i = wp.tid()
+    times = float(1.0)
+    if sums[1] > wp.float64(0.0):
+        times += share[i] * (float(wp.sqrt(sums[0] / sums[1])) - 1.0)
+    read[i] = times * gradient[i]
+    last_read[i] = times * last_gradient[i]
+
+
 @wp.kernel(enable_backward=False)
 def _remember(incomplete: wp.array[wp.int32], rms: wp.array[float], gradient: wp.array[wp.vec3],
               applied: wp.array[wp.vec3], new_log_scale: wp.array[float], last_gradient: wp.array[wp.vec3],
@@ -953,6 +1015,12 @@ class NedoSolver:
         self.velocity, self.previous_velocity = vectors(), vectors()
         self.candidate, self.inertial, self.guess = vectors(), vectors(), vectors()
         self.gradient, self.last_gradient, self.last_update, self.update = vectors(), vectors(), vectors(), vectors()
+        self.read, self.last_read = (vectors(), vectors()) if c.held_out else (self.gradient, self.last_gradient)
+        if c.held_out:
+            self._share = wp.zeros(n, dtype=float, device=d)
+            self._sums = wp.zeros(2, dtype=wp.float64, device=d)
+        self.asked = ("update",) if c.held_out else ()
+        """The arrays beside `PER_VERTEX` that a step goes on from: with ``held_out``, what the last iteration asked."""
         self.displacement, self.anchor, self.target, self.scratch = vectors(), vectors(), vectors(), vectors()
         self.target_start, self.target_end = wp.clone(model.rest_wp), wp.clone(model.rest_wp)
         self.fractions = wp.ones(n, dtype=float, device=d)
@@ -1030,6 +1098,7 @@ class NedoSolver:
         wp.copy(self.candidate, self.positions)
         self.last_gradient.zero_()
         self.last_update.zero_()
+        self.update.zero_()
         self.log_scale.fill_(math.log(self.config.initial_scale))
         self.incomplete.zero_()  # the detection of the next step decides again
         self.needs.zero_()
@@ -1085,11 +1154,11 @@ class NedoSolver:
         self.pieces.update()
         if after > before:
             source = wp.array(np.asarray(origin, dtype=np.int32)[before:], dtype=wp.int32, device=d)
-            for name in self.PER_VERTEX:
+            for name in self.PER_VERTEX + self.asked:
                 array = getattr(self, name)
                 wp.launch(_take_rows, dim=after - before, inputs=[source, before, array], device=d)
         elif after < before:  # parked: at their place, with no speed, no history, pinned
-            for name in self.PER_VERTEX:
+            for name in self.PER_VERTEX + self.asked:
                 array = getattr(self, name)
                 if name in ("positions", "candidate", "target_start", "target_end"):
                     wp.copy(array, m.rest_wp, dest_offset=after, src_offset=after, count=before - after)
@@ -1309,6 +1378,20 @@ class NedoSolver:
                   inputs=[self.candidate, self._step_colliders, self.config.dat_gamma, asked, changed,
                           self.displacement], device=self.device)
 
+    def _read_held(self):
+        """With `held_out`: the gradients as the network is to read them (`_read_force`), from the last step asked,
+        ``update``, and what was made of it, ``last_update``."""
+        n, d = self.vertex_count, self.device
+        self._sums.zero_()
+        inputs = [self.gradient, self.update, self.last_update, self.free]
+        if d.is_cuda:
+            wp.launch_tiled(_acting_force, dim=[-(-n // SUM_PART)], inputs=inputs, outputs=[self._share, self._sums],
+                            block_dim=SUM_PART, device=d)
+        else:
+            wp.launch(_acting_force_serial, dim=n, inputs=inputs, outputs=[self._share, self._sums], device=d)
+        wp.launch(_read_force, dim=n, inputs=[self.gradient, self.last_gradient, self._share, self._sums],
+                  outputs=[self.read, self.last_read], device=d)
+
     def _clip_displacement(self):
         if self.config.collider_truncation:
             wp.launch(_clip_to_colliders, dim=self.vertex_count,
@@ -1431,8 +1514,10 @@ class NedoSolver:
             self.energy.gradient(self.candidate, self.inertial, self.positions, dt, self.gradient,
                                  pairs=self.broadphase, colliders=colliders,
                                  attach_stiffness=self.attach_stiffness, attach_target=self.target)
-            self.network.forward(self.gradient, self.last_gradient, self.last_update, self.free, self.log_scale,
-                                 self.new_log_scale, self.update)
+            if c.held_out:  # `update` still is what the last iteration asked for, `last_update` what it made of it
+                self._read_held()
+            self.network.forward(self.read, self.last_read, self.last_update, self.free, self.log_scale,
+                                 self.new_log_scale, self.update, sized_by=self.gradient if c.held_out else None)
             if self.pieces is not None:  # the pairs, the longest list, are looked at in the first and last iterations
                 wp.capture_if(self.pieces.several, on_true=self._fall, look=iteration in (0, c.iterations - 1))
             wp.launch(_toward_update, dim=n,

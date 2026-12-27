@@ -1509,6 +1509,67 @@ def test_stack_lays_the_cloth_inside_at_the_surface():
     return f"the caps start {'/'.join(f'{1e3 * v:.0f}' for v in clear.mean(axis=1))} mm out of the grown body"
 
 
+def test_held_force_has_its_own_size():
+    """With `SolverConfig.held_out` the network reads the share of a gradient that acts by the size of what acts, and the
+    share that the contact step holds by the size of the whole, as without the setting; a vertex that was asked nothing
+    counts whole. Where nothing is held, and where everything is, it reads what it reads without the setting. On a CUDA
+    device both forward passes of the network are tried."""
+    said = [_held_force(network) for network in (("tiles", "native") if wp.get_device().is_cuda else ("tiles",))]
+    plain = _sheet(12, 0.5)[0].solver
+    assert not plain.asked and plain.read is plain.gradient and plain.last_read is plain.last_gradient
+    return "; ".join(said)
+
+
+def _held_force(network):
+    driver, _, _, _ = _sheet(12, 0.5, held_out=True, network=network)
+    s = driver.solver
+    assert type(s.network).__name__ == {"tiles": "NedoNetwork", "native": "NativeNetwork"}[network]
+    assert s.asked == ("update",)
+    n = s.vertex_count
+    rng = np.random.default_rng(5)
+    gradient = rng.normal(0.0, 1.0e-3, (n, 3)).astype(np.float32)
+    locked = np.arange(n) % 7 == 0
+    gradient[locked] *= 1.0e4
+    asked = rng.normal(0.0, 1.0e-4, (n, 3)).astype(np.float32)
+    free = np.ones(n, dtype=np.int32)
+    free[[7, 8]] = 0  # pinned vertices are in no size
+    made = asked.copy()
+    made[locked] = 0.0
+    asked[1], made[1] = 0.0, 0.0
+    made[2] *= -1.0
+    made[3] *= 2.0
+    made[4] *= 0.25
+    share = np.ones(n)
+    share[locked], share[2], share[4] = 0.0, 0.0, 0.25
+
+    def size(vectors):
+        return np.sqrt((vectors[free != 0].astype(np.float64) ** 2).mean())
+
+    def times(made):
+        """What the solver multiplies each gradient by, and the inputs that the network makes of it."""
+        for array, value in ((s.gradient, gradient), (s.last_gradient, 2.0 * gradient), (s.update, asked),
+                             (s.last_update, made), (s.free, free)):
+            array.assign(value)
+        s._read_held()
+        s.network.forward(s.read, s.last_read, s.last_update, s.free, s.log_scale, s.new_log_scale, s.update,
+                          sized_by=s.gradient)
+        whole = float(s.network.rms.numpy()[0])
+        assert abs(whole - size(gradient)) < 1.0e-4 * whole, f"size {whole}, not {size(gradient)}"
+        assert np.isfinite(s.update.numpy()).all()
+        read = s.read.numpy()
+        assert np.allclose(s.last_read.numpy(), 2.0 * read, rtol=1.0e-5)
+        return (read * gradient).sum(1) / (gradient * gradient).sum(1)
+
+    ratio = size(gradient) / size(share[:, None] * gradient)
+    assert ratio > 100.0
+    assert np.allclose(times(made), 1.0 - share + share * ratio, rtol=1.0e-4)
+    assert np.allclose(times(asked), 1.0, rtol=1.0e-5), "nothing held"
+    everything = np.zeros_like(asked)
+    asked[1] = 1.0e-4
+    assert np.allclose(times(everything), 1.0, rtol=1.0e-5), "everything held"
+    return f"{network}: what acts reads {ratio:.0f} times as much, what is held as before"
+
+
 def main():
     failures = 0
     tests = [(name, fn) for name, fn in globals().items() if name.startswith("test_") and callable(fn)]

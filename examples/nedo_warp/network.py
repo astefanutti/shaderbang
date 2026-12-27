@@ -902,7 +902,7 @@ class NedoNetwork:
         self.mesh_count = int(mesh_count)
         return True
 
-    def forward(self, gradient, last_gradient, last_update, free, log_scale, new_log_scale, update):
+    def forward(self, gradient, last_gradient, last_update, free, log_scale, new_log_scale, update, sized_by=None):
         """One evaluation. Every argument is a device array.
 
         Args:
@@ -911,19 +911,21 @@ class NedoNetwork:
             log_scale: float [3], logarithm of the step scale per axis after the previous iteration.
             new_log_scale: float [3], output. It may not alias ``log_scale``.
             update: ``wp.vec3`` [N], output, zero for pinned vertices.
+            sized_by: ``wp.vec3`` [N], what the root mean square is taken of, when that is not ``gradient``.
         """
         d, n, padded, tiles, block = self.device, self.vertex_count, self.padded_count, self.tiles, self.block_dim
+        measured = gradient if sized_by is None else sized_by
         self.peak.zero_()
         self.free_count.zero_()
         if self.cpu:
-            wp.launch(gradient_peak_serial, dim=self.parts, inputs=[gradient, free, n],
+            wp.launch(gradient_peak_serial, dim=self.parts, inputs=[measured, free, n],
                       outputs=[self.peak, self.free_count], device=d)
-            wp.launch(gradient_squares_serial, dim=self.parts, inputs=[gradient, free, n, self.peak],
+            wp.launch(gradient_squares_serial, dim=self.parts, inputs=[measured, free, n, self.peak],
                       outputs=[self.squares], device=d)
         else:
-            wp.launch_tiled(gradient_peak, dim=[self.parts], inputs=[gradient, free, n],
+            wp.launch_tiled(gradient_peak, dim=[self.parts], inputs=[measured, free, n],
                             outputs=[self.peak, self.free_count], block_dim=PART, device=d)
-            wp.launch_tiled(gradient_squares, dim=[self.parts], inputs=[gradient, free, n, self.peak],
+            wp.launch_tiled(gradient_squares, dim=[self.parts], inputs=[measured, free, n, self.peak],
                             outputs=[self.squares], block_dim=PART, device=d)
         wp.launch(gradient_rms, dim=1, inputs=[self.peak, self.squares, self.free_count], outputs=[self.rms],
                   device=d)
