@@ -106,7 +106,7 @@ def find_intersections(positions, model, capacity: int = 1 << 20) -> np.ndarray:
     while True:
         found = wp.zeros((max(capacity, 1), 2), dtype=wp.int32, device=d)
         count.zero_()
-        wp.launch(_find_crossings, dim=model.edge_count,
+        wp.launch(_find_crossings, dim=len(model.edges),  # the mesh's edges (a model with room has more rows)
                   inputs=[mesh.id, points, model.edges_wp, model.faces_wp], outputs=[count, found], device=d)
         total = int(count.numpy()[0])
         if total <= found.shape[0]:

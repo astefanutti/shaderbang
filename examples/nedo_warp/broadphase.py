@@ -36,6 +36,10 @@ The pair set is exactly:
   DAT can then let the two cross (``test_short_edge_pair_holds_under_dat``).
 - A primitive with a non-finite coordinate, or one above ``1e4`` in magnitude, takes no part.
 
+:meth:`Broadphase.detect` can also be given the way that each vertex is about to go: it then lists every pair that can
+come within the radius on those ways, by the same method, with the boxes of the primitives on their ways and
+`_near_vt` and `_near_ee` in place of the distance test.
+
 The distances are float32 values compared with the radius. A pair within a few float32 roundings of the radius
 (about 14 nm at 18 mm) is listed or not by how the compiler rounded its distance, which can change with the GPU, the
 compiler and any edit of the query kernels. The solver needs nothing material of those pairs:
@@ -400,6 +404,55 @@ def _bin_edges(positions: wp.array(dtype=wp.vec3), edges: wp.array2d(dtype=wp.in
 
 
 @wp.kernel
+def _bin_faces_along(positions: wp.array(dtype=wp.vec3), way: wp.array(dtype=wp.vec3),
+                     faces: wp.array2d(dtype=wp.int32), inv_cell: float, mask: wp.uint32, max_span: int,
+                     face_lo: wp.array(dtype=wp.vec3), face_hi: wp.array(dtype=wp.vec3),
+                     face_status: wp.array(dtype=wp.int32), over_list: wp.array(dtype=wp.int32),
+                     over_count: wp.array(dtype=wp.int32), over_capacity: int,
+                     overflow: wp.array(dtype=wp.int32), bucket_count: wp.array(dtype=wp.int32)):
+    """`_bin_faces` with the box of each face on its way: it holds the three corners where they are and at the end
+    of their ways."""
+    f = wp.tid()
+    a = positions[faces[f, 0]]
+    b = positions[faces[f, 1]]
+    c = positions[faces[f, 2]]
+    a1 = a + way[faces[f, 0]]
+    b1 = b + way[faces[f, 1]]
+    c1 = c + way[faces[f, 2]]
+    lo = wp.min(wp.min(wp.min(a, b), c), wp.min(wp.min(a1, b1), c1))
+    hi = wp.max(wp.max(wp.max(a, b), c), wp.max(wp.max(a1, b1), c1))
+    valid = (_valid_point(a) and _valid_point(b) and _valid_point(c)
+             and _valid_point(a1) and _valid_point(b1) and _valid_point(c1))
+    state = _classify(lo, hi, valid, inv_cell, max_span, f, face_lo, face_hi, face_status, over_list, over_count, 0,
+                      over_capacity, overflow)
+    if state == 1:
+        _count_cells(lo, hi, inv_cell, mask, 0, bucket_count)
+
+
+@wp.kernel
+def _bin_edges_along(positions: wp.array(dtype=wp.vec3), way: wp.array(dtype=wp.vec3),
+                     edges: wp.array2d(dtype=wp.int32), inv_cell: float, mask: wp.uint32, max_span: int,
+                     table_offset: int,
+                     edge_lo: wp.array(dtype=wp.vec3), edge_hi: wp.array(dtype=wp.vec3),
+                     edge_status: wp.array(dtype=wp.int32), over_list: wp.array(dtype=wp.int32),
+                     over_count: wp.array(dtype=wp.int32), over_capacity: int, overflow: wp.array(dtype=wp.int32),
+                     bucket_count: wp.array(dtype=wp.int32)):
+    """`_bin_edges` with the box of each edge on its way."""
+    e = wp.tid()
+    a = positions[edges[e, 0]]
+    b = positions[edges[e, 1]]
+    a1 = a + way[edges[e, 0]]
+    b1 = b + way[edges[e, 1]]
+    lo = wp.min(wp.min(a, b), wp.min(a1, b1))
+    hi = wp.max(wp.max(a, b), wp.max(a1, b1))
+    valid = _valid_point(a) and _valid_point(b) and _valid_point(a1) and _valid_point(b1)
+    state = _classify(lo, hi, valid, inv_cell, max_span, e, edge_lo, edge_hi, edge_status, over_list, over_count, 1,
+                      over_capacity, overflow)
+    if state == 1:
+        _count_cells(lo, hi, inv_cell, mask, table_offset, bucket_count)
+
+
+@wp.kernel
 def _scatter(prim_lo: wp.array(dtype=wp.vec3), prim_hi: wp.array(dtype=wp.vec3), status: wp.array(dtype=wp.int32),
              inv_cell: float, mask: wp.uint32, table_offset: int, kind: int, bucket_start: wp.array(dtype=wp.int32),
              bucket_count: wp.array(dtype=wp.int32), entries: wp.array(dtype=wp.int32), entry_capacity: int,
@@ -638,6 +691,37 @@ def _flush_ee(e: int, buffer: _vec_buffer, n: int, ee_first: wp.array(dtype=wp.i
 
 
 @wp.func
+def _open_vt(v: int, f: int, faces: wp.array2d(dtype=wp.int32), use_filter: int,
+             near_offsets: wp.array(dtype=wp.int32), near: wp.array(dtype=wp.int32)):
+    """Whether the mesh lets the pair be one: the incidence test and the topological filter."""
+    i0 = faces[f, 0]
+    i1 = faces[f, 1]
+    i2 = faces[f, 2]
+    if v == i0 or v == i1 or v == i2:
+        return False
+    if use_filter != 0:
+        if (in_closed_ring(v, i0, near_offsets, near) or in_closed_ring(v, i1, near_offsets, near)
+                or in_closed_ring(v, i2, near_offsets, near)):
+            return False
+    return True
+
+
+@wp.func
+def _open_ee(a: int, b: int, e2: int, edges: wp.array2d(dtype=wp.int32), use_filter: int,
+             near_offsets: wp.array(dtype=wp.int32), near: wp.array(dtype=wp.int32)):
+    """`_open_vt` for the edge ``ab`` and the edge ``e2``."""
+    c = edges[e2, 0]
+    d = edges[e2, 1]
+    if a == c or a == d or b == c or b == d:
+        return False
+    if use_filter != 0:
+        if (in_closed_ring(a, c, near_offsets, near) or in_closed_ring(a, d, near_offsets, near)
+                or in_closed_ring(b, c, near_offsets, near) or in_closed_ring(b, d, near_offsets, near)):
+            return False
+    return True
+
+
+@wp.func
 def _accept_vt(v: int, p: wp.vec3, f: int, positions: wp.array(dtype=wp.vec3), faces: wp.array2d(dtype=wp.int32),
                use_filter: int, near_offsets: wp.array(dtype=wp.int32), near: wp.array(dtype=wp.int32),
                radius_sq: float):
@@ -673,16 +757,119 @@ def _accept_ee(a: int, b: int, p: wp.vec3, q: wp.vec3, e2: int, positions: wp.ar
     return _segments_within(p, q, positions[c], positions[d], epsilon, radius, radius_sq)
 
 
-def _query_kernels(lanes: int):
-    """The VT and EE query kernels with ``lanes`` threads per query.
+@wp.func
+def _near_vt(v: int, f: int, positions: wp.array(dtype=wp.vec3), way: wp.array(dtype=wp.vec3),
+             faces: wp.array2d(dtype=wp.int32), radius: float):
+    """Whether vertex ``v`` and face ``f`` may come nearer than ``radius`` on their ways (`Broadphase.detect`): no
+    direction ``n`` is known along which every point of the vertex's way is ``radius`` or more from every point of
+    the ways of the face's corners. ``n`` is the direction between the closest points of the two halfway; without
+    ways, that is their distance against the radius."""
+    i0 = faces[f, 0]
+    i1 = faces[f, 1]
+    i2 = faces[f, 2]
+    h = 0.5 * way[v]
+    h0 = 0.5 * way[i0]
+    h1 = 0.5 * way[i1]
+    h2 = 0.5 * way[i2]
+    p = positions[v]
+    a = (positions[i0] - p) + (h0 - h)
+    b = (positions[i1] - p) + (h1 - h)
+    c = (positions[i2] - p) + (h2 - h)
+    offset, bary = triangle_offset(a, b, c, wp.vec3(0.0))
+    distance = wp.length(offset)
+    if distance < radius:
+        return True
+    n = offset / distance
+    reach = wp.max(wp.max(wp.dot(n, a) + wp.abs(wp.dot(n, h0)), wp.dot(n, b) + wp.abs(wp.dot(n, h1))),
+                   wp.dot(n, c) + wp.abs(wp.dot(n, h2)))
+    return -reach - wp.abs(wp.dot(n, h)) < radius
+
+
+@wp.func
+def _near_ee(e1: int, e2: int, positions: wp.array(dtype=wp.vec3), way: wp.array(dtype=wp.vec3),
+             edges: wp.array2d(dtype=wp.int32), radius: float):
+    """`_near_vt` for the edges ``e1`` and ``e2``."""
+    i0 = edges[e1, 0]
+    i1 = edges[e1, 1]
+    j0 = edges[e2, 0]
+    j1 = edges[e2, 1]
+    g0 = 0.5 * way[i0]
+    g1 = 0.5 * way[i1]
+    h0 = 0.5 * way[j0]
+    h1 = 0.5 * way[j1]
+    p = positions[i0]
+    a = g0
+    b = (positions[i1] - p) + g1
+    c = (positions[j0] - p) + h0
+    d = (positions[j1] - p) + h1
+    st = wp.closest_point_edge_edge(a, b, c, d, 1.0e-18)
+    offset = (a + st[0] * (b - a)) - (c + st[1] * (d - c))
+    distance = wp.length(offset)
+    if distance < radius:
+        return True
+    n = offset / distance
+    low = wp.min(wp.dot(n, a) - wp.abs(wp.dot(n, g0)), wp.dot(n, b) - wp.abs(wp.dot(n, g1)))
+    high = wp.max(wp.dot(n, c) + wp.abs(wp.dot(n, h0)), wp.dot(n, d) + wp.abs(wp.dot(n, h1)))
+    return low - high < radius
+
+
+def _query_kernels(lanes: int, along: bool = False):
+    """The VT and EE query kernels with ``lanes`` threads per query; ``along``: those of a search along the ways of
+    the vertices (`Broadphase.detect`).
 
     ``lanes`` is a compile-time constant: with the step passed at launch (as the step of the range, in a ``while``
     loop, or as a loop over each thread's share) a search took 1.04 to 1.27 times as long (Warp 1.17, RTX 5090).
     """
     LANES = wp.constant(lanes)
+    suffix = "_along" if along else ""
 
-    @wp.kernel(cuda_max_registers=_QUERY_REGISTERS)
-    def _query_vt(positions: wp.array(dtype=wp.vec3), faces: wp.array2d(dtype=wp.int32),
+    def kernel(function):
+        # A graph captured on Warp's CPU device finds its kernels by name (Warp 1.17): of two with the same name, the
+        # last recorded runs for both, and a time step records both searches.
+        function.__name__ = function.__qualname__ = f"{function.__name__}{suffix}_{lanes}"
+        return wp.kernel(function, cuda_max_registers=_QUERY_REGISTERS)
+
+    if along:
+        @wp.func
+        def ends(positions: wp.array(dtype=wp.vec3), way: wp.array(dtype=wp.vec3), v: int):
+            p = positions[v]
+            return wp.min(p, p + way[v]), wp.max(p, p + way[v])
+
+        @wp.func
+        def accept_vt(v: int, p: wp.vec3, f: int, positions: wp.array(dtype=wp.vec3), way: wp.array(dtype=wp.vec3),
+                      faces: wp.array2d(dtype=wp.int32), use_filter: int, near_offsets: wp.array(dtype=wp.int32),
+                      near: wp.array(dtype=wp.int32), radius_sq: float, radius: float):
+            return (_open_vt(v, f, faces, use_filter, near_offsets, near)
+                    and _near_vt(v, f, positions, way, faces, radius))
+
+        @wp.func
+        def accept_ee(e: int, a: int, b: int, p: wp.vec3, q: wp.vec3, e2: int, positions: wp.array(dtype=wp.vec3),
+                      way: wp.array(dtype=wp.vec3), edges: wp.array2d(dtype=wp.int32), use_filter: int,
+                      near_offsets: wp.array(dtype=wp.int32), near: wp.array(dtype=wp.int32), radius: float,
+                      radius_sq: float, epsilon: float):
+            return (_open_ee(a, b, e2, edges, use_filter, near_offsets, near)
+                    and _near_ee(e, e2, positions, way, edges, radius))
+    else:
+        @wp.func
+        def ends(positions: wp.array(dtype=wp.vec3), way: wp.array(dtype=wp.vec3), v: int):
+            return positions[v], positions[v]
+
+        @wp.func
+        def accept_vt(v: int, p: wp.vec3, f: int, positions: wp.array(dtype=wp.vec3), way: wp.array(dtype=wp.vec3),
+                      faces: wp.array2d(dtype=wp.int32), use_filter: int, near_offsets: wp.array(dtype=wp.int32),
+                      near: wp.array(dtype=wp.int32), radius_sq: float, radius: float):
+            return _accept_vt(v, p, f, positions, faces, use_filter, near_offsets, near, radius_sq)
+
+        @wp.func
+        def accept_ee(e: int, a: int, b: int, p: wp.vec3, q: wp.vec3, e2: int, positions: wp.array(dtype=wp.vec3),
+                      way: wp.array(dtype=wp.vec3), edges: wp.array2d(dtype=wp.int32), use_filter: int,
+                      near_offsets: wp.array(dtype=wp.int32), near: wp.array(dtype=wp.int32), radius: float,
+                      radius_sq: float, epsilon: float):
+            return _accept_ee(a, b, p, q, e2, positions, edges, use_filter, near_offsets, near, radius, radius_sq,
+                              epsilon)
+
+    @kernel
+    def _query_vt(positions: wp.array(dtype=wp.vec3), way: wp.array(dtype=wp.vec3), faces: wp.array2d(dtype=wp.int32),
                   face_lo: wp.array(dtype=wp.vec3), face_hi: wp.array(dtype=wp.vec3),
                   bucket_start: wp.array(dtype=wp.int32), entries: wp.array(dtype=wp.int32), entry_capacity: int,
                   inv_cell: float, mask: wp.uint32, radius: float, pad: float,
@@ -704,13 +891,14 @@ def _query_kernels(lanes: int):
         lane = t - v * LANES
         p = positions[v]
         # Once the count is saturated the result is incomplete anyway: later threads skip their work.
-        if not _valid_point(p) or pair_counts[0] >= _COUNT_LIMIT:
+        lo, hi = ends(positions, way, v)
+        if not _valid_point(lo) or not _valid_point(hi) or pair_counts[0] >= _COUNT_LIMIT:
             return
         radius_sq = radius * radius
-        reach = pad + _ROUNDING * _max_abs(p, p)
+        reach = pad + _ROUNDING * _max_abs(lo, hi)
         reach_sq = reach * reach
-        qlo = p - wp.vec3(reach)
-        qhi = p + wp.vec3(reach)
+        qlo = lo - wp.vec3(reach)
+        qhi = hi + wp.vec3(reach)
         c0 = _cell(qlo, inv_cell)
         c1 = _cell(qhi, inv_cell)
         buffer = _vec_buffer()
@@ -733,9 +921,9 @@ def _query_kernels(lanes: int):
                         rc = _cell(corner, inv_cell)
                         if rc[0] != ix or rc[1] != iy or rc[2] != iz:
                             continue
-                        if _box_gap_sq(p, p, flo, fhi) >= reach_sq:
+                        if _box_gap_sq(lo, hi, flo, fhi) >= reach_sq:
                             continue
-                        if _accept_vt(v, p, f, positions, faces, use_filter, near_offsets, near, radius_sq):
+                        if accept_vt(v, p, f, positions, way, faces, use_filter, near_offsets, near, radius_sq, radius):
                             buffer[n] = f
                             n += 1
                             if n == _PAIR_BUFFER:
@@ -747,9 +935,9 @@ def _query_kernels(lanes: int):
         if level_top[0] == 0:
             for k in range(lane, wp.min(over_count[0], over_capacity), LANES):
                 f = over_list[k]
-                if _box_gap_sq(p, p, face_lo[f], face_hi[f]) >= reach_sq:
+                if _box_gap_sq(lo, hi, face_lo[f], face_hi[f]) >= reach_sq:
                     continue
-                if _accept_vt(v, p, f, positions, faces, use_filter, near_offsets, near, radius_sq):
+                if accept_vt(v, p, f, positions, way, faces, use_filter, near_offsets, near, radius_sq, radius):
                     buffer[n] = f
                     n += 1
                     if n == _PAIR_BUFFER:
@@ -768,9 +956,9 @@ def _query_kernels(lanes: int):
                 first = level_start[level]
                 for k in range(first + lane, first + count, LANES):
                     f = level_list[k]
-                    if _box_gap_sq(p, p, face_lo[f], face_hi[f]) >= reach_sq:
+                    if _box_gap_sq(lo, hi, face_lo[f], face_hi[f]) >= reach_sq:
                         continue
-                    if _accept_vt(v, p, f, positions, faces, use_filter, near_offsets, near, radius_sq):
+                    if accept_vt(v, p, f, positions, way, faces, use_filter, near_offsets, near, radius_sq, radius):
                         buffer[n] = f
                         n += 1
                         if n == _PAIR_BUFFER:
@@ -796,9 +984,10 @@ def _query_kernels(lanes: int):
                             rc = _cell(corner, inv)
                             if rc[0] != ix or rc[1] != iy or rc[2] != iz:
                                 continue
-                            if _box_gap_sq(p, p, flo, fhi) >= reach_sq:
+                            if _box_gap_sq(lo, hi, flo, fhi) >= reach_sq:
                                 continue
-                            if _accept_vt(v, p, f, positions, faces, use_filter, near_offsets, near, radius_sq):
+                            if accept_vt(v, p, f, positions, way, faces, use_filter, near_offsets, near, radius_sq,
+                                         radius):
                                 buffer[n] = f
                                 n += 1
                                 if n == _PAIR_BUFFER:
@@ -807,8 +996,8 @@ def _query_kernels(lanes: int):
         if n > 0:
             _flush_vt(v, buffer, n, vt_vertex, vt_face, pair_counts, vt_capacity)
 
-    @wp.kernel(cuda_max_registers=_QUERY_REGISTERS)
-    def _query_ee(positions: wp.array(dtype=wp.vec3), edges: wp.array2d(dtype=wp.int32),
+    @kernel
+    def _query_ee(positions: wp.array(dtype=wp.vec3), way: wp.array(dtype=wp.vec3), edges: wp.array2d(dtype=wp.int32),
                   edge_lo: wp.array(dtype=wp.vec3), edge_hi: wp.array(dtype=wp.vec3),
                   edge_status: wp.array(dtype=wp.int32), bucket_start: wp.array(dtype=wp.int32),
                   entries: wp.array(dtype=wp.int32), entry_capacity: int, table_offset: int, inv_cell: float,
@@ -867,7 +1056,7 @@ def _query_kernels(lanes: int):
                                 continue
                             if _box_gap_sq(lo, hi, lo2, hi2) >= reach_sq:
                                 continue
-                            if _accept_ee(a, b, p, q, e2, positions, edges, use_filter, near_offsets,
+                            if accept_ee(e, a, b, p, q, e2, positions, way, edges, use_filter, near_offsets,
                                           near, radius, radius_sq, epsilon):
                                 buffer[n] = e2
                                 n += 1
@@ -884,7 +1073,7 @@ def _query_kernels(lanes: int):
                     continue
                 if _box_gap_sq(lo, hi, edge_lo[e2], edge_hi[e2]) >= reach_sq:
                     continue
-                if _accept_ee(a, b, p, q, e2, positions, edges, use_filter, near_offsets, near,
+                if accept_ee(e, a, b, p, q, e2, positions, way, edges, use_filter, near_offsets, near,
                               radius, radius_sq, epsilon):
                     buffer[n] = e2
                     n += 1
@@ -912,7 +1101,7 @@ def _query_kernels(lanes: int):
                         continue
                     if _box_gap_sq(lo, hi, edge_lo[e2], edge_hi[e2]) >= reach_sq:
                         continue
-                    if _accept_ee(a, b, p, q, e2, positions, edges, use_filter, near_offsets, near,
+                    if accept_ee(e, a, b, p, q, e2, positions, way, edges, use_filter, near_offsets, near,
                                   radius, radius_sq, epsilon):
                         buffer[n] = e2
                         n += 1
@@ -941,7 +1130,7 @@ def _query_kernels(lanes: int):
                                 continue
                             if _box_gap_sq(lo, hi, lo2, hi2) >= reach_sq:
                                 continue
-                            if _accept_ee(a, b, p, q, e2, positions, edges, use_filter, near_offsets, near,
+                            if accept_ee(e, a, b, p, q, e2, positions, way, edges, use_filter, near_offsets, near,
                                           radius, radius_sq, epsilon):
                                 buffer[n] = e2
                                 n += 1
@@ -958,6 +1147,7 @@ QUERY_LANE_CHOICES = (1, QUERY_LANES)
 """Threads per query that kernels are compiled for."""
 
 _QUERY_KERNELS = {lanes: _query_kernels(lanes) for lanes in QUERY_LANE_CHOICES}
+_QUERY_KERNELS_ALONG = {lanes: _query_kernels(lanes, along=True) for lanes in QUERY_LANE_CHOICES}
 
 
 @wp.kernel
@@ -1005,6 +1195,22 @@ def near_lists(adjacency_offsets: np.ndarray, adjacency: np.ndarray, hops: int):
 
 def _next_pow2(value: int) -> int:
     return 1 << max(0, int(math.ceil(math.log2(max(1, value)))))
+
+
+PAIR_THREADS_PER_SM = 2048
+"""Threads per multiprocessor of the launches over a pair list on a CUDA device (`pair_threads`): more than a
+multiprocessor of an RTX 5090 holds at once (1536), the rest wait their turn."""
+
+
+def pair_threads(capacity: int, device) -> int:
+    """Threads of a launch over a pair list of ``capacity`` entries whose count is on the device: each thread takes
+    every ``threads``-th pair below the count, so that a list larger than its pairs costs no more than its pairs.
+    ``PAIR_THREADS_PER_SM`` threads a multiprocessor, never more than the capacity; one on the CPU, whose launches
+    run their threads one after the other."""
+    device = wp.get_device(device)
+    if not device.is_cuda:
+        return min(1, int(capacity))
+    return max(1, min(int(capacity), PAIR_THREADS_PER_SM * device.sm_count))
 
 
 class Broadphase:
@@ -1208,8 +1414,14 @@ class Broadphase:
                           self.coarse_start, self.coarse_count, self.coarse_entries, self.coarse_capacity,
                           self.levels, self.level_start, self._level_fill, self.level_list])
 
-    def detect(self, positions: wp.array):
-        """Fill the pair lists for ``positions`` (wp.array of vec3, length N). Capturable in a CUDA graph."""
+    def detect(self, positions: wp.array, way: wp.array | None = None):
+        """Fill the pair lists for ``positions`` (wp.array of vec3, length N). Capturable in a CUDA graph.
+
+        With ``way`` (vec3 [N], finite), vertex ``i`` may be anywhere on the segment from ``positions[i]`` to
+        ``positions[i] + way[i]``, whatever the others do: the lists then hold every pair whose primitives can come
+        nearer than the query radius. A pair is left out only when a direction is found along which its two
+        primitives stay that far apart (`_near_vt`), so some pairs are listed that never come so near; without ways
+        the pairs are the same as without the argument, but for the rounding of a distance at the radius."""
         if positions.shape[0] != self.model.vertex_count:
             raise ValueError(f"expected {self.model.vertex_count} positions, got {positions.shape[0]}")
         d = self.device
@@ -1224,12 +1436,14 @@ class Broadphase:
         self.overflow.zero_()
         self.oversized_counts.zero_()
 
-        wp.launch(_bin_faces, dim=self.model.face_count, block_dim=BLOCK_DIM, device=d,
-                  inputs=[positions, faces, inv_cell, mask, self.max_span, self.face_lo, self.face_hi,
+        at = [positions] if way is None else [positions, way]
+        bin_faces, bin_edges = (_bin_faces, _bin_edges) if way is None else (_bin_faces_along, _bin_edges_along)
+        wp.launch(bin_faces, dim=self.model.face_count, block_dim=BLOCK_DIM, device=d,
+                  inputs=at + [faces, inv_cell, mask, self.max_span, self.face_lo, self.face_hi,
                           self.face_status, self.oversized, self.oversized_counts, cap, self.overflow,
                           self.bucket_count])
-        wp.launch(_bin_edges, dim=self.model.edge_count, block_dim=BLOCK_DIM, device=d,
-                  inputs=[positions, edges, inv_cell, mask, self.max_span, self.table_size, self.edge_lo,
+        wp.launch(bin_edges, dim=self.model.edge_count, block_dim=BLOCK_DIM, device=d,
+                  inputs=at + [edges, inv_cell, mask, self.max_span, self.table_size, self.edge_lo,
                           self.edge_hi, self.edge_status, self.oversized, self.oversized_counts, cap, self.overflow,
                           self.bucket_count])
 
@@ -1253,10 +1467,10 @@ class Broadphase:
                           self.bucket_start, self.bucket_count, self.entries, self.entry_capacity, self.overflow])
 
         lanes = self.query_lanes
-        query_vt, query_ee = self.query_kernels
+        query_vt, query_ee = self.query_kernels if way is None else _QUERY_KERNELS_ALONG[lanes]
         coarse_mask = wp.uint32(self.coarse_table_size - 1)
         wp.launch(query_vt, dim=self.model.vertex_count * lanes, block_dim=BLOCK_DIM, device=d,
-                  inputs=[positions, faces, self.face_lo, self.face_hi, self.bucket_start, self.entries,
+                  inputs=[positions, way, faces, self.face_lo, self.face_hi, self.bucket_start, self.entries,
                           self.entry_capacity, inv_cell, mask, self.query_radius, self.pad, self.oversized,
                           self.oversized_counts, cap, self.face_level,
                           self.coarse_start, self.coarse_entries, self.coarse_capacity, coarse_mask, self.coarse_inv,
@@ -1264,7 +1478,7 @@ class Broadphase:
                           use_filter, self.near_offsets_wp,
                           self.near_wp, self.vt_vertex, self.vt_face, self.pair_counts, self.vt_capacity])
         wp.launch(query_ee, dim=self.model.edge_count * lanes, block_dim=BLOCK_DIM, device=d,
-                  inputs=[positions, edges, self.edge_lo, self.edge_hi, self.edge_status, self.bucket_start,
+                  inputs=[positions, way, edges, self.edge_lo, self.edge_hi, self.edge_status, self.bucket_start,
                           self.entries, self.entry_capacity, self.table_size, inv_cell, mask, self.query_radius,
                           self.pad, self.edge_epsilon, self.oversized, self.oversized_counts, cap, self.edge_level,
                           self.coarse_start, self.coarse_entries,

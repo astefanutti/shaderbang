@@ -265,13 +265,14 @@ UPDATE = r"""
     const int ra = r0 + g, rb = ra + 8;
     const unsigned int* V = reinterpret_cast<const unsigned int*>(v.data);
     const int* NB = neighbours.data;
-    /* neighbour mean of v: float32 sums in slot order */
+    /* neighbour mean of v: float32 sums in slot order, over the slots that the mesh fills */
+    const int slots = count.data[1];
     float sa[6][4], sb[6][4];
 #pragma unroll
     for (int s = 0; s < 6; ++s)
 #pragma unroll
         for (int q = 0; q < 4; ++q) { sa[s][q] = 0.f; sb[s][q] = 0.f; }
-    for (int k = 0; k < degree; ++k) {
+    for (int k = 0; k < slots; ++k) {
         const unsigned int* pa = V + (size_t)NB[k * padded + ra] * 48 + t;
         const unsigned int* pb = V + (size_t)NB[k * padded + rb] * 48 + t;
 #pragma unroll
@@ -343,6 +344,7 @@ UPDATE = r"""
     NAT_NORM(h);
     /* the pool: column sums of the valid rows, per warp, then per block, then int64 fixed point */
     {
+        const int n = count.data[0];   /* the mesh's rows: read here, where it is used */
         const float ka = ra < n ? 1.f : 0.f, kb = rb < n ? 1.f : 0.f;
 #pragma unroll
         for (int j = 0; j < 12; ++j) {
@@ -382,6 +384,7 @@ UPDATE = r"""
 
 FINISH = r"""
 #if defined(__CUDA_ARCH__)
+    const int n = count.data[0];
     __shared__ float pooled[96], hid[96], nls[3];
     const int tid = threadIdx.x;
     if (tid < 96)
@@ -431,16 +434,16 @@ def _e(gradient: wp.array[wp.vec3], last_gradient: wp.array[wp.vec3], last_updat
        rms: wp.array[float]): ...
 
 
-def _u(v: wp.array2d[f16], neighbours: wp.array[wp.int32], degree: int, padded: int, inverse_degree: wp.array[float],
+def _u(v: wp.array2d[f16], neighbours: wp.array[wp.int32], padded: int, inverse_degree: wp.array[float],
        h0: wp.array2d[f16], wpf: wp.array[wp.uint16], bp: wp.array[float], w3f: wp.array[wp.uint16],
        b3: wp.array[float], w4f: wp.array[wp.uint16], b4: wp.array[float], d1f: wp.array[wp.uint16],
-       bd1: wp.array[float], d2f: wp.array[wp.uint16], bd2: wp.array[float], n: int, pool: wp.array[wp.int64],
-       direction: wp.array[float]): ...
+       bd1: wp.array[float], d2f: wp.array[wp.uint16], bd2: wp.array[float], count: wp.array[wp.int32],
+       pool: wp.array[wp.int64], direction: wp.array[float]): ...
 
 
-def _f(pool: wp.array[wp.int64], n: int, s1: wp.array[float], bs1: wp.array[float], s2: wp.array[float],
-       bs2: wp.array[float], log_scale: wp.array[float], new_log_scale: wp.array[float], direction: wp.array[float],
-       free: wp.array[wp.int32], update: wp.array[wp.vec3], rows: int): ...
+def _f(pool: wp.array[wp.int64], count: wp.array[wp.int32], s1: wp.array[float], bs1: wp.array[float],
+       s2: wp.array[float], bs2: wp.array[float], log_scale: wp.array[float], new_log_scale: wp.array[float],
+       direction: wp.array[float], free: wp.array[wp.int32], update: wp.array[wp.vec3], rows: int): ...
 
 
 nat_reduce = _native("nedo_native_reduce", REDUCE, _r)
@@ -468,22 +471,22 @@ def k_encode(gradient: wp.array[wp.vec3], last_gradient: wp.array[wp.vec3], last
 
 
 @wp.kernel(enable_backward=False, module="unique", module_options={"block_dim": BLOCK})
-def k_update(v: wp.array2d[f16], neighbours: wp.array[wp.int32], degree: int, padded: int,
+def k_update(v: wp.array2d[f16], neighbours: wp.array[wp.int32], padded: int,
              inverse_degree: wp.array[float], h0: wp.array2d[f16], wpf: wp.array[wp.uint16], bp: wp.array[float],
              w3f: wp.array[wp.uint16], b3: wp.array[float], w4f: wp.array[wp.uint16], b4: wp.array[float],
-             d1f: wp.array[wp.uint16], bd1: wp.array[float], d2f: wp.array[wp.uint16], bd2: wp.array[float], n: int,
-             pool: wp.array[wp.int64], direction: wp.array[float]):
+             d1f: wp.array[wp.uint16], bd1: wp.array[float], d2f: wp.array[wp.uint16], bd2: wp.array[float],
+             count: wp.array[wp.int32], pool: wp.array[wp.int64], direction: wp.array[float]):
     _b, _l = wp.tid()
-    nat_update(v, neighbours, degree, padded, inverse_degree, h0, wpf, bp, w3f, b3, w4f, b4, d1f, bd1, d2f, bd2, n,
+    nat_update(v, neighbours, padded, inverse_degree, h0, wpf, bp, w3f, b3, w4f, b4, d1f, bd1, d2f, bd2, count,
                pool, direction)
 
 
 @wp.kernel(enable_backward=False, module="unique", module_options={"block_dim": BLOCK})
-def k_finish(pool: wp.array[wp.int64], n: int, s1: wp.array[float], bs1: wp.array[float], s2: wp.array[float],
-             bs2: wp.array[float], log_scale: wp.array[float], new_log_scale: wp.array[float],
+def k_finish(pool: wp.array[wp.int64], count: wp.array[wp.int32], s1: wp.array[float], bs1: wp.array[float],
+             s2: wp.array[float], bs2: wp.array[float], log_scale: wp.array[float], new_log_scale: wp.array[float],
              direction: wp.array[float], free: wp.array[wp.int32], update: wp.array[wp.vec3], rows: int):
     _b, _l = wp.tid()
-    nat_finish(pool, n, s1, bs1, s2, bs2, log_scale, new_log_scale, direction, free, update, rows)
+    nat_finish(pool, count, s1, bs1, s2, bs2, log_scale, new_log_scale, direction, free, update, rows)
 
 
 def _fragments(w):
@@ -531,7 +534,8 @@ def _folded(weights):
 class NativeNetwork:
     """The NeDO network on CUDA in four kernels, activations in registers. Same interface as ``NedoNetwork``."""
 
-    def __init__(self, weights: dict, edges: np.ndarray, vertex_count: int, *, device=None):
+    def __init__(self, weights: dict, edges: np.ndarray, vertex_count: int, *, mesh_count: int | None = None,
+                 slots: int = 0, device=None):
         self.device = d = wp.get_device(device)
         if not d.is_cuda:
             raise ValueError("the native network runs on CUDA only")
@@ -572,23 +576,21 @@ class NativeNetwork:
         self.bs2 = f32(P["bs2"])
 
         # Neighbour table, slot-major [degree, padded]: both directions of every edge and the vertex itself; unused
-        # slots hold `padded`, a row of `v` that stays zero.
-        edges = np.asarray(edges, dtype=np.int64)
-        source = np.concatenate((edges[:, 0], edges[:, 1], np.arange(n)))
-        target = np.concatenate((edges[:, 1], edges[:, 0], np.arange(n)))
-        degree = np.bincount(target, minlength=n)
-        order = np.argsort(target, kind="stable")
-        source, target = source[order], target[order]
-        start = np.concatenate(([0], np.cumsum(degree)))[:-1]
-        self.degree = int(degree.max())
-        table = np.full((self.degree, padded), padded, dtype=np.int32)
-        table[np.arange(len(target)) - start[target], target] = source
-        inverse = np.ones(padded, dtype=np.float32)
-        inverse[:n] = 1.0 / degree
-        self.neighbours = wp.array(table.reshape(-1), dtype=wp.int32, device=d)
+        # slots hold `padded`, a row of `v` that stays zero. The mesh's vertices are the first `mesh_count` rows
+        # (default: all of them); the others are spare rows, outside the pool and with no neighbours. The table has
+        # at least `slots` slots (see `recut`).
+        self.mesh_count = m = n if mesh_count is None else int(mesh_count)
+        table, inverse, degree = self._table(edges, m)
+        self.degree = max(degree, int(slots))
+        self._table_host = np.full((self.degree, padded), padded, dtype=np.int32)
+        self._table_host[:degree] = table
+        self._inverse_host = inverse
+        self.neighbours = wp.array(self._table_host.reshape(-1), dtype=wp.int32, device=d)
         self.inverse_degree = wp.array(inverse, dtype=float, device=d)
 
-        self.part_rows = max(256, 1 << max(0, int(np.ceil(np.log2(max(1, -(-n // 256)))))))
+        # the parts' size follows the mesh's vertex count (spare rows add parts of nothing): the same mesh gives the
+        # same sums with or without spare rows
+        self.part_rows = max(256, 1 << max(0, int(np.ceil(np.log2(max(1, -(-m // 256)))))))
         self.parts = -(-n // self.part_rows)
         self.stat = wp.zeros(3 * self.parts, dtype=float, device=d)
         self.pool = wp.zeros(WIDTH + 1, dtype=wp.int64, device=d)  # column sums at 2^32, then the NaN flag
@@ -597,9 +599,72 @@ class NativeNetwork:
         self.direction = wp.zeros(4 * padded, dtype=float, device=d)
         self.rms = wp.zeros(1, dtype=float, device=d)
         self.kernels = (k_reduce, k_encode, k_update, k_finish)
+        self.count = wp.array([m, degree], dtype=wp.int32, device=d)
+        """The number of the mesh's vertices, read by UPDATE and FINISH on the device, and the slots that its vertex of
+        most neighbours fills, read by UPDATE (made last: the arrays before it are where they are without it)."""
+
+    def _table(self, edges, mesh_count):
+        """The neighbour table [slots, padded] of the mesh's vertices, the inverses of their degrees, and the largest
+        degree."""
+        n, padded = int(mesh_count), self.padded_count
+        edges = np.asarray(edges, dtype=np.int64)
+        source = np.concatenate((edges[:, 0], edges[:, 1], np.arange(n)))
+        target = np.concatenate((edges[:, 1], edges[:, 0], np.arange(n)))
+        degree = np.bincount(target, minlength=n)
+        order = np.argsort(target, kind="stable")
+        source, target = source[order], target[order]
+        start = np.concatenate(([0], np.cumsum(degree)))[:-1]
+        slots = int(degree.max())
+        table = np.full((slots, padded), padded, dtype=np.int32)
+        table[np.arange(len(target)) - start[target], target] = source
+        inverse = np.ones(padded, dtype=np.float32)
+        inverse[:n] = 1.0 / degree
+        return table, inverse, slots
+
+    def _write(self, table, inverse, mesh_count):
+        full = np.full((self.degree, self.padded_count), self.padded_count, dtype=np.int32)
+        full[:len(table)] = table
+        self._table_host, self._inverse_host = full, inverse
+        self.neighbours.assign(self._table_host.reshape(-1))
+        self.inverse_degree.assign(inverse)
+        self.count.assign([int(mesh_count), len(table)])
+        self.mesh_count = int(mesh_count)
+
+    def recut(self, edges, mesh_count: int, *, adjacency_offsets=None, adjacency=None, moved=None) -> bool:
+        """Go on with another mesh on the same rows: its ``edges`` and its ``mesh_count`` vertices (at most
+        ``vertex_count``). Every array keeps its place on the device, so that a captured graph goes on. With
+        ``moved`` (the vertices whose neighbours changed, all the new ones among them) and the mesh's sorted
+        ``adjacency`` (CSR, ``adjacency_offsets``), only their slots are written again. Returns False, changing
+        nothing, when a vertex has more neighbours than the table has slots."""
+        if mesh_count > self.vertex_count:
+            return False
+        if moved is None:
+            table, inverse, degree = self._table(edges, mesh_count)
+            if degree > self.degree:
+                return False
+            self._write(table, inverse, mesh_count)
+            return True
+        moved = np.asarray(moved, dtype=np.int64)
+        offsets = np.asarray(adjacency_offsets, dtype=np.int64)
+        start, degree = offsets[moved], offsets[moved + 1] - offsets[moved]
+        if len(moved) and int(degree.max()) + 1 > self.degree:
+            return False
+        # each column: the vertex's neighbours in order, then the vertex, then empty slots
+        columns = np.full((len(moved), self.degree), self.padded_count, dtype=np.int32)
+        row = np.repeat(np.arange(len(moved)), degree)
+        slot = np.arange(int(degree.sum())) - np.repeat(np.cumsum(degree) - degree, degree)
+        columns[row, slot] = np.asarray(adjacency)[np.repeat(start, degree) + slot]
+        columns[np.arange(len(moved)), degree] = moved
+        self._table_host[:, moved] = columns.T
+        self._inverse_host[moved] = 1.0 / (degree + 1)
+        self.neighbours.assign(self._table_host.reshape(-1))
+        self.inverse_degree.assign(self._inverse_host)
+        self.count.assign([int(mesh_count), int(np.diff(offsets).max()) + 1])
+        self.mesh_count = int(mesh_count)
+        return True
 
     def forward(self, gradient, last_gradient, last_update, free, log_scale, new_log_scale, update):
-        d, n, padded = self.device, self.vertex_count, self.padded_count
+        d, n, padded, count = self.device, self.vertex_count, self.padded_count, self.count
         wp.launch_tiled(k_reduce, dim=[self.parts],
                         inputs=[gradient, free, n, self.part_rows, self.parts, self.stat, self.pool],
                         block_dim=BLOCK, device=d)
@@ -608,11 +673,11 @@ class NativeNetwork:
                                 self.w1f, self.b1, self.w2f, self.b2, self.gamma, self.beta, self.h0, self.v, self.rms],
                         block_dim=BLOCK, device=d)
         wp.launch_tiled(k_update, dim=[self.tiles],
-                        inputs=[self.v, self.neighbours, self.degree, padded, self.inverse_degree, self.h0, self.wpf,
-                                self.bp, self.w3f, self.b3, self.w4f, self.b4, self.d1f, self.bd1, self.d2f, self.bd2, n,
-                                self.pool, self.direction],
+                        inputs=[self.v, self.neighbours, padded, self.inverse_degree, self.h0, self.wpf,
+                                self.bp, self.w3f, self.b3, self.w4f, self.b4, self.d1f, self.bd1, self.d2f, self.bd2,
+                                count, self.pool, self.direction],
                         block_dim=BLOCK, device=d)
         wp.launch_tiled(k_finish, dim=[-(-n // FINISH_ROWS)],
-                        inputs=[self.pool, n, self.s1, self.bs1, self.s2, self.bs2, log_scale, new_log_scale,
+                        inputs=[self.pool, count, self.s1, self.bs1, self.s2, self.bs2, log_scale, new_log_scale,
                                 self.direction, free, update, FINISH_ROWS],
                         block_dim=BLOCK, device=d)

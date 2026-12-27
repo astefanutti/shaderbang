@@ -10,7 +10,8 @@
 # instead of contact planes frozen for the step, one contact radius, stiffness
 # and friction per collider, a body's penalty continued inside the body with
 # the load it has at the surface, per-vertex attachment springs, pair lists read up
-# to a device count (launch over the capacity), no bounding-sphere pre-cull of
+# to a device count (a fixed number of threads, each taking every n-th pair below
+# it: broadphase.pair_threads), no bounding-sphere pre-cull of
 # the pairs, VT and EE separations (and the choice of the closest triangle
 # feature) formed from difference vectors instead of absolute closest points
 # (same rules, less float32 rounding at large coordinates), energy terms summed
@@ -46,6 +47,7 @@ vec4 per primitive before the positions that the box cull reads anyway.
 import numpy as np
 import warp as wp
 
+from .broadphase import pair_threads
 from .geometry import separation_eps, triangle_offset
 
 wp.set_module_options({"enable_backward": False})
@@ -660,34 +662,37 @@ def elasticity_gradient(
 def contact_vt_gradient(
     x: wp.array(dtype=wp.vec3), current: wp.array(dtype=wp.vec3), faces: wp.array2d(dtype=wp.int32),
     vt_vertex: wp.array(dtype=wp.int32), vt_face: wp.array(dtype=wp.int32), pair_counts: wp.array(dtype=wp.int32),
-    radius: float, stiffness: float, friction: float, epsilon: float,
+    radius: float, stiffness: float, friction: float, epsilon: float, threads: int,
     gradient: wp.array(dtype=wp.vec3),
 ):
-    """Adds the vertex-triangle contact and friction gradients. Launch over the VT capacity."""
+    """Adds the vertex-triangle contact and friction gradients. Thread ``t`` of ``threads`` takes the pairs ``t,
+    t + threads, ...`` below the count (`pair_threads`)."""
+    count = _pair_count(pair_counts, 0, vt_vertex.shape[0])
     pair = wp.tid()
-    if pair >= _pair_count(pair_counts, 0, vt_vertex.shape[0]):
-        return
-    kept, separation, ids, weights = _vt_pair(pair, x, faces, vt_vertex, vt_face, radius)
-    if kept:
-        _scatter_contact_gradient(separation, ids, weights, x, current, radius, stiffness, friction, epsilon,
-                                  gradient)
+    while pair < count:
+        kept, separation, ids, weights = _vt_pair(pair, x, faces, vt_vertex, vt_face, radius)
+        if kept:
+            _scatter_contact_gradient(separation, ids, weights, x, current, radius, stiffness, friction, epsilon,
+                                      gradient)
+        pair += threads
 
 
 @wp.kernel
 def contact_ee_gradient(
     x: wp.array(dtype=wp.vec3), current: wp.array(dtype=wp.vec3), edges: wp.array2d(dtype=wp.int32),
     ee_first: wp.array(dtype=wp.int32), ee_second: wp.array(dtype=wp.int32), pair_counts: wp.array(dtype=wp.int32),
-    radius: float, stiffness: float, friction: float, epsilon: float, edge_epsilon: float,
+    radius: float, stiffness: float, friction: float, epsilon: float, edge_epsilon: float, threads: int,
     gradient: wp.array(dtype=wp.vec3),
 ):
-    """Adds the edge-edge contact and friction gradients. Launch over the EE capacity."""
+    """Adds the edge-edge contact and friction gradients, as `contact_vt_gradient`."""
+    count = _pair_count(pair_counts, 1, ee_first.shape[0])
     pair = wp.tid()
-    if pair >= _pair_count(pair_counts, 1, ee_first.shape[0]):
-        return
-    kept, separation, ids, weights = _ee_pair(pair, x, edges, ee_first, ee_second, radius, edge_epsilon)
-    if kept:
-        _scatter_contact_gradient(separation, ids, weights, x, current, radius, stiffness, friction, epsilon,
-                                  gradient)
+    while pair < count:
+        kept, separation, ids, weights = _ee_pair(pair, x, edges, ee_first, ee_second, radius, edge_epsilon)
+        if kept:
+            _scatter_contact_gradient(separation, ids, weights, x, current, radius, stiffness, friction, epsilon,
+                                      gradient)
+        pair += threads
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -773,32 +778,34 @@ def _add_contact_energy(
 def contact_vt_energy(
     x: wp.array(dtype=wp.vec3), current: wp.array(dtype=wp.vec3), faces: wp.array2d(dtype=wp.int32),
     vt_vertex: wp.array(dtype=wp.int32), vt_face: wp.array(dtype=wp.int32), pair_counts: wp.array(dtype=wp.int32),
-    radius: float, stiffness: float, friction: float, epsilon: float,
+    radius: float, stiffness: float, friction: float, epsilon: float, threads: int,
     partials: wp.array2d(dtype=wp.float64),
 ):
-    """Adds the VT contact and friction energies. Launch over the VT capacity."""
+    """Adds the VT contact and friction energies (threads as `contact_vt_gradient`)."""
+    count = _pair_count(pair_counts, 0, vt_vertex.shape[0])
     pair = wp.tid()
-    if pair >= _pair_count(pair_counts, 0, vt_vertex.shape[0]):
-        return
-    kept, separation, ids, weights = _vt_pair(pair, x, faces, vt_vertex, vt_face, radius)
-    _add_contact_energy(pair, kept, separation, ids, weights, x, current, radius, stiffness, friction, epsilon,
-                        partials)
+    while pair < count:
+        kept, separation, ids, weights = _vt_pair(pair, x, faces, vt_vertex, vt_face, radius)
+        _add_contact_energy(pair, kept, separation, ids, weights, x, current, radius, stiffness, friction, epsilon,
+                            partials)
+        pair += threads
 
 
 @wp.kernel
 def contact_ee_energy(
     x: wp.array(dtype=wp.vec3), current: wp.array(dtype=wp.vec3), edges: wp.array2d(dtype=wp.int32),
     ee_first: wp.array(dtype=wp.int32), ee_second: wp.array(dtype=wp.int32), pair_counts: wp.array(dtype=wp.int32),
-    radius: float, stiffness: float, friction: float, epsilon: float, edge_epsilon: float,
+    radius: float, stiffness: float, friction: float, epsilon: float, edge_epsilon: float, threads: int,
     partials: wp.array2d(dtype=wp.float64),
 ):
-    """Adds the EE contact and friction energies. Launch over the EE capacity."""
+    """Adds the EE contact and friction energies (threads as `contact_vt_gradient`)."""
+    count = _pair_count(pair_counts, 1, ee_first.shape[0])
     pair = wp.tid()
-    if pair >= _pair_count(pair_counts, 1, ee_first.shape[0]):
-        return
-    kept, separation, ids, weights = _ee_pair(pair, x, edges, ee_first, ee_second, radius, edge_epsilon)
-    _add_contact_energy(pair, kept, separation, ids, weights, x, current, radius, stiffness, friction, epsilon,
-                        partials)
+    while pair < count:
+        kept, separation, ids, weights = _ee_pair(pair, x, edges, ee_first, ee_second, radius, edge_epsilon)
+        _add_contact_energy(pair, kept, separation, ids, weights, x, current, radius, stiffness, friction, epsilon,
+                            partials)
+        pair += threads
 
 
 @wp.kernel
@@ -967,12 +974,15 @@ class Energy:
         epsilon = self.friction_epsilon * float(dt)
         law = [self.cloth_radius, self.cloth_stiffness, self.cloth_friction, epsilon]
         if pairs.vt_vertex.shape[0] > 0:
-            wp.launch(vt_kernel, dim=pairs.vt_vertex.shape[0], device=self.device,
-                      inputs=[x, current, m.faces_wp, pairs.vt_vertex, pairs.vt_face, pairs.pair_counts, *law, out])
+            threads = pair_threads(pairs.vt_vertex.shape[0], self.device)
+            wp.launch(vt_kernel, dim=threads, device=self.device,
+                      inputs=[x, current, m.faces_wp, pairs.vt_vertex, pairs.vt_face, pairs.pair_counts, *law, threads,
+                              out])
         if pairs.ee_first.shape[0] > 0:
-            wp.launch(ee_kernel, dim=pairs.ee_first.shape[0], device=self.device,
+            threads = pair_threads(pairs.ee_first.shape[0], self.device)
+            wp.launch(ee_kernel, dim=threads, device=self.device,
                       inputs=[x, current, m.edges_wp, pairs.ee_first, pairs.ee_second, pairs.pair_counts, *law,
-                              self.edge_epsilon, out])
+                              self.edge_epsilon, threads, out])
 
     def gradient(self, x, inertial, current, dt, out, *, pairs=None, colliders=None, collider_count=None,
                  attach_stiffness=None, attach_target=None):

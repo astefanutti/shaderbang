@@ -15,12 +15,14 @@ call :meth:`ClothDriver.reset` with the positions.
 
 import os
 import sys
+from typing import Any
 
 import numpy as np
 import warp as wp
 
 from . import broadphase, dat, energy, network, solver
 from .model import ClothModel, Material
+from .room import ClothModelWithRoom, Topology
 from .solver import NedoSolver, SolverConfig
 from .weights import load_nedw
 
@@ -73,6 +75,17 @@ def _pull(count: wp.array[wp.int32], ids: wp.array[wp.int32], owner: wp.array[wp
 
 
 @wp.kernel(enable_backward=False)
+def _gather(origin: wp.array[wp.int32], source: wp.array(dtype=Any), target: wp.array(dtype=Any)):
+    """Row ``i`` of ``target`` takes row ``origin[i]`` of ``source``."""
+    i = wp.tid()
+    target[i] = source[origin[i]]
+
+
+for _type in (wp.vec3, float, wp.int32):  # made with the module, not at the first cut
+    wp.overload(_gather, {"source": wp.array(dtype=_type), "target": wp.array(dtype=_type)})
+
+
+@wp.kernel(enable_backward=False)
 def _raise_scales(log_scale: wp.array[float], least: float):
     """The logarithms of the step scales that are below ``least`` up to it."""
     k = wp.tid()
@@ -101,6 +114,10 @@ class ClothDriver:
             first goes farther than an edge of the cloth from where it pressed, and when its patch is farther
             from the pointer than ``pull_reach`` (see ``_pull_patches``). Off by default: the driver then does
             nothing to the scales.
+        room: with more than 0, the model keeps rows for that many more vertices and edges than the mesh
+            (`room.ClothModelWithRoom`), so that `remesh` writes a cut into the running solver. The device arrays
+            then have more rows than the mesh has vertices: the mesh's come first. Ignored (no room) with
+            ``filter_rings`` above 2: its table is made from the mesh's own rows.
         config: other fields of :class:`~nedo_warp.solver.SolverConfig`.
 
     ``positions`` and ``velocity`` are the solver's device arrays.
@@ -109,16 +126,20 @@ class ClothDriver:
     def __init__(self, rest, triangles, *, steps: int = 5, iterations: int = 5, frame_dt: float = 1.0 / 30.0,
                  material: Material | None = None, weights: str | None = None, pull_stiffness: float = 6.0e4,
                  pull_reach: float = 0.22, max_grabs: int = 16, max_members: int = 4096, pull_wake: bool = False,
-                 device=None, **config):
-        self.model = ClothModel(np.asarray(rest, dtype=np.float32), np.asarray(triangles, dtype=np.int32),
-                                material, device=device)
+                 room: int = 0, device=None, **config):
         self.steps = int(steps)
         self.config = SolverConfig(dt=frame_dt / self.steps, iterations=int(iterations), **config)
+        # rings past 2 make a table of the mesh's rows (`NedoSolver.can_recut`)
+        self.room = 0 if self.config.filter_rings > 2 else int(room)
+        self.model = self._model(np.asarray(rest, dtype=np.float32), np.asarray(triangles, dtype=np.int32),
+                                 material, device)
         self._tensors, _ = load_nedw(weights or DEFAULT_WEIGHTS)
         self.solver = s = NedoSolver(self.model, self._tensors, self.config, max_steps=self.steps)
         d, n = s.device, s.vertex_count
         self.positions, self.velocity = s.positions, s.velocity
         self.inverse_mass = wp.ones(n, dtype=float, device=d)
+        if n > len(self.model.rest):
+            self.inverse_mass[len(self.model.rest):].zero_()  # spare rows (room) are pinned
         self.pull_stiffness, self.pull_reach = float(pull_stiffness), float(pull_reach)
         self._host = wp.clone(s.positions)
         self._last = wp.clone(s.positions)
@@ -142,6 +163,15 @@ class ClothDriver:
         self.stalled = False
         """The pair lists are at their limit and still too short: the cloth stands still (reset it). As of the
         start of the last frame."""
+        self.capture = True
+        """Whether a frame captures a CUDA graph to run from when there is none for its number of steps yet. A caller
+        that changes the mesh in most frames for a while (`remesh`) can clear it: such a frame runs its steps
+        without a graph instead of paying a capture that the next change throws away."""
+
+    def _model(self, rest, faces, material, device, hinge_rows=0):
+        if self.room > 0:
+            return ClothModelWithRoom(rest, faces, material, device=device, room=self.room, hinge_rows=hinge_rows)
+        return ClothModel(rest, faces, material, device=device)
 
     def load_kernels(self, *modules):
         """Compile the kernels of a frame, and those of the Warp ``modules``, or load them from Warp's kernel cache.
@@ -149,7 +179,8 @@ class ClothDriver:
         frame, and on an empty cache that takes a minute or more."""
         found = {id(m): m for m in modules}
         net = self.solver.network
-        for source in (sys.modules[__name__], solver, network, energy, dat, broadphase):
+        sources = (sys.modules[__name__], solver, network, energy, dat, broadphase)
+        for source in sources:
             if source is network and not isinstance(net, network.NedoNetwork):
                 continue  # the native network launches none of network.py's kernels
             for value in vars(source).values():
@@ -178,28 +209,66 @@ class ClothDriver:
         self._still = {}
         self.stalled = False
 
-    def remesh(self, faces, origin, positions=None):
+    def remesh(self, faces, origin, positions=None) -> bool:
         """Go on with another mesh of the cloth: vertex ``i`` of the new mesh is vertex ``origin[i]`` of the old one,
         or a copy of it (int [N']; the rest shape follows ``origin``), and ``faces`` (int [T', 3]) are its triangles.
 
-        The model and the solver are made anew from them, with the state of each vertex taken from its origin:
-        positions, velocities, the optimiser's history, the pins and targets; the step scales, the colliders and
-        the capacities of the pair lists are kept. ``positions`` (float [N', 3]), when given, are where the
-        vertices of the new mesh start instead. The frames are captured again at the next one. The host's arrays of
-        positions and inverse masses must follow ``origin`` (and ``positions``) too. It waits for the device.
+        With room for it (``room``; the vertices of the old mesh first, in their order, then the copies; the same
+        triangles, some corners renamed), the cut is written into the running solver (`NedoSolver.recut`): its
+        arrays, pair lists and captured graphs stay, and the next step searches for pairs anew. Otherwise the model
+        and the solver are made anew, with the state of each vertex taken from its origin: positions, velocities,
+        the optimiser's history, the pins and targets; the step scales, the colliders and the capacities of the
+        pair lists are kept; the frames are then captured again at the next one (without `capture`, they run
+        without a graph). Either way the pair lists first grow when the last frame ran out of room for its pairs
+        (as the next `frame` would grow them: a new solver does not know it stood still). ``positions`` (float
+        [N', 3]), when given, are where the vertices of the new mesh start instead. The host's arrays of positions
+        and inverse masses must follow ``origin`` (and ``positions``) too. It waits for the device. Returns True
+        when the cut was written into the running solver, False when the solver was made anew.
         """
         old, origin = self.solver, np.asarray(origin, dtype=np.int64)
-        self.model = ClothModel(self.model.rest[origin], np.asarray(faces, dtype=np.int32), self.model.material,
-                                device=self.model.device)
+        faces = np.asarray(faces, dtype=np.int32)
+        before, after = len(self.model.rest), len(origin)
+        d = old.device
+        if old.broadphase is not None and int(old.starved.numpy()[0]) and old.grow_pairs():
+            self.grown += 1
+        kept = min(before, after)
+        if (old.can_recut() and len(faces) == self.model.face_count
+                and np.array_equal(origin[:kept], np.arange(kept))):
+            topology = (Topology.cut(self.model, faces, origin) if after >= before
+                        else Topology(self.model, self.model.rest[origin], faces))
+            if old.recut(topology, origin, positions):
+                if after > before:
+                    source = wp.array(origin[before:].astype(np.int32), dtype=wp.int32, device=d)
+                    for array in (self.inverse_mass, self._host, self._last):
+                        wp.launch(_gather, dim=after - before, inputs=[source, array, array[before:after]], device=d)
+                elif after < before:  # rows that leave the mesh: pinned at their places
+                    self.inverse_mass[after:before].zero_()
+                    for array in (self._host, self._last):
+                        wp.copy(array, self.model.rest_wp, dest_offset=after, src_offset=after, count=before - after)
+                if positions is not None:
+                    x = wp.array(np.asarray(positions, dtype=np.float32), dtype=wp.vec3, device=d)
+                    wp.copy(self._host, x)
+                    wp.copy(self._last, x)
+                wp.synchronize_device(d)
+                return True
+        self.model = self._model(self.model.rest[origin], faces, self.model.material, self.model.device,
+                                 hinge_rows=self.model.hinge_count)
         s = NedoSolver(self.model, self._tensors, self.config, max_steps=self.steps)
-        d = s.device
+        # the tile network's kernels are made with it, a module each: loaded now, not inside the next capture
+        wp.force_load(device=d, modules=list({id(k.module): k.module for k in s.network.kernels}.values()))
+        source = wp.array(origin.astype(np.int32), dtype=wp.int32, device=d)
 
-        def carried(array):
-            return wp.array(array.numpy()[origin], dtype=array.dtype, device=d)
+        def carried(array, into=None):
+            """The rows of ``array`` in the order of ``origin``, on the device (into ``into``, or a new array of the
+            new solver's rows)."""
+            if into is None:
+                into = wp.zeros(s.vertex_count, dtype=array.dtype, device=d)
+            wp.launch(_gather, dim=after, inputs=[source, array, into], device=d)
+            return into
 
         for name in ("positions", "velocity", "previous_velocity", "candidate", "last_gradient", "last_update",
                      "target_start", "target_end", "free"):
-            wp.copy(getattr(s, name), carried(getattr(old, name)))
+            carried(getattr(old, name), getattr(s, name))
         wp.copy(s.log_scale, old.log_scale)
         wp.copy(s.detections, old.detections)
         for mine, theirs in zip(s.colliders, old.colliders):
@@ -217,12 +286,26 @@ class ClothDriver:
         self.solver = s
         self.positions, self.velocity = s.positions, s.velocity
         self.inverse_mass = carried(self.inverse_mass)
-        self._host = carried(self._host)
-        self._last = carried(self._last)
+        self._host = carried(self._host, wp.clone(s.positions))  # spare rows (room): at their places
+        self._last = carried(self._last, wp.clone(s.positions))
         if positions is not None:
+            x = wp.array(np.asarray(positions, dtype=np.float32), dtype=wp.vec3, device=d)
             for array in (s.positions, s.candidate, self._host, self._last):
-                wp.copy(array, wp.array(np.asarray(positions, dtype=np.float32), dtype=wp.vec3, device=d))
+                wp.copy(array, x)
         self._pulling = False  # the new solver's springs start at zero
+        return False
+
+    _KEPT = ("positions", "velocity", "previous_velocity", "last_gradient", "last_update", "log_scale")
+
+    def _keep(self, s):
+        """A copy of what a frame of the solver ``s`` changes and goes on from (the state and the optimiser's
+        history), to run the frame again from."""
+        kept = getattr(self, "_kept", None)
+        if kept is None or kept[0] is not s:
+            kept = self._kept = (s, {name: wp.empty_like(getattr(s, name)) for name in self._KEPT})
+        for name, array in kept[1].items():
+            wp.copy(array, getattr(s, name))
+        return kept[1]
 
     def _pull_patches(self, grabs, positions, weights=None):
         """Springs from each pointer to its patch. Nothing is held: a pull is a force, and it is bounded. A grab
@@ -326,6 +409,9 @@ class ClothDriver:
                 names the grab from frame to frame: its pull starts from where the last frame left it.
             steps: time steps to run (default: a whole frame).
             weights: ``{ids[0]: factors}``: for the grabs named, a factor of each member's spring stiffness.
+
+        A frame that runs out of room for its pairs stands still from there: the lists grow and the frame is run
+        again from where it started. Only when they cannot grow does it end still.
         """
         s, n = self.solver, self.solver.vertex_count
         steps = self.steps if steps is None else min(int(steps), self.steps)
@@ -343,6 +429,14 @@ class ClothDriver:
                   inputs=[self._host, self.inverse_mass, self._last, s.positions, s.free, s.target_start,
                           s.target_end, s.refresh], device=s.device)
         self._pull_patches(list(grabs)[:self.max_grabs], host_positions.numpy() if grabs else None, weights)
-        s.simulate(steps)
+        start = self._keep(s) if s.broadphase is not None else None
+        s.simulate(steps, capture=self.capture)
+        while start is not None and int(s.starved.numpy()[0]) and s.grow_pairs():
+            # The frame ran out of room for its pairs and stood still from there while the colliders went on: it is
+            # run again from where it started, with more room (each growth doubles a list at least, up to a limit).
+            self.grown += 1
+            for name, array in start.items():
+                wp.copy(getattr(s, name), array)
+            s.simulate(steps, capture=self.capture)
         wp.copy(self._last, s.positions)
-        wp.copy(host_positions, s.positions)
+        wp.copy(host_positions, s.positions, count=host_positions.shape[0])

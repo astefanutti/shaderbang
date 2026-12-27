@@ -422,17 +422,19 @@ def run_contacts(x, current, faces, edges, pairs, radius=CLOTH_RADIUS, stiffness
     edges_wp = wp.array(np.asarray(edges, np.int32).reshape(-1, 2), dtype=wp.int32)
     law = [radius, stiffness, friction, EPSILON]
     if pairs.vt_vertex.shape[0]:
-        wp.launch(E.contact_vt_gradient, dim=pairs.vt_vertex.shape[0],
-                  inputs=[xs, cs, faces_wp, pairs.vt_vertex, pairs.vt_face, pairs.pair_counts, *law, out])
-        wp.launch(E.contact_vt_energy, dim=pairs.vt_vertex.shape[0],
-                  inputs=[xs, cs, faces_wp, pairs.vt_vertex, pairs.vt_face, pairs.pair_counts, *law, terms])
+        dim = pairs.vt_vertex.shape[0]
+        wp.launch(E.contact_vt_gradient, dim=dim,
+                  inputs=[xs, cs, faces_wp, pairs.vt_vertex, pairs.vt_face, pairs.pair_counts, *law, dim, out])
+        wp.launch(E.contact_vt_energy, dim=dim,
+                  inputs=[xs, cs, faces_wp, pairs.vt_vertex, pairs.vt_face, pairs.pair_counts, *law, dim, terms])
     if pairs.ee_first.shape[0]:
-        wp.launch(E.contact_ee_gradient, dim=pairs.ee_first.shape[0],
+        dim = pairs.ee_first.shape[0]
+        wp.launch(E.contact_ee_gradient, dim=dim,
                   inputs=[xs, cs, edges_wp, pairs.ee_first, pairs.ee_second, pairs.pair_counts, *law, EDGE_EPSILON,
-                          out])
-        wp.launch(E.contact_ee_energy, dim=pairs.ee_first.shape[0],
+                          dim, out])
+        wp.launch(E.contact_ee_energy, dim=dim,
                   inputs=[xs, cs, edges_wp, pairs.ee_first, pairs.ee_second, pairs.pair_counts, *law, EDGE_EPSILON,
-                          terms])
+                          dim, terms])
     return out.numpy().astype(np.float64), reduced(terms)
 
 
@@ -1513,7 +1515,7 @@ def test_thresholds_and_guards():
     for dim in (capacity, 3 * capacity):
         out = wp.zeros(len(x), dtype=wp.vec3)
         wp.launch(E.contact_vt_gradient, dim=dim, inputs=[vec3(x), vec3(x), faces_wp, view.vt_vertex, view.vt_face,
-                                                           view.pair_counts, *law, out])
+                                                           view.pair_counts, *law, dim, out])
         results.append(out.numpy())
     reference = run_contacts(x, x, faces, np.zeros((0, 2)), Pairs(vt_vertex[:capacity], vt_face[:capacity]))[0]
     tail = run_contacts(x, x, faces, np.zeros((0, 2)), Pairs(vt_vertex[capacity:], vt_face[capacity:]))[0]
@@ -1697,10 +1699,11 @@ def bench_contact_pairs():
 
         def plain():
             wp.launch(E.contact_vt_gradient, dim=len(vt_v),
-                      inputs=[x, x, model.faces_wp, pairs.vt_vertex, pairs.vt_face, pairs.pair_counts, *law, out])
+                      inputs=[x, x, model.faces_wp, pairs.vt_vertex, pairs.vt_face, pairs.pair_counts, *law, len(vt_v),
+                              out])
             wp.launch(E.contact_ee_gradient, dim=len(ee_a),
                       inputs=[x, x, model.edges_wp, pairs.ee_first, pairs.ee_second, pairs.pair_counts, *law,
-                              EDGE_EPSILON, out])
+                              EDGE_EPSILON, len(ee_a), out])
 
         def precull():
             wp.launch(_bench_primitive_spheres, dim=max(model.face_count, model.edge_count),

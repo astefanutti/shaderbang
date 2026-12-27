@@ -1384,6 +1384,58 @@ def test_ball_bound():
     _note(f"{n} vertices, {int(flag.sum())} flagged, {int(fragile.sum())} at float32 resolution of a threshold")
 
 
+def test_room_along_a_way():
+    """`dat.apply_truncation_along`: a vertex ends where its step leaves the points within the ball radius of the
+    segment from its anchor to the end of its way, against a float64 bisection (starts anywhere in that room, steps
+    of 10 um to 0.3 m); without a way, the ball of `dat.apply_truncation`; and a step as
+    long as the longest one is told."""
+    rng = np.random.default_rng(5)
+    n, radius = 40000, 0.00765
+    way = rng.normal(size=(n, 3)) * rng.choice([0.0, 1.0e-4, 3.0e-3, 1.0e-2, 3.0e-2], size=(n, 1))
+    out = rng.normal(size=(n, 3))
+    out *= radius * rng.uniform(size=(n, 1)) / np.linalg.norm(out, axis=1, keepdims=True)
+    start = (rng.uniform(size=(n, 1)) * way + out).astype(np.float32).astype(np.float64)
+    step = rng.normal(size=(n, 3)) * rng.choice([1.0e-5, 1.0e-3, 1.0e-2, 0.1], size=(n, 1))
+    way, step = way.astype(np.float32).astype(np.float64), step.astype(np.float32).astype(np.float64)
+
+    def outside(p):
+        length = (way ** 2).sum(axis=1)
+        t = np.clip((p * way).sum(axis=1) / np.where(length > 0.0, length, 1.0), 0.0, 1.0)
+        return np.linalg.norm(p - t[:, None] * way, axis=1) - radius
+
+    low, high = np.zeros(n), np.ones(n)
+    for _ in range(50):
+        half = 0.5 * (low + high)
+        inside = outside(start + half[:, None] * step) <= 0.0
+        low, high = np.where(inside, half, low), np.where(inside, high, half)
+    want = start + np.where(outside(start + step) <= 0.0, 1.0, low)[:, None] * step
+    x, d, w, zero = (vec3_array(a) for a in (start, step, way, np.zeros((n, 3))))
+    ones = wp.ones(n, dtype=float)
+    ends, applied = wp.zeros(n, dtype=wp.vec3), wp.zeros(n, dtype=wp.vec3)
+    refresh, held = wp.zeros(1, dtype=wp.int32), wp.zeros(1, dtype=wp.int32)
+    wp.launch(dat.apply_truncation_along, n, inputs=[x, d, ones, zero, w, radius, 0.0],
+              outputs=[ends, applied, refresh, held])
+    got = ends.numpy().astype(np.float64)
+    error = np.linalg.norm(got - want, axis=1).max()
+    assert error < 1.0e-6 and outside(got).max() < 1.0e-7, (error, outside(got).max())
+    assert int(refresh.numpy()[0]) == 1 and int(held.numpy()[0]) == 0
+
+    still = np.linalg.norm(way, axis=1) == 0.0
+    ball, ball_applied = wp.zeros(n, dtype=wp.vec3), wp.zeros(n, dtype=wp.vec3)
+    wp.launch(dat.apply_truncation, n, inputs=[x, d, ones, zero, radius], outputs=[ball, ball_applied, refresh])
+    gap = np.linalg.norm(ball.numpy()[still].astype(np.float64) - got[still], axis=1).max()
+    assert gap < 1.0e-6, gap
+
+    refresh.zero_()
+    longest = float(np.linalg.norm(step, axis=1).max())
+    for limit, told in ((2.0 * longest, 0), (longest, 1), (0.0, 0)):
+        held.zero_()
+        wp.launch(dat.apply_truncation_along, n, inputs=[x, d, ones, x, zero, 1.0e3, limit],
+                  outputs=[ends, applied, refresh, held])
+        assert int(held.numpy()[0]) == told and int(refresh.numpy()[0]) == 0, (limit, told)
+    _note(f"{n} steps end within {error:.1e} m of the bisection, {gap:.1e} m of the plain ball's without a way")
+
+
 def test_continuous_check_itself():
     """The float64 continuous check used by the safety test: it sees contacts that both end states hide, and
     measures near misses exactly."""
@@ -2569,6 +2621,62 @@ def test_close_pass_strides():
     _note(f"{checked} close pairs over 16 threads, all cut")
 
 
+def test_float32_pass_strides():
+    """The float32 passes of the truncation (``dat.truncate_vt``, ``dat.truncate_ee``) loop over the pairs below the
+    count with `broadphase.pair_threads` threads: the fractions are those of one thread per entry, also with fewer
+    threads than pairs (``PAIR_THREADS_PER_SM`` lowered to 1) and with a list three times longer than its pairs."""
+    from nedo_warp import broadphase
+    rng = np.random.default_rng(11)
+    positions, faces = stacked_sheets(rng, count=3, size=8, gap=0.0015)
+    model = ClothModel(positions, faces)
+    vt_v, vt_f, ee_a, ee_b = all_pairs(model.faces, model.edges, model.vertex_count)
+    disp = rng.normal(0.0, 0.002, positions.shape).astype(np.float32)
+    origin, displacement = vec3_array(positions), vec3_array(disp)
+    counts = (len(vt_v), len(ee_a))
+
+    def one_thread_per_entry():
+        fractions = wp.ones(model.vertex_count, dtype=wp.float32)
+        pairs = pairs_on_device(vt_v, vt_f, ee_a, ee_b)
+        for kernel, close_kernel, primitives, first, second, size in (
+                (dat.truncate_vt, dat.truncate_vt_close, model.faces_wp, pairs.vt_vertex, pairs.vt_face, counts[0]),
+                (dat.truncate_ee, dat.truncate_ee_close, model.edges_wp, pairs.ee_first, pairs.ee_second, counts[1])):
+            close = dat.close_list(size)
+            wp.launch(kernel, size, inputs=[origin, displacement, primitives, first, second, pairs.pair_counts,
+                                            GAMMA, size], outputs=[fractions, close])
+            threads = dat._close_threads(size, first, close)
+            wp.launch(close_kernel, threads, inputs=[origin, displacement, primitives, first, second, GAMMA, close,
+                                                     threads], outputs=[fractions])
+        return fractions.numpy()
+
+    def launched(capacity_scale):
+        fractions = wp.ones(model.vertex_count, dtype=wp.float32)
+        capacity = (capacity_scale * counts[0], capacity_scale * counts[1])
+        pairs = pairs_on_device(vt_v, vt_f, ee_a, ee_b, counts=counts, capacity=capacity)
+        launch_pairs("vt", capacity[0], origin, displacement, model.faces_wp, pairs.vt_vertex, pairs.vt_face,
+                     pairs.pair_counts, fractions)
+        launch_pairs("ee", capacity[1], origin, displacement, model.edges_wp, pairs.ee_first, pairs.ee_second,
+                     pairs.pair_counts, fractions)
+        return fractions.numpy()
+
+    reference = one_thread_per_entry()
+    assert (reference < 1.0).any(), "the steps should be truncated"
+    saved = broadphase.PAIR_THREADS_PER_SM
+    try:
+        results = {"default": launched(1), "longer list": launched(3)}
+        broadphase.PAIR_THREADS_PER_SM = 1
+        few = broadphase.pair_threads(counts[1], wp.get_device())
+        results["fewer threads"] = launched(1)
+        results["fewer threads, longer list"] = launched(3)
+    finally:
+        broadphase.PAIR_THREADS_PER_SM = saved
+    assert few < counts[1], f"{few} threads for {counts[1]} pairs: the loop is not tried"
+    for name, fractions in results.items():
+        assert np.array_equal(fractions, reference), (
+            f"{name}: {(fractions != reference).sum()} fractions differ from one thread per entry")
+    _note(f"{counts[0]} VT and {counts[1]} EE pairs, {(reference < 1.0).sum()} of {model.vertex_count} vertices "
+          f"truncated; {few} threads at the fewest")
+
+
 # ==============================================================================================================
 # The slide (dat.launch_slide): a step keeps its part along the division planes
 # ==============================================================================================================
@@ -2902,6 +3010,7 @@ TESTS = [
     test_non_finite_proposals,
     test_pair_counts_bounds,
     test_ball_bound,
+    test_room_along_a_way,
     test_continuous_check_itself,
     test_safety_random_steps,
     test_safety_isolated_pairs,
@@ -2913,6 +3022,7 @@ TESTS = [
     test_safety_degenerate_and_far,
     test_graph_capture,
     test_close_pass_strides,
+    test_float32_pass_strides,
     test_close_list_is_not_made_in_a_capture,
     test_capture_replays_other_data,
     test_extreme_displacements,

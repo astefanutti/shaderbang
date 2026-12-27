@@ -104,9 +104,9 @@ Trackpad Controls
 Settings
 --------
 --help lists the display options and the environment variables below; --resolution N sets the cells along a side
-of the 6 m cloth (default: 200). The first run compiles the solver's Warp kernels before the first frame (10 to
-11 s with the network's native kernels, 86 to 133 s with its tile kernels: 3 runs of each with empty kernel
-caches on an RTX 5090); later runs load them from Warp's kernel cache.
+of the 6 m cloth (default: 200). The first run compiles the solver's Warp kernels before the first frame (14 s
+with the network's native kernels: 2 runs with empty kernel caches on an RTX 5090);
+later runs load them from Warp's kernel cache.
 The solver reads these environment variables:
 
     NEDO_STEPS        time steps per frame (default: 5, of 1/150 s at 30 frames a second)
@@ -136,33 +136,27 @@ The solver reads these environment variables:
                       rest layout, the less the farther; 1 (the default otherwise): the patch alone. A pull away
                       from a locked patch stays its patch's own.
                       With tearing, two fingers pulled apart tear the sheet between them: at a border from the edge
-                      between them inward, in the middle across the pull between their patches (3 runs each: 30 cm
-                      apart at the far border, pulled 2 cm a frame each, the tear starts when they are 1.5 m apart;
-                      60 cm apart in the middle, 3 cm a frame each, at 3.3 m; each finger pulled 2.7 m instead of
-                      1.8, the tear ran round the ring of one finger and took it out, 158 to 223 vertices, in 3 runs
-                      of 8)
+                      between them inward, in the middle across the pull between their patches (headless, pulled
+                      3 cm a frame each: 30 cm apart at the far border, the tear starts when they are 1.5 m apart, 6
+                      runs; 60 cm apart in the middle, at 3.4 m, 7 runs; both patches kept in all)
     NEDO_DAMPING      off, minimal, low, medium or high: the cloth presets of the NeDO web demo (default: low)
     NEDO_SPHERE_FLAT  1 (default): the sphere goes down to the ground and flattens there, its face gripping
                       the cloth under it; 0: it stops 2 cm above the ground, as before
     NEDO_SPHERE_ROOM  what the sphere does at cloth that did not get out of its way (default: slide):
                       slide, it goes along it or over it; 1, it stands still; 0, it goes through it, and
                       NEDO_SPHERE_THICK and NEDO_TEAR are on unless they are given: the sphere goes where the
-                      hand sends it, at the ground too; cloth stretched round it tears, cloth pressed into it
-                      stays inside. With slide, headless at 200 cells on an RTX 5090, the sphere pressed onto
-                      the cloth on the ground and moved there stays 0.15 to 1.1 m above where it is sent (5
-                      runs), and grown out of cloth wound round it two and a half turns 0.4 to 0.5 m (3 runs);
-                      with 0 that growth to 1.25 m takes 9 to 11.5 s on the clock (3.1 to 3.5 s with slide; 3
-                      runs of each) and leaves cloth inside the sphere, and random play with ground gestures has
-                      1 to 572 frames of 1500 past 1/30 s (1 to 39 with slide; 14 sessions of each) and cut
-                      cloth in 5 of the 14, 1 to 10 edges each, every time with the flat sphere grown (0.88 to
-                      1.25 m) on cloth at the ground: which is why 0 is not the default
+                      hand sends it, at the ground too; its round surface carries the cloth in front of it out
+                      of its way, layer after layer (SolverConfig.stack in nedo_warp/solver.py), and cloth
+                      stretched round it tears. Headless at 200 cells on an RTX 5090: with the cloth wound
+                      round it 2 or 2.5 turns it grew to 1.25 m in 1.8 to 2.7 s on the clock and tore nothing
+                      (8 runs; 1.5 to 1.7 s with the slide, 8 runs); 3.5 turns took 4.2 to 4.4 s and 5 turns 3.6 to
+                      4.5 s, and tore the cloth (NEDO_TEAR). At the ground, pressed, dragged, grown and
+                      shrunk at 0.25, 0.5 and 1.25 m, it was where the hand sent it at every hold (1 run at each)
     NEDO_SPHERE_THICK 1 (the default with NEDO_SPHERE_ROOM=0): the flat face rests on the cloth under it,
                       one contact radius for each layer of the thickest pile there, and an edge that runs into
                       the sphere through the face is pushed out round its rim, by at most one ball radius of the
-                      solver (nedo_warp/solver.py) a time step: some stay through (with NEDO_SPHERE_ROOM=0,
-                      headless at 200 cells, the sphere of 0.25, 0.5 or 1.25 m pressed, moved, grown and shrunk
-                      at the ground: 27 to 253 at once at the most in each of 9 runs, 2 to 3 times fewer than
-                      with 0 and NEDO_TEAR=0); 0 (the default otherwise): the face stays 2 mm above the ground
+                      solver (nedo_warp/solver.py) a time step: some stay through;
+                      0 (the default otherwise): the face stays 2 mm above the ground
     NEDO_WEIGHTS      weight file (NEDW) of the network (default: the converted release checkpoint in
                       nedo_warp/weights)
     NEDO_NETWORK      native or tiles: the network's kernels on CUDA (default: native on a GPU of compute
@@ -176,22 +170,25 @@ The solver reads these environment variables:
                       inside the sphere for seconds. At NEDO_ITERATIONS=5 NEDO_NETWORK=tiles the slide costs 0.2 to
                       0.5 ms a frame at rest, 2 to 4 ms while a sphere of 0.5 m turns at the ground and 3 to 17 ms
                       while one of 1.25 m does (one frame in ten then takes about 65 ms, against 30 to 37), and about
-                      100 MB of GPU memory
+                      460 MB of GPU memory at 200 cells (its lists are as long as the pair lists)
     NEDO_TEAR         1 (the default with NEDO_SPHERE_ROOM=0): the cloth tears. Once a frame, every edge whose
                       stretch across it passes tearStretch is cut (the stretch of its two triangles in the
-                      direction that pulls them apart, the smaller of the two), and the cloth goes on as the
-                      mesh that the cuts leave (nedo_warp/tear.py; R gives the whole cloth back). 0 (the default
-                      otherwise): it does not tear. Headless at 200 cells on an RTX 5090 the search adds about 0.1 ms
-                      a frame, but a frame that cuts takes 0.4 to 0.6 s (the median of each run; up to 1 s: the
-                      cut and the lips on the host, a new model and solver, then the solver's graphs captured
-                      again at the next frame), and a sphere grown out of a sheet twisted two and a half turns
-                      took 16 to 55 of them to tear it (3 runs). Where cuts meet, pieces of one triangle or a
-                      few come free (3 to 16 single triangles in each of those runs). Vertices whose lips cannot
-                      start apart are held and tried again at every frame (up to 11 at once in those runs, up
-                      to 14 in 3 runs of a slower twist the other way, and up to 21 in 3 runs of it at six
-                      turns; a try that opens none took 68 ms of the host's time, one that opens them costs
-                      what a cut costs). With NEDO_PULL_HELD=1 two fingers cannot tear the sheet: their pull is a
-                      bounded spring, and the patches slip first
+                      direction that pulls them apart, the smaller of the two), unless its middle lies deeper
+                      than the contact radius (2 mm) in the sphere or the ground, or under the sphere's flat face,
+                      and the cloth goes on as the mesh that the cuts leave (nedo_warp/tear.py; R gives the whole
+                      cloth back). 0 (the default otherwise): it does not tear. Headless at 200 cells,
+                      the sphere grown to 1.25 m in cloth wound round it: no edge was cut at 2 turns (9 runs), at 2.5
+                      turns none in 10 runs of 11 and 107 in the other, at 3.5 turns 51 to 429 (7 runs) and at 5
+                      turns 65 to 532 (4 runs; with NEDO_SPHERE_ROOM=0 and without).
+                      At most 32 vertices are doubled a frame, the most stretched first; the others wait,
+                      held, and so do vertices whose lips cannot start apart. No edge is cut at a triangle of a
+                      held vertex until it is doubled, and one whose lips stayed shut is tried again when a new cut
+                      meets it or the cloth round it moves. With NEDO_PULL_HELD=1 two fingers
+                      cannot tear the sheet: their pull is a bounded spring, and the patches slip first
+    NEDO_TEAR_ROOM    with NEDO_TEAR=1, rows kept for that many more vertices and edges than the cloth has
+                      (default: 512; 0, none): a cut is written into the running solver, which keeps its pair
+                      lists and its captured graph, instead of making it anew (past that room it is made anew,
+                      with room again: two slow frames)
     NEDO_SPHERE_MASS  the sphere's mass [kg] at 0.5 m, as the cube of its radius (default: 0, none). With one, the
                       sphere that no hand holds keeps the motion and the spin that its last held frames gave it; the
                       cloth it touches slows it by the momentum it gives that cloth (the cloth's own budget over
@@ -284,7 +281,7 @@ from OpenGL.GLU import *
 # The NeDO solver, the package nedo_warp next to this file.
 from nedo_warp import AIR_DRAG
 from nedo_warp import energy as colliders
-from nedo_warp import tear
+from nedo_warp import pieces, tear
 from nedo_warp.driver import ClothDriver
 from nedo_warp.model import Material
 
@@ -454,15 +451,15 @@ sphereCut = 0.002
 # The flat face rests on the cloth under it (Cloth._face_height: one contact radius for each layer of the thickest
 # pile under it), and the end under the face of an edge of the cloth that enters the solid through the face is pushed
 # out round the rim, by at most one ball radius (SolverConfig.ball_radius) a time step (SolverConfig.face_edges). Some
-# edges stay through: headless at 200 cells with NEDO_SPHERE_ROOM=0, the sphere of 0.25, 0.5 or 1.25 m pressed, moved,
-# grown and shrunk at the ground, 27 to 253 at once at the most in each of 9 runs, 2 to 3 times fewer than with the
-# face at 2 mm and no push (NEDO_SPHERE_THICK=0 NEDO_TEAR=0; measured). Without the first, layers under the face are
-# pressed into the 2 mm of one; without the second, the rim of a face that widens goes between the two ends of an
-# edge, and the edge runs through the sphere.
+# edges stay through. Without the first, layers under the face are pressed into the 2 mm of one; without the second,
+# the rim of a face that widens goes between the two ends of an edge, and the edge runs through the sphere.
 nedoSphereThick = os.environ.get("NEDO_SPHERE_THICK") or ("1" if nedoSphereRoom == "0" else "0")
 if nedoSphereThick not in ("0", "1"):
     raise ValueError(f"NEDO_SPHERE_THICK={nedoSphereThick}: choose 0 or 1")
 sphereThick = sphereFlat and nedoSphereThick == "1"
+# With NEDO_SPHERE_ROOM=0 the sphere's surface carries the cloth in front of it, layer after layer, out of its way
+# (SolverConfig.stack).
+sphereStack = nedoSphereRoom == "0"
 sphereLow = 2.0 * sphereCut
 sphereFaceFriction = 2.0
 # Left alone, cloth that has lain still on the ground for a second or more does not rise under a grab. The
@@ -491,16 +488,23 @@ if nedoSlide not in ("0", "1"):
 # tearStretch is cut (nedo_warp/tear.py: the stretch of its two triangles in the direction that pulls them apart, the
 # smaller of the two), and the cloth goes on as the mesh that the cuts leave (Cloth._tear). tearStretch is a number
 # fitted to runs, not the strength of a real cloth (this membrane carries about mu times its stretch, far past where a
-# fabric fails). Headless at 200 cells with NEDO_SPHERE_ROOM=0, random play with ground gestures (14 sessions of 1500
-# frames) stretched edges across up to 8.3 in the frames measured (every tenth), and 5 of the 14 sessions cut 1 to 10
-# edges each, every time with the flat sphere grown (0.88 to 1.25 m) on cloth at the ground; two fingers pulling the
-# sheet apart reached 3.25 through their fingertips' patches alone (NEDO_PULL_HELD=1), while without tearing the cloth
-# wound round the sphere in two and a half turns reached 14 to 19 as it grew (3 runs). At 6 the knots tear, and so does
-# the play at the ground in 5 sessions of 14: 6 does not separate the two.
+# fabric fails). Cloth held more than the contact radius inside the sphere or the ground, or under the sphere's flat
+# face, is not tested (tear.held_inside). Two fingers pulling the sheet apart through
+# their fingertips' patches alone (NEDO_PULL_HELD=1) stop short of it; the cloth wound round the sphere in two and a
+# half turns passed it in 1 of 11 runs as the sphere grew (headless at 200 cells).
 nedoTear = os.environ.get("NEDO_TEAR") or ("1" if nedoSphereRoom == "0" else "0")
 if nedoTear not in ("0", "1"):
     raise ValueError(f"NEDO_TEAR={nedoTear}: choose 0 or 1")
 tearStretch = 6.0
+# Room for the cuts (NEDO_TEAR_ROOM): the solver's arrays keep rows for that many more vertices and edges than the
+# whole cloth, and a cut is written into them in place (nedo_warp/room.py): the solver, its pair lists and its
+# captured graphs go on, and the frame that cuts costs the host's cut and the rows it writes. Past that room the
+# solver is made anew from the mesh, with room again. The rows are there from the start, so that the first cut costs
+# no more than the others; most kernels run over them too: a frame at rest took 9.9 to 10.4 ms with NEDO_TEAR=1 and
+# 9.5 to 9.6 without (medians of 3 runs each, 200 cells).
+nedoTearRoom = os.environ.get("NEDO_TEAR_ROOM") or "512"
+if not nedoTearRoom.isdigit():
+    raise ValueError(f"NEDO_TEAR_ROOM={nedoTearRoom}: give a count of rows (0: none)")
 # A pull that the cloth holds the other way (another pointer pulling away from it, or the sphere pressing the cloth
 # to the ground, behind it) also pulls the cloth around its patch, out to NEDO_PULL_HELD times
 # fingerRadius from the pressed vertex, each vertex the less the farther it is (Cloth._held_pulls). Through a
@@ -630,7 +634,7 @@ class Cloth(Input):
       starts from the gap that the cloth had from it, and a vertex still inside it gets more hops
       (nedo_warp/solver.py). Cloth folded onto itself in front of it, as when it comes down onto the cloth
       hanging under it, gets away more slowly: the sphere slows down, with cloth in it by up to that frame's
-      move (89 mm at 200 cells), and the extra hops take a fifth to a quarter more pair searches in those frames.
+      move (89 mm at 200 cells).
       Cloth that does not get away at all (a heap in front of the sphere, at any height) takes off the
       sphere's move the part that runs at it (`_sphere_slide`): the sphere goes along that cloth or over it,
       turned aside or lifted, and stays where that took it (it has no weight). Cloth caught between the sphere
@@ -692,6 +696,7 @@ class Cloth(Input):
         self.triIds_gl_buffer = GLuint()
         self._pos_gl = None  # CUDA's view of the GL buffers, made by init() (none without OpenGL)
         self._normals_gl = None
+        self._gl_rows = 0  # the vertex rows of the GL buffers' storage
         # Click-time picking scratch (brute-force ray cast).
         self._pickDist = wp.zeros(1, dtype=float)
         self._pickFace = wp.zeros(1, dtype=wp.int32)
@@ -720,13 +725,15 @@ class Cloth(Input):
             gravity=gravity, initialization=nedoStart, dat_gamma=gamma,
             query_radius=query_radius, contact_radius=self.contactRadius, cloth_friction=0.4, network=nedoNetwork,
             dat_slide=nedoSlide == "1", face_edges=sphereThick,
+            stack=sphereStack, room=int(nedoTearRoom) if nedoTear == "1" else 0,
+            search_again=nedoTear == "1",  # cloth that can tear is not left stretched by vertices that wait
             **dict(zip(("damping_rate", "smoothing_rate", "sleep_speed", "sleep_rate"),
                        nedoDampingPresets[nedoDamping])))
         # How fast the sphere may move and grow. A time step moves cloth out of its way in at most
-        # `predictor_passes` hops of one ball radius, each with a search for pairs. One hop goes to the growth;
+        # `predictor_passes` hops of one ball radius. One hop goes to the growth;
         # of the others, cloth pushed into other cloth covers about a third without lagging more than a
         # centimetre or two inside the sphere (measured at 200 cells and 5 iterations a time step: with all of them,
-        # 8 to 34 cm inside and frames of up to 190 ms; with a third, 12 to 15 mm and 40 ms). A third it is, 2.7 m/s
+        # 8 to 34 cm inside; with a third, 12 to 15 mm). A third it is, 2.7 m/s
         # at 30 frames a second, and never more than 0.5 m a frame (for NEDO_STEPS far above the default); the
         # rest of a faster gesture waits for the next frames. Cloth that gets away more slowly still, in front of
         # a large sphere or in a heap, is handled frame by frame by `_sphere_room` and `_sphere_slide`
@@ -735,8 +742,9 @@ class Cloth(Input):
         config = self.driver.config
         sphereGrowLimit = nedoSteps * config.ball_radius
         sphereMoveLimit = min(0.5, (config.predictor_passes - 1) * sphereGrowLimit / 3.0)
-        # The solver's arrays are the cloth's: picking, normals and drawing read them.
-        self.pos = self.driver.positions
+        # The solver's arrays are the cloth's: picking, normals and drawing read them (the mesh's rows: with room for
+        # the cuts, the solver has more).
+        self.pos = self.driver.positions[:self.numParticles]
         self._mesh = None
         if nedoTear == "1":
             self.tearing = tear.Tearing(self.restPos.numpy(), self.hostTriIds, tearStretch)
@@ -754,23 +762,30 @@ class Cloth(Input):
             self._attach()
 
     def _fill_gl_buffers(self):
-        """The GL buffers' storage, for the mesh as it is (at the start, and when a tear or a reset changes it)."""
-        self._pos_gl = self._normals_gl = None  # CUDA lets go of the buffers before their storage changes
-        host_pos = self.hostPos.numpy()
-        glBindBuffer(GL_ARRAY_BUFFER, self.pos_gl_buffer)
-        glBufferData(GL_ARRAY_BUFFER, host_pos.nbytes, host_pos, GL_DYNAMIC_DRAW)
-        glBindBuffer(GL_ARRAY_BUFFER, 0)
-        self._pos_gl = wp.RegisteredGLBuffer(int(self.pos_gl_buffer.value),
-                                             flags=wp.RegisteredGLBuffer.WRITE_DISCARD,
-                                             fallback_to_copy=False)
-
-        normals = np.zeros((self.numParticles, 3), dtype=np.float32)
-        glBindBuffer(GL_ARRAY_BUFFER, self.normals_gl_buffer)
-        glBufferData(GL_ARRAY_BUFFER, normals.nbytes, normals, GL_DYNAMIC_DRAW)
-        glBindBuffer(GL_ARRAY_BUFFER, 0)
-        self._normals_gl = wp.RegisteredGLBuffer(int(self.normals_gl_buffer.value),
+        """The GL buffers' storage, for the mesh as it is (at the start, and when a tear or a reset changes it). The
+        vertex buffers have a row for each of the solver's rows, its spare ones too (NEDO_TEAR_ROOM): while cuts are
+        written into the solver where it is, they keep their storage and CUDA its view of them, and only the
+        triangles are written again."""
+        rows = max(len(self.driver.positions) if self.driver is not None else 0, self.numParticles)
+        if self._pos_gl is None or self._gl_rows != rows:
+            self._pos_gl = self._normals_gl = None  # CUDA lets go of the buffers before their storage changes
+            host_pos = np.zeros((rows, 3), dtype=np.float32)
+            host_pos[:self.numParticles] = self.hostPos.numpy()
+            glBindBuffer(GL_ARRAY_BUFFER, self.pos_gl_buffer)
+            glBufferData(GL_ARRAY_BUFFER, host_pos.nbytes, host_pos, GL_DYNAMIC_DRAW)
+            glBindBuffer(GL_ARRAY_BUFFER, 0)
+            self._pos_gl = wp.RegisteredGLBuffer(int(self.pos_gl_buffer.value),
                                                  flags=wp.RegisteredGLBuffer.WRITE_DISCARD,
                                                  fallback_to_copy=False)
+
+            normals = np.zeros((rows, 3), dtype=np.float32)
+            glBindBuffer(GL_ARRAY_BUFFER, self.normals_gl_buffer)
+            glBufferData(GL_ARRAY_BUFFER, normals.nbytes, normals, GL_DYNAMIC_DRAW)
+            glBindBuffer(GL_ARRAY_BUFFER, 0)
+            self._normals_gl = wp.RegisteredGLBuffer(int(self.normals_gl_buffer.value),
+                                                     flags=wp.RegisteredGLBuffer.WRITE_DISCARD,
+                                                     fallback_to_copy=False)
+            self._gl_rows = rows
 
         # The index buffer changes only with the mesh: plain static GL upload, no interop.
         tri_ids = self.hostTriIds
@@ -784,7 +799,8 @@ class Cloth(Input):
         docstring), and inside the first frame it held the screen on a buffer that was never drawn."""
         if self.driver is None:
             self._attach()
-        self.driver.load_kernels(Cloth.add_normals.module, *([tear.stretch_across.module] if self.tearing else []),
+        self.driver.load_kernels(Cloth.add_normals.module,
+                                 *([tear.stretch_across.module, pieces.Pieces.module] if self.tearing else []),
                                  *([Cloth.weigh_cloth.module] if nedoSphereMass > 0.0 else []))
 
     def init_headless(self):
@@ -817,6 +833,7 @@ class Cloth(Input):
         wp.copy(self.hostPos, self.restPos)
         wp.synchronize_device(self.pos.device)  # hostPos is read on the host by the next frame
         self.driver.reset()
+        self.driver.capture = True
 
     def drag_anchor(self, screen_x, screen_y) -> Optional[Particle]:
         origin, direction = ray_from_screen(screen_x, screen_y)
@@ -1138,7 +1155,8 @@ class Cloth(Input):
             print("cloth: more cloth pairs than the solver can list; the cloth stands still until it is reset")
         self._stalled = driver.stalled
         if self.tearing is not None:
-            self.tearing.launch(self.pos)
+            # where the frame ends: cloth that the sphere or the ground holds inside is not tested
+            self.tearing.launch(self.pos, driver.solver.colliders[count - 1])
         # hostPos is pinned: the copy back is asynchronous and host readers do not wait for it.
         wp.synchronize_stream()
         if self.tearing is not None:
@@ -1146,21 +1164,25 @@ class Cloth(Input):
 
     def _tear(self):
         """Cut the edges that the frame stretched past tearStretch across them (nedo_warp/tear.py), and go on with
-        the mesh that this leaves when a vertex was doubled."""
-        edges, _ = self.tearing.found()
-        if not len(edges) and not self.tearing.held:
-            return
-        torn = self.tearing.cut(edges, self.hostPos.numpy())
+        the mesh that this leaves when a vertex was doubled. A cut written in place keeps the captured graph, and a
+        solver made anew with room keeps the next one. Without room (NEDO_TEAR_ROOM=0) every cut makes the solver
+        anew, and the frames after it run without a graph until one passes without another cut (a graph captured in
+        a frame that cuts would serve that frame alone)."""
+        edges, stretch = self.tearing.found()
+        torn = self.tearing.cut(edges, self.hostPos.numpy(), stretch) if len(edges) or self.tearing.held else None
         if torn is None:
-            return  # the cuts wait for others to meet them, or for their lips to start apart
+            # the cuts wait for others to meet them, or for their lips to start apart
+            self.driver.capture = True
+            return
         origin, positions = torn
-        self._remesh(self.tearing.faces, origin, positions)
+        self.driver.capture = self._remesh(self.tearing.faces, origin, positions) or self.driver.room > 0
 
     def _remesh(self, faces, origin, positions):
         """Go on with another mesh: vertex i of the new one is vertex origin[i] of the old one or a copy of it, at
         ``positions``. A copy is free (a locked anchor holds the vertex it is a copy of); each pointer keeps the
         part of its patch that is still joined to the vertex it pressed, and the rest of the patch is free. An
-        anchor on a copy that a reset takes away is dropped, and its patch is free."""
+        anchor on a copy that a reset takes away is dropped, and its patch is free. Returns True when the solver
+        took the new mesh in place (ClothDriver.remesh), False when it was made anew."""
         count = len(origin)
         inverse_mass = self.hostInvMass.numpy()[origin]
         inverse_mass[self.numParticles:] = 1.0
@@ -1173,8 +1195,8 @@ class Cloth(Input):
         self.triIds = wp.array(self.hostTriIds, dtype=wp.int32)
         self.normals = wp.zeros(count, dtype=wp.vec3)
         self._mesh = None
-        self.driver.remesh(self.hostTriIds, origin, positions=positions)
-        self.pos = self.driver.positions
+        in_place = self.driver.remesh(self.hostTriIds, origin, positions=positions)
+        self.pos = self.driver.positions[:count]
         self.meshChanges += 1
         self.lastOrigin = origin
         free = self.hostInvMass.numpy()  # a vertex that leaves a locked patch is free, as a copy is
@@ -1194,6 +1216,7 @@ class Cloth(Input):
             self._fill_gl_buffers()
             self.update_mesh()
             self._upload_gl()
+        return in_place
 
     def _joined(self, vertex, among):
         """The vertices of the mask ``among`` that edges of the mesh between vertices of ``among`` join to

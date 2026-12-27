@@ -620,6 +620,76 @@ def scale_tail(parts: wp.array2d[float], count: float, s1: wp.array2d[float], bs
 
 
 @wp.kernel(enable_backward=False)
+def pool_sum_counted(normed: wp.array2d[f16], count: wp.array[wp.int32], parts: wp.array2d[float]):
+    """`pool_sum` of a network with spare rows: the mesh's vertex count read on the device (`recut` changes it)."""
+    p, c = wp.tid()
+    start = p * PART
+    stop = wp.min(start + PART, count[0])
+    whole = start + (stop - start) // 16 * 16
+    s = float(0.0)
+    for i in range(start, whole, 16):
+        for k in range(16):  # unrolled: the loads go ahead of the sums, which keep their order
+            s += float(normed[i + k, c])
+    for i in range(whole, stop):
+        s += float(normed[i, c])
+    parts[p, c] = s
+
+
+
+@wp.kernel(enable_backward=False)
+def scale_hidden_counted(pooled: wp.array[float], count: wp.array[wp.int32], s1: wp.array2d[float],
+                         bs1: wp.array[float], hidden: wp.array[float]):
+    """`scale_hidden` with the mesh's vertex count read on the device."""
+    j = wp.tid()
+    y = bs1[j]
+    for c in range(WIDTH):
+        y += s1[j, c] * pooled[c] / float(count[0])
+    hidden[j] = y / (1.0 + wp.exp(-y))
+
+
+
+@wp.kernel(enable_backward=False)
+def scale_tail_counted(parts: wp.array2d[float], count: wp.array[wp.int32], s1: wp.array2d[float],
+                       bs1: wp.array[float], s2: wp.array2d[float], bs2: wp.array[float], log_scale: wp.array[float],
+                       pooled: wp.array[float], hidden: wp.array[float], new_log_scale: wp.array[float]):
+    """`scale_tail` with the mesh's vertex count read on the device, where it is used."""
+    _block, t = wp.tid()
+    s = float(0.0)
+    if t < WIDTH:
+        rows = parts.shape[0]
+        whole = rows // 16 * 16
+        for p in range(0, whole, 16):
+            for k in range(16):  # unrolled: the loads go ahead of the sums, which keep their order
+                s += parts[p + k, t]
+        for p in range(whole, rows):
+            s += parts[p, t]
+        pooled[t] = s
+    shared_pooled = wp.tile_empty(shape=(PART,), dtype=float, storage="shared")
+    wp.tile_assign(shared_pooled, wp.tile(s))
+    terms = wp.tile_empty(shape=(WIDTH, TERM_ROW), dtype=float, storage="shared")
+    wp.tile_assign(terms, wp.tile_map(scale_term, wp.tile_load(s1, shape=(WIDTH, WIDTH), storage="register"),
+                                      wp.tile_broadcast(wp.tile_view(shared_pooled, offset=(0,), shape=(WIDTH,)),
+                                                        shape=(WIDTH, WIDTH)),
+                                      wp.tile_full(shape=(WIDTH, WIDTH), value=float(count[0]), dtype=float)))
+    y = float(0.0)
+    if t < WIDTH:
+        y = bs1[t]
+        for c0 in range(0, WIDTH, 16):
+            for c in range(16):
+                y += terms[t, c0 + c]
+        y = y / (1.0 + wp.exp(-y))
+        hidden[t] = y
+    shared_hidden = wp.tile_empty(shape=(PART,), dtype=float, storage="shared")
+    wp.tile_assign(shared_hidden, wp.tile(y))
+    if t < new_log_scale.shape[0]:
+        z = bs2[t]
+        for j0 in range(0, WIDTH, 16):
+            for j in range(16):
+                z += s2[t, j0 + j] * shared_hidden[j0 + j]
+        new_log_scale[t] = wp.clamp(log_scale[t] + 2.0 * wp.tanh(0.5 * z) - 1.0, MIN_LOG_SCALE, MAX_LOG_SCALE)
+
+
+@wp.kernel(enable_backward=False)
 def make_update(direction: wp.array2d[f16], free: wp.array[wp.int32], new_log_scale: wp.array[float],
                 update: wp.array[wp.vec3]):
     i = wp.tid()
@@ -643,7 +713,7 @@ class NedoNetwork:
     """
 
     def __init__(self, weights: dict, edges: np.ndarray, vertex_count: int, *, tile: int = 64,
-                 block_dim: int = 256, device=None):
+                 block_dim: int = 256, mesh_count: int | None = None, slots: int = 0, device=None):
         self.device = d = wp.get_device(device)
         self.vertex_count = n = int(vertex_count)
         self.cpu = d.is_cpu
@@ -720,19 +790,17 @@ class NedoNetwork:
         self.zeros = wp.zeros(WIDTH, dtype=float, device=d)
 
         # Neighbour table: both directions of every edge and the vertex itself. Unused slots hold the index
-        # `padded`, an extra row of the normalised hidden state that stays zero.
-        edges = np.asarray(edges, dtype=np.int64)
-        source = np.concatenate((edges[:, 0], edges[:, 1], np.arange(n)))
-        target = np.concatenate((edges[:, 1], edges[:, 0], np.arange(n)))
-        order = np.argsort(target, kind="stable")
-        source, target = source[order], target[order]
-        degree = np.bincount(target, minlength=n)
-        start = np.concatenate(([0], np.cumsum(degree)))[:-1]
-        table = np.full((padded, int(degree.max())), padded, dtype=np.int32)
-        table[target, np.arange(len(target)) - start[target]] = source
-        inverse = np.ones(padded, dtype=np.float32)
-        inverse[:n] = 1.0 / degree
-        self.neighbours = wp.array(table, dtype=wp.int32, device=d)
+        # `padded`, an extra row of the normalised hidden state that stays zero. The mesh's vertices are the first
+        # `mesh_count` rows (default: all of them); the others are spare rows, outside the pool and with no
+        # neighbours. The table has at least `slots` slots (see `recut`).
+        self.spare = mesh_count is not None
+        self.mesh_count = n if mesh_count is None else int(mesh_count)
+        table, inverse, degree = self._table(edges, self.mesh_count)
+        self.degree = max(degree, int(slots))
+        self._table_host = np.full((padded, self.degree), padded, dtype=np.int32)
+        self._table_host[:, :degree] = table
+        self._inverse_host = inverse
+        self.neighbours = wp.array(self._table_host, dtype=wp.int32, device=d)
         self.inverse_degree = wp.array(inverse, dtype=float, device=d)
 
         def hidden(cols, rows=padded):
@@ -768,6 +836,71 @@ class NedoNetwork:
         self._encode, self._project, self._expand, self._direct = kernels
         self.kernels = kernels
         """The matrix-product kernels, each in a module of its own (`ClothDriver.load_kernels` loads them)."""
+        self.count = wp.array([self.mesh_count], dtype=wp.int32, device=d) if self.spare else None
+        """With spare rows (``mesh_count`` given), the number of the mesh's vertices, read on the device by the
+        pooling kernels (`pool_sum_counted`, `scale_hidden_counted`, `scale_tail_counted`); without them, None: the
+        kernels are given ``vertex_count`` at the launch."""
+
+    def _table(self, edges, mesh_count):
+        """The neighbour table [padded, slots] of the mesh's vertices, the inverses of their degrees, and the largest
+        degree."""
+        n, padded = int(mesh_count), self.padded_count
+        edges = np.asarray(edges, dtype=np.int64)
+        source = np.concatenate((edges[:, 0], edges[:, 1], np.arange(n)))
+        target = np.concatenate((edges[:, 1], edges[:, 0], np.arange(n)))
+        order = np.argsort(target, kind="stable")
+        source, target = source[order], target[order]
+        degree = np.bincount(target, minlength=n)
+        start = np.concatenate(([0], np.cumsum(degree)))[:-1]
+        slots = int(degree.max())
+        table = np.full((padded, slots), padded, dtype=np.int32)
+        table[target, np.arange(len(target)) - start[target]] = source
+        inverse = np.ones(padded, dtype=np.float32)
+        inverse[:n] = 1.0 / degree
+        return table, inverse, slots
+
+    def _write(self, table, inverse, mesh_count):
+        full = np.full((self.padded_count, self.degree), self.padded_count, dtype=np.int32)
+        full[:, :table.shape[1]] = table
+        self._table_host, self._inverse_host = full, inverse
+        self.neighbours.assign(self._table_host)
+        self.inverse_degree.assign(inverse)
+        self.count.fill_(int(mesh_count))
+        self.mesh_count = int(mesh_count)
+
+    def recut(self, edges, mesh_count: int, *, adjacency_offsets=None, adjacency=None, moved=None) -> bool:
+        """Go on with another mesh on the same rows: its ``edges`` and its ``mesh_count`` vertices (at most
+        ``vertex_count``). Every array keeps its place on the device, so that a captured graph goes on. With
+        ``moved`` (the vertices whose neighbours changed, all the new ones among them) and the mesh's sorted
+        ``adjacency`` (CSR, ``adjacency_offsets``), only their slots are written again. Returns False, changing
+        nothing, when a vertex has more neighbours than the table has slots, or when the network was made without
+        spare rows (``mesh_count``)."""
+        if mesh_count > self.vertex_count or not self.spare:
+            return False
+        if moved is None:
+            table, inverse, degree = self._table(edges, mesh_count)
+            if degree > self.degree:
+                return False
+            self._write(table, inverse, mesh_count)
+            return True
+        moved = np.asarray(moved, dtype=np.int64)
+        offsets = np.asarray(adjacency_offsets, dtype=np.int64)
+        start, degree = offsets[moved], offsets[moved + 1] - offsets[moved]
+        if len(moved) and int(degree.max()) + 1 > self.degree:
+            return False
+        # each column: the vertex's neighbours in order, then the vertex, then empty slots
+        columns = np.full((len(moved), self.degree), self.padded_count, dtype=np.int32)
+        row = np.repeat(np.arange(len(moved)), degree)
+        slot = np.arange(int(degree.sum())) - np.repeat(np.cumsum(degree) - degree, degree)
+        columns[row, slot] = np.asarray(adjacency)[np.repeat(start, degree) + slot]
+        columns[np.arange(len(moved)), degree] = moved
+        self._table_host[moved] = columns
+        self._inverse_host[moved] = 1.0 / (degree + 1)
+        self.neighbours.assign(self._table_host)
+        self.inverse_degree.assign(self._inverse_host)
+        self.count.fill_(int(mesh_count))
+        self.mesh_count = int(mesh_count)
+        return True
 
     def forward(self, gradient, last_gradient, last_update, free, log_scale, new_log_scale, update):
         """One evaluation. Every argument is a device array.
@@ -822,18 +955,24 @@ class NedoNetwork:
             wp.launch_tiled(self._expand, dim=[tiles],
                             inputs=[self.x, self.w34, self.b3, self.b4, 4 * WIDTH // CHUNK, self.h1],
                             outputs=[self.normed], block_dim=block, device=d)
-        wp.launch(pool_sum, dim=(self.parts, WIDTH), inputs=[self.normed, n], outputs=[self.pool_parts], device=d)
+        if self.spare:
+            wp.launch(pool_sum_counted, dim=(self.parts, WIDTH), inputs=[self.normed, self.count],
+                      outputs=[self.pool_parts], device=d)
+        else:
+            wp.launch(pool_sum, dim=(self.parts, WIDTH), inputs=[self.normed, n], outputs=[self.pool_parts], device=d)
         if self.cpu:
             wp.launch(pool_total, dim=WIDTH, inputs=[self.pool_parts], outputs=[self.pooled], device=d)
         wp.launch_tiled(self._direct, dim=[tiles], inputs=[self.normed, self.d1, self.bd1, self.d2, self.bd2],
                         outputs=[self.direction], block_dim=block, device=d)
         if self.cpu:
-            wp.launch(scale_hidden, dim=WIDTH, inputs=[self.pooled, float(n), self.s1, self.bs1],
+            wp.launch(scale_hidden_counted if self.spare else scale_hidden, dim=WIDTH,
+                      inputs=[self.pooled, self.count if self.spare else float(n), self.s1, self.bs1],
                       outputs=[self.scale_hidden], device=d)
             wp.launch(scale_control, dim=self.scales, inputs=[self.scale_hidden, self.s2, self.bs2, log_scale],
                       outputs=[new_log_scale], device=d)
         else:
-            wp.launch_tiled(scale_tail, dim=[1], inputs=[self.pool_parts, float(n), self.s1, self.bs1, self.s2,
-                                                         self.bs2, log_scale],
+            wp.launch_tiled(scale_tail_counted if self.spare else scale_tail, dim=[1],
+                            inputs=[self.pool_parts, self.count if self.spare else float(n), self.s1, self.bs1,
+                                    self.s2, self.bs2, log_scale],
                             outputs=[self.pooled, self.scale_hidden, new_log_scale], block_dim=PART, device=d)
         wp.launch(make_update, dim=n, inputs=[self.direction, free, new_log_scale], outputs=[update], device=d)

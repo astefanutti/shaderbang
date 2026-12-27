@@ -81,6 +81,28 @@ def test_same_bits_every_run():
         assert np.array_equal(first[1].view(np.uint32), again[1].view(np.uint32))
 
 
+def test_recut_reads_the_slots_that_the_mesh_fills():
+    """The mean over the neighbours ends at the slots of the vertex of most neighbours (`NativeNetwork.count`): after
+    `recut` to a mesh where one vertex has more neighbours than any had, and back, the bits of a network made anew."""
+    weights, _ = load_nedw(WEIGHTS)
+    edges, gradient, last_gradient, last_update, free, log_scale = _problem(30, 30, 4)
+    n = len(gradient)
+    net = NativeNetwork(weights, edges, n, mesh_count=n, slots=16, device=DEVICE)
+    whole = int(net.count.numpy()[1])
+    centre = n // 2 + 15
+    more = np.setdiff1d([centre - 90, centre - 61, centre + 61, centre + 90], [centre])
+    star = np.concatenate((edges, [(min(centre, k), max(centre, k)) for k in more])).astype(edges.dtype)
+    for mesh, slots in ((star, whole + len(more)), (edges, whole)):
+        ends = np.concatenate((mesh, mesh[:, ::-1]))
+        ends = ends[np.lexsort((ends[:, 1], ends[:, 0]))]
+        offsets = np.concatenate(([0], np.cumsum(np.bincount(ends[:, 0], minlength=n))))
+        assert net.recut(mesh, n, adjacency_offsets=offsets, adjacency=ends[:, 1], moved=np.append(more, centre))
+        assert net.count.numpy().tolist() == [n, slots]
+        inputs = (gradient, last_gradient, last_update, free, log_scale)
+        a, b = _run(net, *inputs), _run(NativeNetwork(weights, mesh, n, device=DEVICE), *inputs)
+        assert np.array_equal(a[0], b[0]) and np.array_equal(a[1], b[1])
+
+
 def test_zero_gradient_is_finite():
     weights, _ = load_nedw(WEIGHTS)
     edges, gradient, last_gradient, last_update, free, log_scale = _problem(16, 16, 5)

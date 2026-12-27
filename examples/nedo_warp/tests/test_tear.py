@@ -15,6 +15,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..",
 import warp as wp  # noqa: E402
 
 from nedo_warp import diagnostics  # noqa: E402
+from nedo_warp import energy  # noqa: E402
 from nedo_warp import tear as T  # noqa: E402
 from nedo_warp.driver import ClothDriver  # noqa: E402
 from nedo_warp.model import ClothModel, Material, grid_mesh  # noqa: E402
@@ -274,6 +275,266 @@ def test_driver_runs_after_remesh():
     driver.reset()
     assert driver.model.vertex_count == len(tearing.rest) and np.array_equal(driver.model.faces, tearing.faces)
     return "two frames torn, 0 crossings; whole again"
+
+
+def test_new_mesh_after_a_frame_out_of_room():
+    """A frame that ran out of room for its pairs stood still; a new mesh made after it starts with the room the
+    frame needed, so frames that make a new mesh one after the other do not keep the cloth still."""
+    side = 41
+    rest, faces = _sheet(side)
+    driver = ClothDriver(rest, faces, steps=2, iterations=2, device=DEVICE, material=MATERIAL, query_radius=0.018,
+                         contact_radius=0.002, dat_slide=True, vt_capacity=200, ee_capacity=300)
+    for step in range(driver.steps):
+        driver.set_colliders(step, [energy.half_space((0.0, 0.0, 0.0), (0.0, 1.0, 0.0)),
+                                    energy.sphere((0.0, 0.5, 0.0), 0.35)])
+    host = wp.array(rest, dtype=wp.vec3, device=DEVICE)
+    inverse_mass = wp.ones(len(rest), dtype=float, device=DEVICE)
+    still, frames = 0, 0
+    solver = driver.solver
+    solver.grow_pairs = lambda: False  # the frame cannot be run again with more room: it ends out of room
+    while not int(solver.starved.numpy()[0]) and frames < 80:
+        driver.frame(host, inverse_mass)
+        frames += 1
+    del solver.grow_pairs
+    assert int(solver.starved.numpy()[0]), "the lists never ran out of room"
+    capacity = driver.solver.broadphase.vt_capacity, driver.solver.broadphase.ee_capacity
+    for _ in range(4):  # a new mesh at the end of every frame (here the same mesh)
+        before = host.numpy().copy()
+        driver.remesh(faces, np.arange(len(rest)), positions=before)
+        driver.frame(host, inverse_mass)
+        still += int(np.abs(host.numpy() - before).max() == 0.0)
+    grown = driver.solver.broadphase.vt_capacity, driver.solver.broadphase.ee_capacity
+    assert grown[0] > capacity[0] or grown[1] > capacity[1], (capacity, grown)
+    assert still <= 1, f"{still} of 4 frames after a new mesh stood still"
+    return f"out of room at frame {frames}; lists {capacity} -> {grown}; {still} of 4 frames after a new mesh still"
+
+
+def test_cloth_held_inside_is_not_found():
+    """The search leaves out an edge whose middle is deeper than a collider's contact radius inside it (a sphere, the
+    ground), or under the flat face of a cut sphere (within its rim less the contact radius, no higher than that
+    radius above the face); every other edge past the threshold is found."""
+    side = 9
+    rest, faces = _sheet(side)
+    tearing = T.Tearing(rest, faces, 1.5, device=DEVICE)
+    x = rest.astype(np.float64).copy()
+    x[:, 0] *= 2.0
+    host = T.stretch_across_host(x, tearing.sides, tearing.coefficients)
+    middle = 0.5 * (x[tearing.sides[:, 0, 0]] + x[tearing.sides[:, 0, 1]])
+    centre, reach = np.array([0.05, 1.0, 0.0]), 0.002
+    face = 1.0 - 0.001  # the cut sphere's face 1 mm under the sheet: the sheet lies on it
+    cases = {
+        "sphere": ([energy.sphere(tuple(centre), 0.06)], np.linalg.norm(middle - centre, axis=1) < 0.06 - reach),
+        "ground": ([energy.half_space((0.0, 1.0005, 0.0), (0.0, 1.0, 0.0))], np.full(len(middle), False)),
+        "deep ground": ([energy.half_space((0.0, 1.01, 0.0), (0.0, 1.0, 0.0))], np.full(len(middle), True)),
+        "face": ([energy.cut_sphere((0.0, face + 0.5, 0.0), 0.55, (0.0, -1.0, 0.0), 0.5)],
+                 np.hypot(middle[:, 0], middle[:, 2]) < np.sqrt(0.55 ** 2 - 0.5 ** 2) - reach),
+    }
+    told = []
+    for name, (bodies, hidden) in cases.items():
+        tearing.launch(wp.array(x.astype(np.float32), dtype=wp.vec3, device=DEVICE),
+                       energy.collider_array(bodies, capacity=2, device=DEVICE))
+        found = set(tearing.found()[0].tolist())
+        expected = set(np.nonzero((host > 1.5) & ~hidden)[0].tolist())
+        assert found == expected, (name, sorted(found ^ expected))
+        told.append(f"{name} {len(found)}")
+    return f"edges found of {int((host > 1.5).sum())} past the threshold: " + ", ".join(told)
+
+
+def test_split_looks_at_the_new_ends_alone():
+    """Whether a vertex splits depends only on the cut edges at it: after a series of cuts, looking only at the ends
+    of the new cuts and at the vertices held makes the same mesh as looking at every vertex; and the shared edges'
+    tables, made again only round the faces that changed, are those of the mesh made from scratch."""
+    side = 9
+    rest, faces = _sheet(side)
+    rng = np.random.default_rng(3)
+    told = 0
+    for trial in range(6):
+        full, part = T.Tearing(rest, faces, 2.0, device=DEVICE), T.Tearing(rest, faces, 2.0, device=DEVICE)
+        for step in range(6):
+            fresh = np.nonzero(~full._cut)[0]
+            edges = rng.choice(fresh, size=min(len(fresh), int(rng.integers(1, 6))), replace=False)
+            keep = {int(v) for v in rng.choice(len(full.rest), size=3, replace=False)}
+            for tearing, restricted in ((full, False), (part, True)):
+                cut = tearing.waiting | {(int(f), int(g)) for f, g in tearing._pairs[edges]}
+                ends = (set(np.unique(tearing.sides[edges, 0, :2]).tolist()) | tearing.held if restricted
+                        else set(range(len(tearing.rest))))
+                new, origin, waiting = T.split_vertices(tearing.faces, len(tearing.rest), cut, keep, ends=ends)
+                tearing._cut[edges] = True
+                old = np.asarray(tearing.faces, dtype=np.int64)
+                tearing.faces, tearing.rest, tearing.waiting, tearing.held = new, tearing.rest[origin], waiting, keep
+                tearing._tables(old)
+            assert np.array_equal(full.faces, part.faces) and full.waiting == part.waiting, (trial, step)
+            sides, _ = T.shared_edges(part.faces, len(part.rest))
+            scratch = {tuple(sorted(e)) for e in sides[:, 0, :2].tolist()}
+            assert scratch == {tuple(sorted(e)) for e in part.sides[:, 0, :2].tolist()}, (trial, step)
+            told += 1
+    return f"{told} cuts in 6 series: the same meshes; the tables as from scratch"
+
+
+def test_near_pairs_hold_every_crossing():
+    """The pairs that the lips' check takes from the device hold every edge and triangle that cross, or that cross
+    after every vertex has moved by up to half the slack; each once, none that share a vertex; also when the array
+    is too short at first."""
+    rng = np.random.default_rng(5)
+    slack = 0.01
+    centre = rng.uniform(0.0, 0.3, (300, 1, 3))
+    x = (centre + rng.uniform(-0.05, 0.05, (300, 3, 3))).reshape(-1, 3).astype(np.float32)
+    faces = np.arange(900, dtype=np.int32).reshape(-1, 3)
+    faces[1::7, 0] = faces[::7, 0][:len(faces[1::7])]  # some triangles share a vertex
+    tris, edges = faces[:20], faces[20:40, :2]
+    parts = np.concatenate((np.column_stack((edges, np.full(20, -1))), tris))
+    got = T.near_pairs(x, faces, parts, slack, capacity=16)
+    assert len(got) > 16 and len(np.unique(got, axis=0)) == len(got), len(got)
+    got = set(map(tuple, got.tolist()))
+    segments = {}  # every pair of a part and a primitive that share no vertex: its segment and its triangle
+    for k, part in enumerate(parts.tolist()):
+        for f, corner in enumerate(faces.tolist()):
+            if part[2] < 0:
+                pairs = [(3 * f, part[:2], corner)]
+            else:
+                pairs = [(3 * f + i, [corner[i], corner[(i + 1) % 3]], part) for i in range(3)]
+            for code, segment, triangle in pairs:
+                if not set(segment) & set(triangle):
+                    segments[k, code] = segment + triangle
+    assert got <= set(segments)
+    keys, corners = list(segments), np.array(list(segments.values()))
+    crossed = 0
+    for size in (0.0, 0.25, 0.5):
+        for _ in range(4):
+            step = rng.normal(size=x.shape)
+            moved = x + size * slack * step / np.linalg.norm(step, axis=1, keepdims=True)
+            hit = diagnostics._crosses(*(moved[corners[:, k]] for k in range(5)))
+            missed = [keys[k] for k in np.nonzero(hit)[0] if keys[k] not in got]
+            assert not missed, missed[:5]
+            crossed += int(hit.sum())
+    return f"{len(got)} of {len(segments)} pairs kept; {crossed} crossings, all among them"
+
+
+def test_cut_doubles_at_most_the_limit():
+    """A call doubles at most `DOUBLED_LIMIT` vertices, those at the most stretched edges first; the others are held
+    and doubled by the next calls, even with nothing moved, and the cloth ends as one uncapped call leaves it."""
+    side = 9
+    rest, faces = _sheet(side)
+    v = lambda i, j: j * side + i  # noqa: E731
+    saved = T.DOUBLED_LIMIT
+    try:
+        T.DOUBLED_LIMIT = 4
+        tearing = T.Tearing(rest, faces, 2.0, device=DEVICE)
+        edges = [_edge(tearing, v(4, j), v(4, j + 1)) for j in range(side - 1)]
+        stretch = np.arange(len(edges), dtype=np.float64)  # the far end of the line is the most stretched
+        positions = rest.astype(np.float32)
+        origin, positions = tearing.cut(edges, positions, stretch)
+        counts = [len(origin) - side * side]
+        assert counts[0] == 4 and sorted(origin[side * side:].tolist()) == [v(4, j) for j in range(5, 9)], origin
+        while tearing.held:
+            torn = tearing.cut([], positions)  # nothing moved: the vertices left out had no try yet
+            assert torn is not None
+            counts.append(len(torn[0]) - len(positions))
+            positions = torn[1]
+    finally:
+        T.DOUBLED_LIMIT = saved
+    assert counts == [4, 4, 1] and _pieces(tearing.faces, len(tearing.rest)) == 2, counts
+    return f"{counts} vertices doubled a call, two pieces"
+
+
+def test_held_vertex_waits_for_motion():
+    """A vertex whose lips could not start apart is held; it is not tried again while it and the vertices round it
+    stay where they were, and it is when one of them moves by more than the lips' gap."""
+    side = 9
+    rest, faces = _sheet(side)
+    v = lambda i, j: j * side + i  # noqa: E731
+    tearing = T.Tearing(rest, faces, 2.0, device=DEVICE)
+    opened, calls = T.open_lips, []
+
+    def shut_once(positions, faces, old_faces, origin, gap=T.LIP_GAP):
+        moved, shut = opened(positions, faces, old_faces, origin, gap)
+        calls.append(len(calls))
+        return (moved, shut | {v(4, 4)}) if len(calls) == 1 else (moved, shut)
+
+    positions = rest.astype(np.float32)
+    T.open_lips = shut_once
+    try:
+        torn = tearing.cut([_edge(tearing, v(4, 3), v(4, 4)), _edge(tearing, v(4, 4), v(4, 5))], positions)
+        assert torn is None and tearing.held == {v(4, 4)}, (torn, tearing.held)
+        assert tearing.cut([], positions) is None and len(calls) == 1, calls  # nothing moved: not tried
+        moved = positions.copy()
+        moved[v(5, 4), 1] += 2.0 * T.LIP_GAP
+        torn = tearing.cut([], moved)
+    finally:
+        T.open_lips = opened
+    assert torn is not None and len(torn[0]) == side * side + 1 and not tearing.held, (torn, tearing.held)
+    return f"held, not tried while still, doubled once a neighbour moved ({len(calls)} lips' checks)"
+
+
+def test_no_cut_beside_a_held_vertex():
+    """An edge with a triangle at a held vertex is not cut while that vertex is held (it is found again, and cut
+    once the vertex is doubled): cuts round a vertex that cannot open would free the triangles between them."""
+    side = 9
+    rest, faces = _sheet(side)
+    v = lambda i, j: j * side + i  # noqa: E731
+    tearing = T.Tearing(rest, faces, 2.0, device=DEVICE)
+    opened, calls = T.open_lips, []
+
+    def shut_once(positions, faces, old_faces, origin, gap=T.LIP_GAP):
+        moved, shut = opened(positions, faces, old_faces, origin, gap)
+        calls.append(len(calls))
+        return (moved, shut | {v(4, 4)}) if len(calls) == 1 else (moved, shut)
+
+    positions = rest.astype(np.float32)
+    T.open_lips = shut_once
+    try:
+        torn = tearing.cut([_edge(tearing, v(4, 3), v(4, 4)), _edge(tearing, v(4, 4), v(4, 5))], positions)
+        assert torn is None and tearing.held == {v(4, 4)}, (torn, tearing.held)
+        beside = _edge(tearing, v(4, 4), v(5, 4))  # an edge at the held vertex
+        cuts = tearing.cuts
+        assert tearing.cut([beside], positions) is None and tearing.cuts == cuts and not tearing._cut[beside]
+        moved = positions.copy()
+        moved[v(5, 4), 1] += 2.0 * T.LIP_GAP
+        torn = tearing.cut([], moved)  # the vertex opens
+        assert torn is not None and not tearing.held, (torn, tearing.held)
+        positions = torn[1]
+        ends = tearing.root[np.sort(tearing.sides[:, 0, :2], axis=1)]
+        beside = int(np.nonzero((np.sort(ends, axis=1) == [v(4, 4), v(5, 4)]).all(axis=1))[0][0])  # it, or a copy's
+        torn = tearing.cut([beside], positions)
+    finally:
+        T.open_lips = opened
+    assert tearing.cuts == cuts + 1, (tearing.cuts, cuts)
+    return f"the edge beside the held vertex waited, and was cut after it opened ({len(calls)} lips' checks)"
+
+
+def test_lips_check_round_the_groups_is_exact():
+    """The lips' check tests only the pairs near the copies that the device gives it: its moves and its shut
+    vertices are those it finds with every pair of the mesh, also where another layer of cloth lies on the lips
+    (two crumpled layers 3 micrometres apart, vertices doubled in one corner of the lower one)."""
+    rng = np.random.default_rng(3)
+    side = 15
+    flat, faces = grid_mesh(side, side, 0.01)
+    flat, faces = np.asarray(flat, dtype=np.float64), np.asarray(faces, dtype=np.int64)
+    n = len(flat)
+    flat[:, 1] += rng.uniform(-2.0e-5, 2.0e-5, n)
+    positions = np.concatenate((flat, flat + [0.002, 3.0e-6, 0.0013])).astype(np.float32)
+    faces = np.concatenate((faces, faces + n))
+    _, pairs = T.shared_edges(faces, 2 * n)
+    at = {}
+    for f, g in pairs.tolist():
+        for v in set(faces[f].tolist()) & set(faces[g].tolist()):
+            at.setdefault(v, []).append((f, g))
+    corner = [v for v, edges in at.items() if len(edges) == 6 and v % side < side // 2 and v < n // 2]
+    cut = set()
+    for v in rng.choice(corner, 12, replace=False).tolist():
+        cut |= {at[v][k] for k in rng.choice(6, 2, replace=False).tolist()}
+    split = T.splits(faces, cut, {v for f, g in cut for v in set(faces[f].tolist()) & set(faces[g].tolist())})
+    new_faces, origin, _ = T.double(faces, 2 * n, cut, split, set(split))
+    moved, shut = T.open_lips(positions[origin], new_faces, faces, origin)
+    near = T.near_pairs
+    T.near_pairs = lambda positions, faces, parts, slack: near(positions, faces, parts, 1.0)  # farther than the mesh
+    try:
+        every_moved, every_shut = T.open_lips(positions[origin], new_faces, faces, origin)
+    finally:
+        T.near_pairs = near
+    assert np.array_equal(moved, every_moved) and shut == every_shut, (sorted(shut), sorted(every_shut))
+    assert shut and len(shut) < len(split), (len(shut), len(split))
+    return f"{len(split)} vertices doubled, {len(shut)} of them shut, the same with every pair"
 
 
 if __name__ == "__main__":

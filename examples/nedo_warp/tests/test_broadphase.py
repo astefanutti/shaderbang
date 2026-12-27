@@ -356,6 +356,71 @@ def test_stacked_sheets():
     return counts
 
 
+def test_search_along_the_ways():
+    """`Broadphase.detect` with ways. Zero ways give the pairs of the plain search. With ways of 0 to 90 mm, one for
+    each vertex, the float64 brute force finds no pair nearer than the radius that is not listed, with every vertex
+    anywhere on its way (at either end, halfway or at random, each on its own), and the plain search's pairs are all
+    listed."""
+    radius, checked, listed = 0.02, 0, []
+    for seed in range(3):
+        positions, faces = crumpled(16, seed)
+        rest, _ = grid_mesh(16, 16, SPACING)
+        model, broadphase = make(rest, faces, radius, rings=1 + seed % 2, pair_layers=60.0,
+                                 entry_capacity=200 * (2 * len(faces) + len(rest)))
+        x = wp.array(positions, dtype=wp.vec3, device=model.device)
+        broadphase.detect(x, wp.zeros_like(x))
+        plain = check_against_reference(broadphase, positions, label=f"zero ways seed={seed}")
+        rng = np.random.default_rng(100 + seed)
+        size = rng.choice([0.0, 0.002, 0.01, 0.03], size=(len(positions), 1))
+        way = np.clip(size * rng.normal(size=positions.shape), -0.05, 0.05).astype(np.float32)
+        broadphase.detect(x, wp.array(way, dtype=wp.vec3, device=model.device))
+        assert not broadphase.summary()["incomplete"], broadphase.summary()
+        got_vt, got_ee = broadphase.pairs()
+        vt, ee = set(map(tuple, got_vt.tolist())), set(map(tuple, got_ee.tolist()))
+        assert len(vt) == len(got_vt) and len(ee) == len(got_ee), "a pair is listed twice"
+        listed.append((plain, (len(vt), len(ee))))
+        for k in range(8):
+            part = rng.choice([0.0, 0.5, 1.0], size=size.shape) if k % 2 else rng.uniform(size=size.shape)
+            there = positions.astype(np.float64) + (0.0 if k == 0 else part) * way.astype(np.float64)
+            for got, near in zip((vt, ee), reference_pairs(there, model.faces, model.edges, radius, broadphase.rings,
+                                                           broadphase.edge_epsilon, band=0.0)):
+                missing = [pair for pair, distance in near.items() if distance < radius - TOLERANCE and pair not in got]
+                assert not missing, f"seed={seed}: {len(missing)} pairs come near and are not listed, {missing[:3]}"
+                checked += len(near)
+    return [f"{checked} near pairs, all listed; (VT, EE) without and with ways {listed}"]
+
+
+def test_both_searches_in_a_graph():
+    """A search along the ways and a plain one recorded in the same graph, as in a time step, each on its own lists:
+    both lists are those of the searches launched one by one. (Two kernels of the same name in a graph of Warp's CPU
+    device run as one of them.)"""
+    rest, faces = grid_mesh(16, 16, SPACING)
+    model, along = make(rest, faces, 0.02, rings=1)
+    _, plain = make(rest, faces, 0.02, rings=1)
+    x = wp.array(rest, dtype=wp.vec3, device=model.device)
+    way = np.zeros_like(rest)
+    way[:len(rest) // 2, 0] = 0.06
+    way = wp.array(way, dtype=wp.vec3, device=model.device)
+
+    def lists():
+        return [np.sort(pairs[:, 0].astype(np.int64) << 32 | pairs[:, 1])
+                for search in (along, plain) for pairs in search.pairs()]
+
+    along.detect(x, way)
+    plain.detect(x)
+    expected = lists()
+    assert len(expected[0]) > len(expected[2]) and len(expected[1]) > len(expected[3])
+    with wp.ScopedCapture(device=model.device) as capture:
+        along.detect(x, way)
+        plain.detect(x)
+    along.detect(x)
+    wp.capture_launch(capture.graph)
+    for name, got, want in zip(("VT along", "EE along", "VT", "EE"), lists(), expected):
+        assert np.array_equal(got, want), f"{name}: {len(got)} pairs from the graph, {len(want)} launched"
+    counts = [len(pairs) for pairs in expected]
+    return [f"(VT, EE) along the ways {counts[:2]}, plain {counts[2:]}"]
+
+
 def test_shifted_coordinates():
     """Demo-like coordinates (metres away from the origin) on a crumpled sheet."""
     positions, faces = crumpled(20, 11)

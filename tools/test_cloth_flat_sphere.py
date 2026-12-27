@@ -323,6 +323,8 @@ def _sheets_stand_in(tearing=False):
     cloth._remesh = lambda faces, origin, positions: C.Cloth._remesh(cloth, faces, origin, positions)
     if tearing:
         cloth.tearing = C.tear.Tearing(points, tris, C.tearStretch)
+        # the colliders the tear's search reads where a frame ends (none: the solver does nothing)
+        driver.solver = SimpleNamespace(colliders=[wp.zeros(2, dtype=C.colliders.Collider)] * 5)
     return cloth
 
 
@@ -446,6 +448,9 @@ def _anchored_stand_in():
 
     cloth.driver.remesh = remesh_model
     cloth._joined = lambda vertex, among: C.Cloth._joined(cloth, vertex, among)
+    # the pulls' rings (NEDO_PULL_HELD), in the sheets' own layout: 5 vertices a row, 3 cm apart
+    cloth._held_pulls = lambda pos: C.Cloth._held_pulls(cloth, pos)
+    cloth.spacing, cloth.numCols = 0.03, 5
     return cloth
 
 
@@ -486,6 +491,37 @@ def test_locked_copy_at_a_reset():
     assert (cloth.hostInvMass.numpy() == 1.0).all(), _held(cloth)
 
 
+def test_pointer_on_a_torn_edge_at_a_reset():
+    """A pointer (a finger, or the mouse: both pull an anchor whose patch follows them) holding the cloth at a lip of
+    a cut, on a copy that the cut made or on the vertex it is a copy of, when the reset of the torn cloth comes
+    (`Cloth.reset`, the R key): the cloth is whole again, and in the next frames, the pointer moving on, then let go
+    (with Ctrl: locked), nothing is pulled or held."""
+    told = []
+    for vertex in (50 + 2, 25 + 5 * 2 + 2):  # a copy of the middle of the cut column, then the vertex itself
+        cloth = _anchored_stand_in()
+        _cut_upper(cloth)
+        cloth._pointer_target = lambda particle, pos: pos[particle.id] + np.array([0.0, 0.01, 0.0], np.float32)
+        neighbours = sorted({int(u) for face in cloth.hostTriIds if vertex in face for u in face} - {vertex})
+        anchor = C.Particle(id=vertex, screen=wp.vec2(0.0, 0.0), depth=1.0).drag()
+        anchor.pulling = True
+        anchor.group = [(mid, wp.vec3f(0.0, 0.0, 0.0)) for mid in neighbours]
+        cloth.anchors.append(anchor)
+        C.Cloth.update_anchors(cloth)
+        assert len(cloth.activeGrabs) == 1, cloth.activeGrabs
+        C.Cloth.reset(cloth)
+        assert cloth.numParticles == 50 and not cloth.tearing.torn, cloth.numParticles
+        anchor.screen = wp.vec2(40.0, 0.0)  # the pointer moves on, still pressed
+        C.Cloth.update_anchors(cloth)
+        _ground_frame(cloth, (0.0, 0.0, 0.0))
+        anchor.flags = (anchor.flags & ~C.AnchorFlag.ACTIVE) | C.AnchorFlag.LOCKED  # let go, with Ctrl
+        C.Cloth.update_anchors(cloth)
+        _ground_frame(cloth, (0.0, 0.0, 0.0))
+        assert not cloth.activeGrabs and not cloth.anchors, (cloth.activeGrabs, cloth.anchors)
+        assert (cloth.hostInvMass.numpy() == 1.0).all(), _held(cloth)
+        told.append(len(neighbours) + 1)
+    NOTES["test_pointer_on_a_torn_edge_at_a_reset"] = f"patches of {told} vertices; none pulled or held after R"
+
+
 TESTS = [
     test_flat_sphere_goes_down_to_the_ground,
     test_flat_sphere_collider,
@@ -497,6 +533,7 @@ TESTS = [
     test_cloth_under_after_a_reset,
     test_locked_patch_cut_in_two,
     test_locked_copy_at_a_reset,
+    test_pointer_on_a_torn_edge_at_a_reset,
 ]
 
 

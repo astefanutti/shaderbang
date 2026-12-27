@@ -326,6 +326,54 @@ def test_slide_stays_out_of_the_colliders():
     return f"the vertex ends {x[centre, 1] * 1e6:+.2f} um over the ground (from {h0 * 1e6:.0f} um)"
 
 
+def test_one_search_a_step():
+    """`_searches_of_a_growing_ball`: one search a step at most."""
+    searches, steps, at_edge, moved = _searches_of_a_growing_ball()
+    assert 0 < searches <= steps, f"{searches} searches in {steps} steps"
+    return f"{searches} searches in {steps} steps, ways up to {1e3 * moved:.1f} mm, 0 crossings"
+
+
+def test_search_again():
+    """The same with ``search_again``: more searches than steps, and no vertex ends a frame at the edge of its room."""
+    searches, steps, at_edge, moved = _searches_of_a_growing_ball(search_again=True)
+    assert searches > steps and at_edge == 0, f"{searches} searches in {steps} steps, {at_edge} vertices at the edge"
+    return f"{searches} searches in {steps} steps, 0 crossings"
+
+
+def _searches_of_a_growing_ball(**options):
+    """The searches for pairs of a run, its time steps, the most vertices at the edge of their room at a frame's end
+    and the longest way of a vertex to the start of the iterations [m]: two sheets on a ball that moves fast enough
+    (15 mm a step, two balls) that every step hops on. After every frame each vertex is within a ball radius of its way
+    from its anchor, and nothing crosses."""
+    rest, triangles = merge_meshes([grid_mesh(21, 21, SPACING, origin=(-0.3 + 0.007 * k, 0.32 + 0.004 * k, -0.3))
+                                    for k in range(2)])
+    driver = ClothDriver(rest, triangles, material=Material(**MATERIAL), query_radius=0.018, contact_radius=0.002,
+                         dat_slide=True, **options)
+    host = wp.array(rest, dtype=wp.vec3, device="cpu")
+    inverse_mass = wp.ones(len(rest), dtype=float, device="cpu")
+    s, frames, moved, at_edge = driver.solver, 12, 0.0, 0
+    ball = s.config.ball_radius
+    before = int(s.detections.numpy()[0])
+    for frame in range(frames):
+        for step in range(driver.steps):
+            k = frame * driver.steps + step
+            driver.set_colliders(step, [E.half_space((0, 0, 0), (0, 1, 0)),
+                                        E.sphere((0.0, 0.1 + 0.015 * min(k, 40), 0.0), 0.2, linear=(0.0, 0.015, 0.0))])
+        _frame(driver, host, inverse_mass)
+        x, anchor, way = (a.numpy().astype(np.float64) for a in (s.candidate, s.anchor, s.way))
+        length = (way ** 2).sum(axis=1)
+        t = np.clip(((x - anchor) * way).sum(axis=1) / np.where(length > 0.0, length, 1.0), 0.0, 1.0)
+        out = np.linalg.norm(x - anchor - t[:, None] * way, axis=1)
+        at_edge = max(at_edge, int((out >= ball * (1.0 - 1.0e-6)).sum()))
+        out = out.max()
+        assert out <= ball * (1.0 + 1.0e-4), f"frame {frame}: a vertex is {1e3 * out:.3f} mm from its way"
+        moved = max(moved, float(np.sqrt(length.max())))
+        assert diagnostics.count_intersections(s.positions, driver.model) == 0, f"frame {frame}: crossings"
+    searches = int(s.detections.numpy()[0]) - before
+    assert moved > ball, f"no way was longer than {1e3 * moved:.1f} mm: the hops were not tested"
+    return searches, frames * driver.steps, at_edge, moved
+
+
 def _cut_sphere_depth(positions, centre, radius, height):
     """How far each position is inside a sphere cut flat at ``height`` (its face facing down), 0 outside."""
     offset = positions.astype(np.float64) - np.asarray(centre, dtype=np.float64)
@@ -410,7 +458,7 @@ def test_cut_sphere_keeps_edges_out():
 
 
 def test_pair_lists_grow():
-    """Pair lists far too short: the cloth stands still rather than cross, the lists grow, and it goes on."""
+    """Pair lists far too short: a frame that runs out of room is run again with longer lists, and it goes on."""
     side = 81
     driver, host, inverse_mass, rest = _sheet(side, 1.0, query_radius=0.018, vt_capacity=1000, ee_capacity=1500)
     _colliders(driver, [E.half_space((0, 0, 0), (0, 1, 0)), E.sphere((0.0, 0.5, 0.0), 0.35)])
@@ -1188,6 +1236,120 @@ def test_reset():
     assert not driver.stalled, "the frame after a reset reports a stall"
     assert float(np.abs(after - rest).max()) > 1.0e-5, "the cloth does not move after a reset during a stall"
     return f"first frame after the reset within {difference:.1e} m of the first frame; a reset ends a stall"
+
+
+def test_stack_keeps_the_layers_in_order():
+    """``SolverConfig.stack`` at the start of a step, by hand: caps of cloth on spheres around a body that grows 5 mm
+    in the step. `_keep_clear` keeps each start as far out of the grown surface as the cap was from it, but no
+    farther than its room (the body's contact radius and the cloth's), and puts a cap that was inside on the surface;
+    the stack then keeps each cap behind the one under it by the gap it had, up to the room of one layer (the
+    cloth's contact radius). With it the starts keep their order; without it the outer caps start on one another."""
+    radius, growth, side = 0.3, 0.005, 7
+    cases = (((-0.003, -0.001), (0.0, 0.0), (0.0, 0.002)),
+             ((0.001, 0.003, 0.005, 0.007, 0.009), (0.001, 0.003, 0.004, 0.004, 0.004),
+              (0.001, 0.003, 0.005, 0.007, 0.009)))
+    out = []
+    for gaps, without, wanted in cases:
+        caps = []
+        for k, gap in enumerate(gaps):
+            shift = 0.011 * (k % 2) - 0.5 * (side - 1) * SPACING
+            flat, triangles = grid_mesh(side, side, SPACING, origin=(shift, 0.0, shift))
+            x, z = flat[:, 0].astype(np.float64), flat[:, 2].astype(np.float64)
+            y = np.sqrt((radius - growth + gap) ** 2 - x * x - z * z)
+            caps.append((np.stack([x, y, z], axis=1).astype(np.float32), triangles))
+        rest, triangles = merge_meshes(caps)
+        for stack in (False, True):
+            driver = ClothDriver(rest, triangles, material=Material(**MATERIAL), steps=1, query_radius=0.018,
+                                 contact_radius=0.002, stack=stack)
+            s = driver.solver
+            s.set_colliders([E.sphere((0.0, 0.0, 0.0), radius, growth=growth)], 0)
+            colliders = s._step_colliders = s.colliders[0]
+            wp.copy(s.candidate, s.positions)
+            wp.copy(s.guess, s.positions)
+            wp.launch(S._keep_clear, dim=s.vertex_count,
+                      inputs=[colliders, s.positions, s.guess, s.config.contact_radius, s._lifted, s._stacks],
+                      device=s.device)
+            s._detect()
+            while int(s.starved.numpy()[0]):
+                assert s.grow_pairs()
+                s._detect()
+            if stack:
+                s._stack(colliders)
+            clear = (np.linalg.norm(s.guess.numpy().astype(np.float64), axis=1) - radius).reshape(len(gaps), -1)
+            expected = np.asarray(wanted if stack else without)[:, None]
+            assert np.abs(clear - expected).max() < 1.0e-5, (
+                f"stack={stack}: the caps start {np.round(1e3 * clear.min(axis=1), 3)} to "
+                f"{np.round(1e3 * clear.max(axis=1), 3)} mm out, not {np.round(1e3 * expected[:, 0], 3)}")
+            crossings = int(diagnostics.count_intersections(s.guess, driver.model))
+            assert (crossings == 0) == stack, f"stack={stack}: {crossings} crossings between the starts"
+            if stack:
+                out.append("/".join(f"{1e3 * v:.0f}" for v in clear.mean(axis=1)))
+    return f"the caps start {' and '.join(out)} mm out of the grown body"
+
+
+def test_rounding_starts_no_stack():
+    """``SolverConfig.stack`` with two layers that lie on a sphere: starts moved out by less than the rounding of
+    float32 there (half a micrometre, a growth that small) make no pass of the stack, as on a sphere that stands
+    still, where a device rounds the same gap two ways; a growth of 5 mm makes some."""
+    radius, side = 0.3, 7
+    caps = []
+    for k, gap in enumerate((0.001, 0.003)):
+        shift = 0.011 * k - 0.5 * (side - 1) * SPACING
+        flat, triangles = grid_mesh(side, side, SPACING, origin=(shift, 0.0, shift))
+        x, z = flat[:, 0].astype(np.float64), flat[:, 2].astype(np.float64)
+        y = np.sqrt((radius + gap) ** 2 - x * x - z * z)
+        caps.append((np.stack([x, y, z], axis=1).astype(np.float32), triangles))
+    rest, triangles = merge_meshes(caps)
+    passes = []
+    for growth in (5.0e-7, 5.0e-3):
+        driver = ClothDriver(rest, triangles, material=Material(**MATERIAL), steps=1, query_radius=0.018,
+                             contact_radius=0.002, gravity=0.0, stack=True)
+        s = driver.solver
+        s.set_colliders([E.sphere((0.0, 0.0, 0.0), radius + growth, growth=growth)], 0)
+        s.simulate(1)
+        passes.append(int(s.stack_passes.numpy()[1]))
+    assert passes[0] == 0 and passes[1] > 0, passes
+    return f"no pass at a growth of 0.5 micrometres, {passes[1]} at 5 mm"
+
+
+def test_stack_lays_the_cloth_inside_at_the_surface():
+    """``SolverConfig.stack`` with cloth that began the step inside the body, as a growth leaves a crumpled mass in
+    it: five caps 9 to 1 mm deep and one 1 mm out, round a body that grows 5 mm in the step. Inside the body the gaps
+    are depths, not layers: no start is carried farther out than its own gap where the step began (the surface, for
+    the caps inside) and one room (the cloth's contact radius), so the caps inside start one room out at most, and
+    the cap outside them at its own gap and one room; read as layers, they would be laid out 2 mm apart, 10 mm deep
+    in front of the surface."""
+    radius, growth, side, room = 0.3, 0.005, 7, 0.002
+    gaps = (-0.009, -0.007, -0.005, -0.003, -0.001, 0.001)
+    wanted = (0.0, room, room, room, room, 0.001 + room)
+    caps = []
+    for k, gap in enumerate(gaps):
+        shift = 0.011 * (k % 2) - 0.5 * (side - 1) * SPACING
+        flat, triangles = grid_mesh(side, side, SPACING, origin=(shift, 0.0, shift))
+        x, z = flat[:, 0].astype(np.float64), flat[:, 2].astype(np.float64)
+        y = np.sqrt((radius - growth + gap) ** 2 - x * x - z * z)
+        caps.append((np.stack([x, y, z], axis=1).astype(np.float32), triangles))
+    rest, triangles = merge_meshes(caps)
+    driver = ClothDriver(rest, triangles, material=Material(**MATERIAL), steps=1, query_radius=0.018,
+                         contact_radius=room, stack=True)
+    s = driver.solver
+    s.set_colliders([E.sphere((0.0, 0.0, 0.0), radius, growth=growth)], 0)
+    colliders = s._step_colliders = s.colliders[0]
+    wp.copy(s.candidate, s.positions)
+    wp.copy(s.guess, s.positions)
+    wp.launch(S._keep_clear, dim=s.vertex_count,
+              inputs=[colliders, s.positions, s.guess, s.config.contact_radius, s._lifted, s._stacks],
+              device=s.device)
+    s._detect()
+    while int(s.starved.numpy()[0]):
+        assert s.grow_pairs()
+        s._detect()
+    s._stack(colliders)
+    clear = (np.linalg.norm(s.guess.numpy().astype(np.float64), axis=1) - radius).reshape(len(gaps), -1)
+    assert np.abs(clear - np.asarray(wanted)[:, None]).max() < 1.0e-5, (
+        f"the caps start {np.round(1e3 * clear.min(axis=1), 3)} to {np.round(1e3 * clear.max(axis=1), 3)} mm out, "
+        f"not {np.round(1e3 * np.asarray(wanted), 3)}")
+    return f"the caps start {'/'.join(f'{1e3 * v:.0f}' for v in clear.mean(axis=1))} mm out of the grown body"
 
 
 def main():

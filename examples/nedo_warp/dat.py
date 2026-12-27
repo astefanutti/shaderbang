@@ -7,8 +7,9 @@
 #
 # Ported from NeDO (https://github.com/zhojyu/nedo, Apache-2.0), files nedo/collision/separators.py
 # and nedo/collision/dat.py, themselves adapted from Newton as stated above. Changes: no PyTorch;
-# both files in one module; one thread per pair, launched over the capacity of the pair list, with
-# the count clamped to the capacity, instead of a grid-stride loop over the count; the swept boxes of
+# both files in one module; the float32 passes over a pair list (truncate_vt, truncate_ee, the slide's
+# first pass) loop over the count clamped to the capacity, with broadphase.pair_threads threads, and
+# the other kernels over a pair list take one thread per entry of their own lists; the swept boxes of
 # the pre-cull computed per pair in the truncation kernels instead of being stored per vertex and per
 # primitive (same values, except that the vertex box is no longer computed with FMA contraction
 # disabled: it can differ by one float32 ulp); pairs with an out-of-range index are skipped; a
@@ -35,7 +36,9 @@ For every listed vertex-triangle (VT) and edge-edge (EE) pair, a separating plan
 the pair gets the largest fraction of its own displacement that keeps it on its side of the plane
 (relaxed by ``gamma``); a vertex keeps the smallest fraction over its pairs. Then each vertex is kept in
 the ball of radius ``gamma * query_radius / 2`` around its anchor (its position at the last detection),
-and a device flag asks for a new detection when a vertex reached that ball.
+and a device flag asks for a new detection when a vertex reached that ball. The solver keeps it within that radius
+of the way it was about to go at the last detection instead, whose pairs are searched along the ways
+(``apply_truncation_along``, ``broadphase.Broadphase.detect``).
 
 A pair imposes nothing only when its two primitives touch at ``origin``, to the rounding of float64 (or
 when one of its positions is not finite). The float32 search of the separator loses a gap of a few
@@ -67,6 +70,7 @@ the tests use.
 
 import warp as wp
 
+from .broadphase import pair_threads
 from .geometry import coordinate_scale4, separation_eps, triangle_offset
 
 wp.set_module_options({"enable_backward": False})
@@ -78,8 +82,9 @@ MARGIN_SCALE = wp.constant(1.0 / 0.94)
 """Slack of the swept-box pre-cull for the 5 % minimum share of the gap given to each side."""
 
 CLOSE_SHARE = 8
-"""Entries of a pair list per thread of the float64 pass: it is launched over the capacity divided by this,
-and over no fewer than ``CLOSE_THREADS`` threads (or one per entry). With close pairs that few, a thread
+"""Entries of a pair list per thread of the float64 pass: it is launched over the capacity divided by this (on a
+CUDA device, no more threads than `pair_threads` gives the lists of the slide), and over no fewer than
+``CLOSE_THREADS`` threads (or one per entry). With close pairs that few, a thread
 seldom has two to decide one after the other."""
 
 CLOSE_THREADS = 32768
@@ -674,22 +679,10 @@ def begin_projection(displacement: wp.array[wp.vec3], fractions: wp.array[float]
         refresh[0] = 0
 
 
-@wp.kernel
-def truncate_vt(origin: wp.array[wp.vec3], displacement: wp.array[wp.vec3], faces: wp.array2d[wp.int32],
-                vt_vertex: wp.array[wp.int32], vt_face: wp.array[wp.int32], pair_counts: wp.array[wp.int32],
-                gamma: float, fractions: wp.array[float], close: wp.array[wp.int32]):
-    """Truncation fractions from the VT pairs. One thread per entry of the list (launch over its capacity).
-
-    Pair ``k < min(pair_counts[0], capacity)`` is vertex ``vt_vertex[k]`` against face ``vt_face[k]``.
-    ``fractions`` must hold 1 for every vertex before the first truncation kernel; it is lowered with
-    ``atomic_min``. A pair on which float32 certifies less than ``2 eps`` is added to ``close`` (see
-    `close_list`) and left to `truncate_vt_close`, which must run after this kernel (see
-    `launch_truncate_vt`): the float64 arithmetic of these few pairs, compiled into this kernel, slows every
-    pair down by half.
-    """
-    pair = wp.tid()
-    if pair >= wp.min(pair_counts[0], vt_vertex.shape[0]):
-        return
+@wp.func
+def _truncate_vt_pair(pair: int, origin: wp.array[wp.vec3], displacement: wp.array[wp.vec3],
+                      faces: wp.array2d[wp.int32], vt_vertex: wp.array[wp.int32], vt_face: wp.array[wp.int32],
+                      gamma: float, fractions: wp.array[float], close: wp.array[wp.int32]):
     v = vt_vertex[pair]
     f = vt_face[pair]
     if v < 0 or v >= origin.shape[0] or f < 0 or f >= faces.shape[0]:
@@ -726,6 +719,27 @@ def truncate_vt(origin: wp.array[wp.vec3], displacement: wp.array[wp.vec3], face
         slot = 1 + wp.atomic_add(close, 0, 1)
         if slot < close.shape[0]:  # always, for a list as long as `launch_truncate_vt` asks
             close[slot] = pair
+
+
+@wp.kernel
+def truncate_vt(origin: wp.array[wp.vec3], displacement: wp.array[wp.vec3], faces: wp.array2d[wp.int32],
+                vt_vertex: wp.array[wp.int32], vt_face: wp.array[wp.int32], pair_counts: wp.array[wp.int32],
+                gamma: float, threads: int, fractions: wp.array[float], close: wp.array[wp.int32]):
+    """Truncation fractions from the VT pairs. Thread ``t`` of ``threads`` takes the entries ``t``, ``t +
+    threads``, ... below the count (`broadphase.pair_threads`).
+
+    Pair ``k < min(pair_counts[0], capacity)`` is vertex ``vt_vertex[k]`` against face ``vt_face[k]``.
+    ``fractions`` must hold 1 for every vertex before the first truncation kernel; it is lowered with
+    ``atomic_min``. A pair on which float32 certifies less than ``2 eps`` is added to ``close`` (see
+    `close_list`) and left to `truncate_vt_close`, which must run after this kernel (see
+    `launch_truncate_vt`): the float64 arithmetic of these few pairs, compiled into this kernel, slows every
+    pair down by half.
+    """
+    pair = int(wp.tid())
+    count = wp.min(pair_counts[0], vt_vertex.shape[0])
+    while pair < count:
+        _truncate_vt_pair(pair, origin, displacement, faces, vt_vertex, vt_face, gamma, fractions, close)
+        pair += threads
 
 
 @wp.func
@@ -769,18 +783,10 @@ def truncate_vt_close(origin: wp.array[wp.vec3], displacement: wp.array[wp.vec3]
         entry += threads
 
 
-@wp.kernel
-def truncate_ee(origin: wp.array[wp.vec3], displacement: wp.array[wp.vec3], edges: wp.array2d[wp.int32],
-                ee_first: wp.array[wp.int32], ee_second: wp.array[wp.int32], pair_counts: wp.array[wp.int32],
-                gamma: float, fractions: wp.array[float], close: wp.array[wp.int32]):
-    """Truncation fractions from the EE pairs. One thread per entry of the list (launch over its capacity).
-
-    Pair ``k < min(pair_counts[1], capacity)`` is edge ``ee_first[k]`` against edge ``ee_second[k]``. As
-    `truncate_vt`: `truncate_ee_close` must run after this kernel (see `launch_truncate_ee`).
-    """
-    pair = wp.tid()
-    if pair >= wp.min(pair_counts[1], ee_first.shape[0]):
-        return
+@wp.func
+def _truncate_ee_pair(pair: int, origin: wp.array[wp.vec3], displacement: wp.array[wp.vec3],
+                      edges: wp.array2d[wp.int32], ee_first: wp.array[wp.int32], ee_second: wp.array[wp.int32],
+                      gamma: float, fractions: wp.array[float], close: wp.array[wp.int32]):
     ea = ee_first[pair]
     eb = ee_second[pair]
     if ea < 0 or ea >= edges.shape[0] or eb < 0 or eb >= edges.shape[0]:
@@ -818,6 +824,22 @@ def truncate_ee(origin: wp.array[wp.vec3], displacement: wp.array[wp.vec3], edge
         slot = 1 + wp.atomic_add(close, 0, 1)
         if slot < close.shape[0]:
             close[slot] = pair
+
+
+@wp.kernel
+def truncate_ee(origin: wp.array[wp.vec3], displacement: wp.array[wp.vec3], edges: wp.array2d[wp.int32],
+                ee_first: wp.array[wp.int32], ee_second: wp.array[wp.int32], pair_counts: wp.array[wp.int32],
+                gamma: float, threads: int, fractions: wp.array[float], close: wp.array[wp.int32]):
+    """Truncation fractions from the EE pairs, ``threads`` threads as `truncate_vt`.
+
+    Pair ``k < min(pair_counts[1], capacity)`` is edge ``ee_first[k]`` against edge ``ee_second[k]``. As
+    `truncate_vt`: `truncate_ee_close` must run after this kernel (see `launch_truncate_ee`).
+    """
+    pair = int(wp.tid())
+    count = wp.min(pair_counts[1], ee_first.shape[0])
+    while pair < count:
+        _truncate_ee_pair(pair, origin, displacement, edges, ee_first, ee_second, gamma, fractions, close)
+        pair += threads
 
 
 @wp.func
@@ -1258,23 +1280,23 @@ def slide_gather(origin: wp.array[wp.vec3], proposal: wp.array[wp.vec3], faces: 
                  gamma: float, vt_near: wp.array[wp.int32], ee_near: wp.array[wp.int32],
                  vt_near_normal: wp.array[wp.vec3], vt_near_point: wp.array[wp.vec3],
                  ee_near_normal: wp.array[wp.vec3], ee_near_point: wp.array[wp.vec3], vt_close: wp.array[wp.int32],
-                 ee_close: wp.array[wp.int32], push: wp.array[wp.vec3d], worst: wp.array[float]):
-    """The first pass of the slide (see `launch_slide`): one thread per entry of the VT list, then one per entry
-    of the EE list (launch over the sum of their capacities). Each pair adds to the pushes of its vertices, and
-    lists itself, with its plane, in ``*_near`` when a step that slid could bring it too close, or in
+                 ee_close: wp.array[wp.int32], push: wp.array[wp.vec3d], worst: wp.array[float], threads: int):
+    """The first pass of the slide (see `launch_slide`): thread ``t`` of ``threads`` takes the entries ``t, t +
+    threads, ...`` of the VT pairs followed by the EE pairs, below their counts. Each pair adds to the pushes of its
+    vertices, and lists itself, with its plane, in ``*_near`` when a step that slid could bring it too close, or in
     ``*_close`` when float32 certifies less than ``2 eps`` of it (`slide_close` then decides it in float64). The
     lists must be empty."""
     t = int(wp.tid())
-    vt_size = vt_vertex.shape[0]
-    if t < vt_size:
-        if t < wp.min(pair_counts[0], vt_size):
+    vt_count = wp.min(pair_counts[0], vt_vertex.shape[0])
+    count = vt_count + wp.min(pair_counts[1], ee_first.shape[0])
+    while t < count:
+        if t < vt_count:
             _slide_vt_pair(t, origin, proposal, faces, vt_vertex, vt_face, gamma, vt_near, vt_near_normal,
                            vt_near_point, vt_close, push, worst)
-    else:
-        e = t - vt_size
-        if e < wp.min(pair_counts[1], ee_first.shape[0]):
-            _slide_ee_pair(e, origin, proposal, edges, ee_first, ee_second, gamma, ee_near, ee_near_normal,
-                           ee_near_point, ee_close, push, worst)
+        else:
+            _slide_ee_pair(t - vt_count, origin, proposal, edges, ee_first, ee_second, gamma, ee_near,
+                           ee_near_normal, ee_near_point, ee_close, push, worst)
+        t += threads
 
 
 @wp.kernel
@@ -1409,19 +1431,11 @@ def slide_move(proposal: wp.array[wp.vec3], push: wp.array[wp.vec3d], worst: wp.
         worst[i] = 0.0
 
 
-@wp.kernel(module="unique", module_options={"fuse_fp": False, "enable_backward": False})
-def apply_truncation(origin: wp.array[wp.vec3], displacement: wp.array[wp.vec3], fractions: wp.array[float],
-                     anchor: wp.array[wp.vec3], ball_radius: float, positions: wp.array[wp.vec3],
-                     applied: wp.array[wp.vec3], refresh: wp.array[wp.int32]):
-    """Move each vertex by its truncated displacement, kept in the ball of radius ``ball_radius`` around its anchor.
-
-    One thread per vertex. ``positions[i] = origin[i] + budget * fractions[i] * displacement[i]``, where
-    ``budget`` in [0, 1] is the exact largest step that stays in the ball, and ``applied[i] = positions[i]
-    - origin[i]``. Sets ``refresh[0] = 1`` when the ball cut the step or the vertex ended at
-    ``ball_radius * (1 - 1e-6)`` or more from its anchor. ``positions`` may alias ``origin`` and ``applied``
-    may alias ``displacement``. Compiled without FMA contraction, as the release.
-    """
-    i = wp.tid()
+@wp.func
+def _ball_move(origin: wp.array[wp.vec3], displacement: wp.array[wp.vec3], fractions: wp.array[float],
+              anchor: wp.array[wp.vec3], ball_radius: float, positions: wp.array[wp.vec3],
+              applied: wp.array[wp.vec3], i: int):
+    """The move of vertex ``i`` by `apply_truncation`; returns whether it reached its ball."""
     point = origin[i]
     direction = displacement[i] * fractions[i]
     reference = anchor[i]
@@ -1442,8 +1456,91 @@ def apply_truncation(origin: wp.array[wp.vec3], displacement: wp.array[wp.vec3],
     pos = point + direction * budget
     positions[i] = pos
     applied[i] = pos - point
-    if budget < 1.0 or wp.length(pos - reference) >= ball_radius * REFRESH_SCALE:
+    return budget < 1.0 or wp.length(pos - reference) >= ball_radius * REFRESH_SCALE
+
+
+@wp.kernel(module="unique", module_options={"fuse_fp": False, "enable_backward": False})
+def apply_truncation(origin: wp.array[wp.vec3], displacement: wp.array[wp.vec3], fractions: wp.array[float],
+                     anchor: wp.array[wp.vec3], ball_radius: float, positions: wp.array[wp.vec3],
+                     applied: wp.array[wp.vec3], refresh: wp.array[wp.int32]):
+    """Move each vertex by its truncated displacement, kept in the ball of radius ``ball_radius`` around its anchor.
+
+    One thread per vertex. ``positions[i] = origin[i] + budget * fractions[i] * displacement[i]``, where
+    ``budget`` in [0, 1] is the exact largest step that stays in the ball, and ``applied[i] = positions[i]
+    - origin[i]``. Sets ``refresh[0] = 1`` when the ball cut the step or the vertex ended at
+    ``ball_radius * (1 - 1e-6)`` or more from its anchor. ``positions`` may alias ``origin`` and ``applied``
+    may alias ``displacement``. Compiled without FMA contraction, as the release.
+    """
+    i = wp.tid()
+    if _ball_move(origin, displacement, fractions, anchor, ball_radius, positions, applied, i):
         wp.atomic_max(refresh, 0, 1)
+
+
+@wp.func
+def way_offset(p: wp.vec3, way: wp.vec3):
+    """``p`` minus its closest point on the segment from the origin to ``way``."""
+    length_sq = wp.dot(way, way)
+    if length_sq > 0.0:
+        return p - wp.clamp(wp.dot(p, way) / length_sq, 0.0, 1.0) * way
+    return p
+
+
+@wp.func
+def _leaves_ball(o: wp.vec3, d: wp.vec3, radius: float):
+    """The ``s`` at which the line ``o + s d`` leaves the ball of ``radius`` around the origin; 0 if it misses it."""
+    a = wp.dot(d, d)
+    b = wp.dot(o, d)
+    c = wp.dot(o, o) - radius * radius
+    root = b * b - a * c
+    if a == 0.0 or root < 0.0:
+        return 0.0
+    if b >= 0.0:
+        return -c / wp.max(b + wp.sqrt(root), 1.0e-30)  # without cancellation
+    return (wp.sqrt(root) - b) / a
+
+
+@wp.func
+def _leaves_way(o: wp.vec3, d: wp.vec3, way: wp.vec3, radius: float):
+    """The ``s`` in [0, 1] at which ``o + s d`` leaves the points within ``radius`` of the segment from the origin to
+    ``way``, for an ``o`` among them and an ``o + d`` that is not. That set is convex, two balls around the ends and
+    the round tube between them: the line leaves it where it leaves the last of the three."""
+    s = wp.max(_leaves_ball(o, d, radius), _leaves_ball(o - way, d, radius))
+    length_sq = wp.dot(way, way)
+    if length_sq > 0.0:
+        t0 = wp.dot(o, way) / length_sq
+        t1 = wp.dot(d, way) / length_sq
+        tube = _leaves_ball(o - t0 * way, d - t1 * way, radius)
+        t = t0 + tube * t1
+        if t >= 0.0 and t <= 1.0:  # past an end of the tube, the ball there decides
+            s = wp.max(s, tube)
+    return wp.clamp(s, 0.0, 1.0)
+
+
+@wp.kernel
+def apply_truncation_along(origin: wp.array[wp.vec3], displacement: wp.array[wp.vec3], fractions: wp.array[float],
+                           anchor: wp.array[wp.vec3], way: wp.array[wp.vec3], ball_radius: float, longest: float,
+                           positions: wp.array[wp.vec3], applied: wp.array[wp.vec3], refresh: wp.array[wp.int32],
+                           held: wp.array[wp.int32]):
+    """`apply_truncation` for pairs searched along the ways of the vertices (`broadphase.Broadphase.detect`): each
+    vertex is kept within ``ball_radius`` of the segment from its anchor to ``anchor + way``, and ``refresh[0]`` is
+    set when that cut a step or a vertex ended there. With ``longest > 0`` (a hop, whose steps were no longer than
+    that when asked), ``held[0]`` is set when one is still as long: it may have farther to go."""
+    i = wp.tid()
+    point = origin[i]
+    step = displacement[i] * fractions[i]
+    if longest > 0.0 and wp.length(step) >= longest * REFRESH_SCALE:
+        wp.atomic_max(held, 0, 1)
+    o = point - anchor[i]
+    end = o + step
+    offset = way_offset(end, way[i])
+    if wp.length(offset) > ball_radius:
+        step = _leaves_way(o, step, way[i], ball_radius) * step
+        wp.atomic_max(refresh, 0, 1)
+    elif wp.length(offset) >= ball_radius * REFRESH_SCALE:
+        wp.atomic_max(refresh, 0, 1)
+    pos = point + step
+    positions[i] = pos
+    applied[i] = pos - point
 
 
 # --------------------------------------------------------------------------------------------------------------
@@ -1473,7 +1570,8 @@ def launch_truncate_vt(size, origin, displacement, faces, vt_vertex, vt_face, pa
     """The two passes of the VT truncation over the first ``size`` entries of the list: `truncate_vt`, then
     `truncate_vt_close`. ``close``: a `close_list` for ``size`` entries or more, empty (it is left empty)."""
     threads = _close_threads(size, vt_vertex, close)
-    wp.launch(truncate_vt, size, inputs=[origin, displacement, faces, vt_vertex, vt_face, pair_counts, gamma],
+    pairs = pair_threads(size, device)
+    wp.launch(truncate_vt, pairs, inputs=[origin, displacement, faces, vt_vertex, vt_face, pair_counts, gamma, pairs],
               outputs=[fractions, close], device=device)
     wp.launch(truncate_vt_close, threads,
               inputs=[origin, displacement, faces, vt_vertex, vt_face, gamma, close, threads], outputs=[fractions],
@@ -1485,7 +1583,8 @@ def launch_truncate_ee(size, origin, displacement, edges, ee_first, ee_second, p
                        close, device=None):
     """The two passes of the EE truncation, as `launch_truncate_vt`."""
     threads = _close_threads(size, ee_first, close)
-    wp.launch(truncate_ee, size, inputs=[origin, displacement, edges, ee_first, ee_second, pair_counts, gamma],
+    pairs = pair_threads(size, device)
+    wp.launch(truncate_ee, pairs, inputs=[origin, displacement, edges, ee_first, ee_second, pair_counts, gamma, pairs],
               outputs=[fractions, close], device=device)
     wp.launch(truncate_ee_close, threads,
               inputs=[origin, displacement, edges, ee_first, ee_second, gamma, close, threads], outputs=[fractions],
@@ -1570,6 +1669,8 @@ def launch_slide(origin, displacement, faces, edges, vt_vertex, vt_face, ee_firs
             raise ValueError(f"the slide's lists hold {lists.capacity} pairs: {size} are needed (see SlideLists)")
     size = vt_vertex.shape[0] + ee_first.shape[0]
     close_threads = max((size + CLOSE_SHARE - 1) // CLOSE_SHARE, min(size, CLOSE_THREADS), 1)
+    if wp.get_device(device).is_cuda:  # no more threads than `pair_threads` gives
+        close_threads = max(min(close_threads, pair_threads(size, device)), min(size, CLOSE_THREADS), 1)
     threads = max(min(size, CLOSE_THREADS), 1)
     near = [vt_lists.near, ee_lists.near, vt_lists.near_normal, vt_lists.near_point, ee_lists.near_normal,
             ee_lists.near_point]
@@ -1578,9 +1679,10 @@ def launch_slide(origin, displacement, faces, edges, vt_vertex, vt_face, ee_firs
               outputs=[b.proposal, b.changed, b.push, b.worst, vt_lists.near, ee_lists.near, vt_lists.close,
                        ee_lists.close], device=device)
     shared = [origin, b.proposal, displacement, faces, edges, vt_vertex, vt_face, ee_first, ee_second]
-    wp.launch(slide_gather, size,
+    gather = pair_threads(size, device)
+    wp.launch(slide_gather, gather,
               inputs=[origin, b.proposal, faces, edges, vt_vertex, vt_face, ee_first, ee_second, pair_counts, gamma],
-              outputs=near + close[:2] + [b.push, b.worst], device=device)
+              outputs=near + close[:2] + [b.push, b.worst, gather], device=device)
     wp.launch(slide_close, close_threads, inputs=shared + [gamma, close_threads, b.changed],
               outputs=close + [b.push, b.worst, fractions], device=device)
     for mode in [SLIDE_AGAIN] * (passes - 1) + [SLIDE_CUT]:
