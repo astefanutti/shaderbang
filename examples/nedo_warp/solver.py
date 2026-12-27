@@ -17,7 +17,8 @@ A step does::
     inertial = x + dt * v                      (no gravity: gravity is a term of the potential)
     guess    = inertial, moved down by the part of g dt^2 that the vertex really fell last step
     candidate = x, then moved toward the guess by DAT projections (up to 8, with a new detection whenever a
-                vertex reached the ball around its position at the last detection)
+                vertex reached the ball around its position at the last detection, or one that the last
+                projection moved is still inside a round collider)
     repeat `iterations` times:
         gradient of the potential at the candidate
         update, step scales = network(gradient, previous gradient, previous applied update, step scales)
@@ -406,6 +407,74 @@ def _keep_outside(colliders: wp.array[_energy.Collider], points: wp.array[wp.vec
     points[i] = x
 
 
+@wp.func
+def _round_gap_before(collider: _energy.Collider, x: wp.vec3):
+    """Signed distance of ``x`` to the round surface of a sphere, a cylinder or a cut sphere (its whole sphere) where
+    it was at the start of the step: its point moved back by ``linear`` and its radius by ``growth``."""
+    offset = x - (collider.point - collider.linear)
+    if collider.kind == _energy.COLLIDER_CYLINDER:
+        offset = offset - wp.dot(offset, collider.normal) * collider.normal
+    return wp.length(offset) - (collider.radius - collider.growth)
+
+
+@wp.kernel(enable_backward=False)
+def _keep_clear(colliders: wp.array[_energy.Collider], positions: wp.array[wp.vec3], points: wp.array[wp.vec3],
+                cloth_radius: float):
+    """`_keep_outside` for the start of the iterations, with one more rule for the round surfaces that move: a
+    point is kept as far out of the surface, where the step ends, as the vertex (``positions``) and the point were
+    from it where the step began, up to the room of one layer of cloth on the body (the body's contact radius and
+    the cloth's, ``cloth_radius``). The cloth that lies on a body goes with it, the gap of its contact and all.
+
+    Out of the body alone was not enough for cloth lying on other cloth: the body's move takes both layers onto
+    its new surface, the outer one gets there and the inner one, which the truncation keeps behind it, stays in
+    the body by the gap between them. With the gap kept, the outer layer leaves the inner one room, and
+    `_hop_again` lets the inner one follow it. Only the round surface: the flat face of a cut sphere and the
+    half-spaces push the point out to their surface, as before."""
+    i = wp.tid()
+    x = points[i]
+    start = positions[i]
+    for c in range(colliders.shape[0]):
+        collider = colliders[c]
+        if _round(collider):
+            distance, normal, motion = _energy.collider_surface(collider, x)
+            want = float(0.0)
+            round_part = True
+            if collider.kind == _energy.COLLIDER_CUT_SPHERE:  # the nearest point on the plane: the face or its rim
+                level = wp.dot(x - distance * normal - collider.point, collider.normal)
+                round_part = level < wp.min(collider.cut, collider.radius) - 1.0e-6 * wp.max(collider.radius, 1.0)
+            if round_part:
+                gap = wp.min(_round_gap_before(collider, start), _round_gap_before(collider, x))
+                want = wp.clamp(gap, 0.0, collider.contact_radius + cloth_radius)
+            if distance < want:
+                x = x + (want - distance) * normal
+    for c in range(colliders.shape[0]):
+        if colliders[c].kind == _energy.COLLIDER_HALF_SPACE:
+            distance, normal, motion = _energy.collider_surface(colliders[c], x)
+            if distance < 0.0:
+                x = x - distance * normal
+    points[i] = x
+
+
+@wp.kernel(enable_backward=False)
+def _hop_again(candidate: wp.array[wp.vec3], applied: wp.array[wp.vec3], colliders: wp.array[_energy.Collider],
+               refresh: wp.array[wp.int32]):
+    """Ask for another hop toward the start of the iterations, with a detection before it, when a vertex that the
+    last hop moved is still inside a round body. Only a vertex that reached its ball asks otherwise; one held back
+    by other cloth, behind a layer that the body pushed out, gets another share of its way at each detection (the
+    truncation lets it go part of the way to the plane between them)."""
+    i = wp.tid()
+    x = candidate[i]
+    eps = separation_eps(wp.max(1.0, wp.max(wp.abs(x))))
+    if wp.length(applied[i]) <= eps:
+        return
+    for c in range(colliders.shape[0]):
+        if _round(colliders[c]):
+            distance, normal, motion = _energy.collider_surface(colliders[c], x)
+            if distance < -eps:
+                wp.atomic_max(refresh, 0, 1)
+                return
+
+
 @wp.kernel(enable_backward=False)
 def _copy_flag(source: wp.array[wp.int32], target: wp.array[wp.int32]):
     target[0] = source[0]
@@ -741,6 +810,9 @@ class NedoSolver:
                   device=self.device)
         self._clip_displacement()
         self._project(self.scratch)  # not the history: the network must only see its own updates
+        if self.config.collider_truncation and self.broadphase is not None:
+            wp.launch(_hop_again, dim=self.vertex_count,
+                      inputs=[self.candidate, self.scratch, self._step_colliders, self.refresh], device=self.device)
 
     def step(self, index: int = 0, count: int = 1):
         """Advance by one time step: step ``index`` of the ``count`` steps of a frame."""
@@ -757,11 +829,12 @@ class NedoSolver:
                           dt * math.exp(-c.damping_rate * dt), dt, c.gravity * dt * dt,
                           _INIT_MODES[c.initialization], self.inertial, self.guess, self.candidate], device=d)
         if c.collider_truncation:  # the iterations start outside the colliders, even one that moved over the cloth
-            wp.launch(_keep_outside, dim=n, inputs=[colliders, self.guess], device=d)
+            wp.launch(_keep_clear, dim=n, inputs=[colliders, self.positions, self.guess, c.contact_radius], device=d)
         if contact:
             wp.capture_if(self.refresh, on_true=self._detect)
             # The way to the start of the iterations, in hops that each stay inside the ball of the last
-            # detection. A hop that did not reach the ball arrived: the next hops are skipped.
+            # detection. A hop that did not reach the ball arrived: the next hops are skipped, unless a vertex that
+            # it moved is still inside a round body (`_hop_again`).
             wp.launch(_set_flag, dim=1, inputs=[self.active, 1], device=d)
             for _ in range(c.predictor_passes):
                 wp.capture_if(self.active, on_true=self._predictor_pass)

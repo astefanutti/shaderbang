@@ -96,6 +96,14 @@ What differs from examples/cloth.py
   stiff tent again, winds a little more and stretches less in the
   press-and-turn, and mostly stays out of the sphere pressed down
   through it.
+- Air drag (airDrag): the velocity of every vertex decays at 0.9 per
+  second, the air of examples/cloth_nedo.py's default damping
+  (nedo_warp's AIR_DRAG); examples/cloth.py has none. Hanging from the
+  smallest sphere lifted clear of the ground, cloth that lags 20
+  degrees behind a quick move of 1 m swings back past straight by 2 to
+  9 degrees and hangs still within 2 to 4 s; without the air it swung
+  back by 17 to 20 degrees and was still moving 10 s later. The
+  swinging cloth then takes about half the pair searches.
 - --resolution N sets the cells along a side of the 6 m cloth: 200 by
   default (examples/cloth.py has 400; so does this file with
   --resolution 400, at two to seven times the frame time, the lift and
@@ -201,10 +209,11 @@ from OpenGL.GL import *
 from OpenGL.GLU import *
 
 # The contact step of the NeDO port (examples/nedo_warp)
-from nedo_warp import dat
+from nedo_warp import AIR_DRAG, dat
 from nedo_warp.broadphase import Broadphase
 from nedo_warp.geometry import separation_eps
 from nedo_warp.model import ClothModel
+from nedo_warp import broadphase as bp
 
 # The drawing, the same as examples/cloth_nedo.py's: cloth_look.py, next to this file.
 from cloth_look import draw_background, draw_cloth, draw_ground, draw_sphere, init_gl
@@ -238,6 +247,9 @@ if __name__ == "__main__":
         parser.error("--resolution must be at least 2")
 
 gravity = wp.vec3(0.0, -9.80665, 0.0)
+# Air drag [1/s]: the velocity of every vertex decays at this rate, as cloth moving through still air slows down
+# (the air of examples/cloth_nedo.py's default damping)
+airDrag = AIR_DRAG
 
 thickness = 0.001
 maxVelocity = 1e2
@@ -271,10 +283,16 @@ sphereSqueeze = 1800.0 * 1800.0 / 20.0
 groundFriction = 0.65
 
 # The contact step (examples/nedo_warp): pairs are searched within the query radius (set in Cloth._attach), and a
-# vertex goes at most gamma x radius / 2 from where it was at the last search. Each sub-step reaches its proposal
-# in at most contactHops projections, with a search between two whenever a vertex reached that distance.
+# vertex goes at most gamma x radius / 2 (its ball) from its anchor, where it was when it took it. Each sub-step
+# reaches its proposal in at most contactHops projections, with a search between two whenever a vertex reached its
+# ball (a vertex that a cut leaves short of its proposal would lose the rest of its move, and its speed with it). A
+# search gives a new anchor to the vertices past contactReanchor of their ball, and lists again their pairs and
+# their faces' and edges'; the others keep theirs. The whole cloth is searched when more than contactHotShare of
+# the vertices take a new anchor.
 contactGamma = 0.85
 contactHops = 3
+contactReanchor = 0.5
+contactHotShare = 0.125
 
 # The camera's near clipping plane [m] (Camera.init), where a pointer's ray starts (ray_from_screen): nothing
 # nearer the eye is drawn, nor picked. The depth buffer's 24 bits resolve about distance^2 / (nearPlane x 2^24):
@@ -285,6 +303,8 @@ nearPlane = 0.1
 
 wp.init()
 wp.set_device("cuda")
+# Nothing here is differentiated: no adjoint kernels to compile (as in nedo_warp's modules)
+wp.set_module_options({"enable_backward": False})
 
 
 class State(Flag):
@@ -375,6 +395,248 @@ def pressed_depth(p: wp.vec3, center: wp.vec3, radius: float):
     if depth <= 0.0:
         return -1.0
     return depth
+
+
+# The search around the vertices that took a new anchor (Cloth.search_around): nedo_warp's pair search for a few
+# vertices, faces and edges instead of all, on its grid, with its tests, searchLanes threads to a query (nedo_warp
+# gives a query 16: these queries are fewer).
+searchLanes = wp.constant(64)
+aroundBlocks = 4  # the threads of the search around: as many blocks of 256 as 4 x the multiprocessors
+
+
+@wp.func
+def around_vertex(v: int, lane: int, anchor: wp.array(dtype=wp.vec3), faces: wp.array2d(dtype=wp.int32),
+                  face_lo: wp.array(dtype=wp.vec3), face_hi: wp.array(dtype=wp.vec3),
+                  bucket_start: wp.array(dtype=wp.int32), entries: wp.array(dtype=wp.int32), entry_capacity: int,
+                  inv_cell: float, mask: wp.uint32, radius: float, pad: float, oversized: wp.array(dtype=wp.int32),
+                  oversized_counts: wp.array(dtype=wp.int32), over_capacity: int, use_filter: int,
+                  near_offsets: wp.array(dtype=wp.int32), near: wp.array(dtype=wp.int32),
+                  vt_vertex: wp.array(dtype=wp.int32), vt_face: wp.array(dtype=wp.int32),
+                  pair_counts: wp.array(dtype=wp.int32), vt_capacity: int):
+    # The faces near vertex v, all of them (as broadphase._query_vt for one vertex)
+    p = anchor[v]
+    if not bp._valid_point(p) or pair_counts[0] >= bp._COUNT_LIMIT:
+        return
+    radius_sq = radius * radius
+    reach = pad + bp._ROUNDING * bp._max_abs(p, p)
+    reach_sq = reach * reach
+    qlo = p - wp.vec3(reach)
+    qhi = p + wp.vec3(reach)
+    c0 = bp._cell(qlo, inv_cell)
+    c1 = bp._cell(qhi, inv_cell)
+    buffer = bp._vec_buffer()
+    n = int(0)
+    for iz in range(c0[2], c1[2] + 1):
+        for iy in range(c0[1], c1[1] + 1):
+            for ix in range(c0[0], c1[0] + 1):
+                b = bp._bucket(ix, iy, iz, mask)
+                begin = wp.min(bucket_start[b], entry_capacity)
+                end = wp.min(bucket_start[b + 1], entry_capacity)
+                for k in range(begin + lane, end, searchLanes):
+                    f = entries[k]
+                    flo = face_lo[f]
+                    fhi = face_hi[f]
+                    corner = wp.max(qlo, flo)
+                    upper = wp.min(qhi, fhi)
+                    if corner[0] > upper[0] or corner[1] > upper[1] or corner[2] > upper[2]:
+                        continue
+                    rc = bp._cell(corner, inv_cell)
+                    if rc[0] != ix or rc[1] != iy or rc[2] != iz:
+                        continue
+                    if bp._box_gap_sq(p, p, flo, fhi) >= reach_sq:
+                        continue
+                    if bp._accept_vt(v, p, f, anchor, faces, use_filter, near_offsets, near, radius_sq):
+                        buffer[n] = f
+                        n += 1
+                        if n == bp._PAIR_BUFFER:
+                            bp._flush_vt(v, buffer, n, vt_vertex, vt_face, pair_counts, vt_capacity)
+                            n = 0
+    for k in range(lane, wp.min(oversized_counts[0], over_capacity), searchLanes):
+        f = oversized[k]
+        if bp._box_gap_sq(p, p, face_lo[f], face_hi[f]) >= reach_sq:
+            continue
+        if bp._accept_vt(v, p, f, anchor, faces, use_filter, near_offsets, near, radius_sq):
+            buffer[n] = f
+            n += 1
+            if n == bp._PAIR_BUFFER:
+                bp._flush_vt(v, buffer, n, vt_vertex, vt_face, pair_counts, vt_capacity)
+                n = 0
+    if n > 0:
+        bp._flush_vt(v, buffer, n, vt_vertex, vt_face, pair_counts, vt_capacity)
+
+
+@wp.func
+def near_face(w: int, e2: int, f: int, owner: wp.array(dtype=wp.int32), hot: wp.array(dtype=wp.int32),
+              anchor: wp.array(dtype=wp.vec3), faces: wp.array2d(dtype=wp.int32), flo: wp.vec3, fhi: wp.vec3,
+              pad: float, use_filter: int, near_offsets: wp.array(dtype=wp.int32), near: wp.array(dtype=wp.int32),
+              radius_sq: float):
+    # Vertex w, an end of edge e2, against face f: once, through the one edge that carries w (owner), and only if
+    # w did not take a new anchor (else its own query lists the pair); the tests of broadphase._query_vt
+    if owner[w] != e2 or hot[w] != 0:
+        return False
+    p = anchor[w]
+    if not bp._valid_point(p):
+        return False
+    reach = pad + bp._ROUNDING * bp._max_abs(p, p)
+    if bp._box_gap_sq(p, p, flo, fhi) >= reach * reach:
+        return False
+    return bp._accept_vt(w, p, f, anchor, faces, use_filter, near_offsets, near, radius_sq)
+
+
+@wp.func
+def around_flush_face(f: int, buffer: bp._vec_buffer, n: int, vt_vertex: wp.array(dtype=wp.int32),
+                      vt_face: wp.array(dtype=wp.int32), pair_counts: wp.array(dtype=wp.int32), capacity: int):
+    # Store the buffered vertices against face f (as broadphase._flush_vt stores faces against a vertex)
+    base = bp._reserve(pair_counts, 0, n)
+    if base >= 0:
+        for j in range(n):
+            slot = base + j
+            if slot < capacity:
+                vt_vertex[slot] = buffer[j]
+                vt_face[slot] = f
+
+
+@wp.func
+def around_face(f: int, lane: int, anchor: wp.array(dtype=wp.vec3), faces: wp.array2d(dtype=wp.int32),
+                edges: wp.array2d(dtype=wp.int32), owner: wp.array(dtype=wp.int32), hot: wp.array(dtype=wp.int32),
+                face_lo: wp.array(dtype=wp.vec3), face_hi: wp.array(dtype=wp.vec3),
+                face_status: wp.array(dtype=wp.int32), edge_lo: wp.array(dtype=wp.vec3),
+                edge_hi: wp.array(dtype=wp.vec3), bucket_start: wp.array(dtype=wp.int32),
+                entries: wp.array(dtype=wp.int32), entry_capacity: int, table_size: int, inv_cell: float,
+                mask: wp.uint32, radius: float, pad: float, oversized: wp.array(dtype=wp.int32),
+                oversized_counts: wp.array(dtype=wp.int32), over_capacity: int, use_filter: int,
+                near_offsets: wp.array(dtype=wp.int32), near: wp.array(dtype=wp.int32),
+                vt_vertex: wp.array(dtype=wp.int32), vt_face: wp.array(dtype=wp.int32),
+                pair_counts: wp.array(dtype=wp.int32), vt_capacity: int):
+    # The vertices near face f that kept their anchor, found through the edges that carry them (the grid holds
+    # faces and edges, no vertices). Not for a face in nedo_warp's oversized list (Cloth.wide_pairs).
+    if face_status[f] != 1 or pair_counts[0] >= bp._COUNT_LIMIT:
+        return
+    radius_sq = radius * radius
+    flo = face_lo[f]
+    fhi = face_hi[f]
+    # wide enough for each vertex's own reach (near_face) at up to this reach from the face
+    reach = pad + 2.0 * bp._ROUNDING * (bp._max_abs(flo, fhi) + pad)
+    qlo = flo - wp.vec3(reach)
+    qhi = fhi + wp.vec3(reach)
+    c0 = bp._cell(qlo, inv_cell)
+    c1 = bp._cell(qhi, inv_cell)
+    buffer = bp._vec_buffer()
+    n = int(0)
+    for iz in range(c0[2], c1[2] + 1):
+        for iy in range(c0[1], c1[1] + 1):
+            for ix in range(c0[0], c1[0] + 1):
+                bucket = table_size + bp._bucket(ix, iy, iz, mask)
+                begin = wp.min(bucket_start[bucket], entry_capacity)
+                end = wp.min(bucket_start[bucket + 1], entry_capacity)
+                for k in range(begin + lane, end, searchLanes):
+                    e2 = entries[k]
+                    lo2 = edge_lo[e2]
+                    hi2 = edge_hi[e2]
+                    corner = wp.max(qlo, lo2)
+                    upper = wp.min(qhi, hi2)
+                    if corner[0] > upper[0] or corner[1] > upper[1] or corner[2] > upper[2]:
+                        continue
+                    rc = bp._cell(corner, inv_cell)
+                    if rc[0] != ix or rc[1] != iy or rc[2] != iz:
+                        continue
+                    for end_k in range(2):
+                        w = edges[e2, end_k]
+                        if near_face(w, e2, f, owner, hot, anchor, faces, flo, fhi, pad, use_filter, near_offsets,
+                                     near, radius_sq):
+                            buffer[n] = w
+                            n += 1
+                            if n == bp._PAIR_BUFFER:
+                                around_flush_face(f, buffer, n, vt_vertex, vt_face, pair_counts, vt_capacity)
+                                n = 0
+    for k in range(lane, wp.min(oversized_counts[1], over_capacity), searchLanes):
+        e2 = oversized[over_capacity + k]
+        for end_k in range(2):
+            w = edges[e2, end_k]
+            if near_face(w, e2, f, owner, hot, anchor, faces, flo, fhi, pad, use_filter, near_offsets, near,
+                         radius_sq):
+                buffer[n] = w
+                n += 1
+                if n == bp._PAIR_BUFFER:
+                    around_flush_face(f, buffer, n, vt_vertex, vt_face, pair_counts, vt_capacity)
+                    n = 0
+    if n > 0:
+        around_flush_face(f, buffer, n, vt_vertex, vt_face, pair_counts, vt_capacity)
+
+
+@wp.func
+def around_edge(e: int, lane: int, anchor: wp.array(dtype=wp.vec3), edges: wp.array2d(dtype=wp.int32),
+                hot: wp.array(dtype=wp.int32), edge_lo: wp.array(dtype=wp.vec3), edge_hi: wp.array(dtype=wp.vec3),
+                edge_status: wp.array(dtype=wp.int32), bucket_start: wp.array(dtype=wp.int32),
+                entries: wp.array(dtype=wp.int32), entry_capacity: int, table_size: int, inv_cell: float,
+                mask: wp.uint32, radius: float, pad: float, epsilon: float, oversized: wp.array(dtype=wp.int32),
+                oversized_counts: wp.array(dtype=wp.int32), over_capacity: int, use_filter: int,
+                near_offsets: wp.array(dtype=wp.int32), near: wp.array(dtype=wp.int32),
+                ee_first: wp.array(dtype=wp.int32), ee_second: wp.array(dtype=wp.int32),
+                pair_counts: wp.array(dtype=wp.int32), ee_capacity: int):
+    # The edges near edge e (as broadphase._query_ee for one edge): those that kept their anchors, and those that
+    # took a new one with a larger id (each couple once). Not for an edge in nedo_warp's oversized list
+    # (Cloth.wide_pairs).
+    if edge_status[e] != 1 or pair_counts[1] >= bp._COUNT_LIMIT:
+        return
+    a = edges[e, 0]
+    b = edges[e, 1]
+    p = anchor[a]
+    q = anchor[b]
+    lo = edge_lo[e]
+    hi = edge_hi[e]
+    radius_sq = radius * radius
+    reach = pad + bp._ROUNDING * bp._max_abs(lo, hi)
+    reach_sq = reach * reach
+    qlo = lo - wp.vec3(reach)
+    qhi = hi + wp.vec3(reach)
+    c0 = bp._cell(qlo, inv_cell)
+    c1 = bp._cell(qhi, inv_cell)
+    buffer = bp._vec_buffer()
+    n = int(0)
+    for iz in range(c0[2], c1[2] + 1):
+        for iy in range(c0[1], c1[1] + 1):
+            for ix in range(c0[0], c1[0] + 1):
+                bucket = table_size + bp._bucket(ix, iy, iz, mask)
+                begin = wp.min(bucket_start[bucket], entry_capacity)
+                end = wp.min(bucket_start[bucket + 1], entry_capacity)
+                for k in range(begin + lane, end, searchLanes):
+                    e2 = entries[k]
+                    if e2 < e and hot[edges[e2, 0]] + hot[edges[e2, 1]] > 0:
+                        continue
+                    lo2 = edge_lo[e2]
+                    hi2 = edge_hi[e2]
+                    corner = wp.max(qlo, lo2)
+                    upper = wp.min(qhi, hi2)
+                    if corner[0] > upper[0] or corner[1] > upper[1] or corner[2] > upper[2]:
+                        continue
+                    rc = bp._cell(corner, inv_cell)
+                    if rc[0] != ix or rc[1] != iy or rc[2] != iz:
+                        continue
+                    if bp._box_gap_sq(lo, hi, lo2, hi2) >= reach_sq:
+                        continue
+                    if bp._accept_ee(a, b, p, q, e2, anchor, edges, use_filter, near_offsets, near, radius,
+                                     radius_sq, epsilon):
+                        buffer[n] = e2
+                        n += 1
+                        if n == bp._PAIR_BUFFER:
+                            bp._flush_ee(e, buffer, n, ee_first, ee_second, pair_counts, ee_capacity)
+                            n = 0
+    for k in range(lane, wp.min(oversized_counts[1], over_capacity), searchLanes):
+        e2 = oversized[over_capacity + k]
+        if e2 < e and hot[edges[e2, 0]] + hot[edges[e2, 1]] > 0:
+            continue
+        if bp._box_gap_sq(lo, hi, edge_lo[e2], edge_hi[e2]) >= reach_sq:
+            continue
+        if bp._accept_ee(a, b, p, q, e2, anchor, edges, use_filter, near_offsets, near, radius, radius_sq,
+                         epsilon):
+            buffer[n] = e2
+            n += 1
+            if n == bp._PAIR_BUFFER:
+                bp._flush_ee(e, buffer, n, ee_first, ee_second, pair_counts, ee_capacity)
+                n = 0
+    if n > 0:
+        bp._flush_ee(e, buffer, n, ee_first, ee_second, pair_counts, ee_capacity)
 
 
 class Cloth(Input):
@@ -631,6 +893,7 @@ class Cloth(Input):
     @wp.kernel
     def integrate(
             dt: float,
+            air: float,
             inv_mass: wp.array(dtype=float),
             pos: wp.array(dtype=wp.vec3),
             prev_pos: wp.array(dtype=wp.vec3),
@@ -670,7 +933,8 @@ class Cloth(Input):
                 c += thickness * n
                 p = c
 
-        vp = vel[tid] + gravity * dt
+        # The air slows it down by `air` over the sub-step (airDrag)
+        vp = vel[tid] * air + gravity * dt
         q = p + vp * dt
         center += dc
         radius += dr
@@ -1285,9 +1549,300 @@ class Cloth(Input):
     @wp.kernel
     def searched(
             refresh: wp.array(dtype=wp.int32),
+            hot_count: wp.array(dtype=wp.int32),
             counters: wp.array(dtype=wp.int32)):
         refresh[0] = 0
         counters[1] = counters[1] + 1
+        counters[3] = counters[3] + hot_count[0]
+
+    @staticmethod
+    @wp.kernel
+    def searched_whole(whole: wp.array(dtype=wp.int32), counters: wp.array(dtype=wp.int32)):
+        whole[0] = 0
+        counters[2] = counters[2] + 1
+
+    @staticmethod
+    @wp.kernel
+    def reanchor(pos: wp.array(dtype=wp.vec3), moved: wp.array(dtype=wp.vec3), anchor: wp.array(dtype=wp.vec3),
+                 reach: float, hot: wp.array(dtype=wp.int32), hot_list: wp.array(dtype=wp.int32),
+                 hot_count: wp.array(dtype=wp.int32)):
+        # The vertices past `reach` from their anchor (those that reached their ball, and the others half way
+        # there: they would soon ask again; `moved`: where the last projection took them, before the guard sent some
+        # back) take a new anchor where they are, and are listed for the search around them
+        i = wp.tid()
+        h = int(0)
+        if wp.length(pos[i] - anchor[i]) >= reach or wp.length(moved[i] - anchor[i]) >= reach:
+            h = 1
+            anchor[i] = pos[i]
+            slot = wp.atomic_add(hot_count, 0, 1)
+            if slot < hot_list.shape[0]:
+                hot_list[slot] = i
+        hot[i] = h
+
+    @staticmethod
+    @wp.kernel
+    def choose_search(hot_count: wp.array(dtype=wp.int32), capacity: int, incomplete: wp.array(dtype=wp.int32),
+                      whole: wp.array(dtype=wp.int32)):
+        # The whole cloth is searched when its lists are incomplete, or when more vertices took a new anchor than
+        # the search around them takes (`whole` may also be set already: the first search, a reset, lists grown)
+        if hot_count[0] > capacity or incomplete[0] != 0:
+            whole[0] = 1
+
+    @staticmethod
+    @wp.kernel
+    def keep_pairs(hot: wp.array(dtype=wp.int32), faces: wp.array2d(dtype=wp.int32),
+                   edges: wp.array2d(dtype=wp.int32), vt_vertex: wp.array(dtype=wp.int32),
+                   vt_face: wp.array(dtype=wp.int32), ee_first: wp.array(dtype=wp.int32),
+                   ee_second: wp.array(dtype=wp.int32), pair_counts: wp.array(dtype=wp.int32), threads: int,
+                   keep_a: wp.array(dtype=wp.int32), keep_b: wp.array(dtype=wp.int32), kept: wp.array(dtype=wp.int32)):
+        # The listed pairs without a vertex that took a new anchor, copied to keep_a, keep_b (the vertex-triangle
+        # pairs from the start, the edge-edge pairs from the end, kept[0] and kept[1] of them); the search around
+        # those vertices lists again theirs that are near at the new anchors. Thread t takes a run of entries.
+        nvt = wp.min(pair_counts[0], vt_vertex.shape[0])
+        nee = wp.min(pair_counts[1], ee_first.shape[0])
+        t = int(wp.tid())
+        for kind in range(2):
+            count = nvt
+            if kind == 1:
+                count = nee
+            run = (count + threads - 1) // threads
+            begin = wp.min(t * run, count)
+            end = wp.min(begin + run, count)
+            n = int(0)
+            for entry in range(begin, end):
+                if Cloth.untouched(kind, entry, hot, faces, edges, vt_vertex, vt_face, ee_first, ee_second):
+                    n += 1
+            if n == 0:
+                continue
+            slot = wp.atomic_add(kept, kind, n)
+            for entry in range(begin, end):
+                if Cloth.untouched(kind, entry, hot, faces, edges, vt_vertex, vt_face, ee_first, ee_second):
+                    if kind == 0:
+                        keep_a[slot] = vt_vertex[entry]
+                        keep_b[slot] = vt_face[entry]
+                    else:
+                        keep_a[keep_a.shape[0] - 1 - slot] = ee_first[entry]
+                        keep_b[keep_b.shape[0] - 1 - slot] = ee_second[entry]
+                    slot += 1
+
+    @staticmethod
+    @wp.func
+    def untouched(kind: int, entry: int, hot: wp.array(dtype=wp.int32), faces: wp.array2d(dtype=wp.int32),
+                  edges: wp.array2d(dtype=wp.int32), vt_vertex: wp.array(dtype=wp.int32),
+                  vt_face: wp.array(dtype=wp.int32), ee_first: wp.array(dtype=wp.int32),
+                  ee_second: wp.array(dtype=wp.int32)):
+        # Whether no vertex of pair `entry` of list `kind` (0 vertex-triangle, 1 edge-edge) took a new anchor
+        if kind == 0:
+            f = vt_face[entry]
+            return hot[vt_vertex[entry]] + hot[faces[f, 0]] + hot[faces[f, 1]] + hot[faces[f, 2]] == 0
+        a = ee_first[entry]
+        b = ee_second[entry]
+        return hot[edges[a, 0]] + hot[edges[a, 1]] + hot[edges[b, 0]] + hot[edges[b, 1]] == 0
+
+    @staticmethod
+    @wp.kernel
+    def restore_pairs(keep_a: wp.array(dtype=wp.int32), keep_b: wp.array(dtype=wp.int32),
+                      kept: wp.array(dtype=wp.int32), threads: int, vt_vertex: wp.array(dtype=wp.int32),
+                      vt_face: wp.array(dtype=wp.int32), ee_first: wp.array(dtype=wp.int32),
+                      ee_second: wp.array(dtype=wp.int32), pair_counts: wp.array(dtype=wp.int32)):
+        # The kept pairs back in the lists, which the search around the vertices then extends
+        t = int(wp.tid())
+        nvt = kept[0]
+        count = nvt + kept[1]
+        entry = t
+        while entry < count:
+            if entry < nvt:
+                vt_vertex[entry] = keep_a[entry]
+                vt_face[entry] = keep_b[entry]
+            else:
+                pair = entry - nvt
+                ee_first[pair] = keep_a[keep_a.shape[0] - 1 - pair]
+                ee_second[pair] = keep_b[keep_b.shape[0] - 1 - pair]
+            entry += threads
+        if t == 0:
+            pair_counts[0] = nvt
+            pair_counts[1] = kept[1]
+
+    @staticmethod
+    @wp.kernel
+    def gather_queries(faces: wp.array2d(dtype=wp.int32), edges: wp.array2d(dtype=wp.int32),
+                       hot: wp.array(dtype=wp.int32), hot_list: wp.array(dtype=wp.int32),
+                       hot_count: wp.array(dtype=wp.int32), vertex_faces: wp.array(dtype=wp.int32),
+                       vertex_edges: wp.array(dtype=wp.int32), face_slots: int, edge_slots: int,
+                       face_status: wp.array(dtype=wp.int32), edge_status: wp.array(dtype=wp.int32), threads: int,
+                       queries: wp.array(dtype=wp.int32), query_count: wp.array(dtype=wp.int32),
+                       wide_queries: wp.array(dtype=wp.int32), wide_count: wp.array(dtype=wp.int32),
+                       whole: wp.array(dtype=wp.int32)):
+        # The queries of the search around the vertices that took a new anchor: each such vertex (4 v), and each of
+        # their faces (4 f + 1) and edges (4 e + 2), taken by the first of its vertices that took one. Item (j, s)
+        # of listed vertex j is its own query (s = 0), its face s - 1 (vertex_faces, face_slots a vertex, -1 where
+        # it has fewer) or its edge s - 1 - face_slots. A face or an edge wider than the grid's cells (in nedo_warp's
+        # oversized list) would visit too many of them: it goes to the list of wide queries.
+        slots = 1 + face_slots + edge_slots
+        items = wp.min(hot_count[0], hot_list.shape[0]) * slots
+        item = int(wp.tid())
+        while item < items:
+            j = item // slots
+            s = item - j * slots
+            item += threads
+            u = hot_list[j]
+            code = int(-1)
+            if s == 0:
+                code = 4 * u
+            elif s <= face_slots:
+                f = vertex_faces[u * face_slots + s - 1]
+                if f >= 0:
+                    first = faces[f, 2]
+                    if hot[faces[f, 0]] != 0:
+                        first = faces[f, 0]
+                    elif hot[faces[f, 1]] != 0:
+                        first = faces[f, 1]
+                    if first == u and face_status[f] != 0:
+                        code = 4 * f + 1
+            else:
+                e = vertex_edges[u * edge_slots + s - 1 - face_slots]
+                if e >= 0:
+                    first = edges[e, 1]
+                    if hot[edges[e, 0]] != 0:
+                        first = edges[e, 0]
+                    if first == u and edge_status[e] != 0:
+                        code = 4 * e + 2
+            if code >= 0:
+                wide = (code % 4 == 1 and face_status[code // 4] == 2) or (code % 4 == 2 and edge_status[code // 4] == 2)
+                if wide:
+                    # wider than nedo_warp's max_span: every vertex or edge looks at it instead (wide_pairs)
+                    slot = wp.atomic_add(wide_count, 0, 1)
+                    if slot < wide_queries.shape[0]:
+                        wide_queries[slot] = code
+                    else:
+                        whole[0] = 1
+                else:
+                    queries[wp.atomic_add(query_count, 0, 1)] = code
+
+    @staticmethod
+    @wp.kernel
+    def search_around(anchor: wp.array(dtype=wp.vec3), faces: wp.array2d(dtype=wp.int32),
+                      edges: wp.array2d(dtype=wp.int32), hot: wp.array(dtype=wp.int32),
+                      queries: wp.array(dtype=wp.int32), query_count: wp.array(dtype=wp.int32),
+                      owner: wp.array(dtype=wp.int32), face_lo: wp.array(dtype=wp.vec3),
+                      face_hi: wp.array(dtype=wp.vec3), face_status: wp.array(dtype=wp.int32),
+                      edge_lo: wp.array(dtype=wp.vec3), edge_hi: wp.array(dtype=wp.vec3),
+                      edge_status: wp.array(dtype=wp.int32), bucket_start: wp.array(dtype=wp.int32),
+                      entries: wp.array(dtype=wp.int32), entry_capacity: int, table_size: int, inv_cell: float,
+                      mask: wp.uint32, radius: float, pad: float, epsilon: float, oversized: wp.array(dtype=wp.int32),
+                      oversized_counts: wp.array(dtype=wp.int32), over_capacity: int, use_filter: int,
+                      near_offsets: wp.array(dtype=wp.int32), near: wp.array(dtype=wp.int32),
+                      vt_vertex: wp.array(dtype=wp.int32), vt_face: wp.array(dtype=wp.int32),
+                      ee_first: wp.array(dtype=wp.int32), ee_second: wp.array(dtype=wp.int32),
+                      pair_counts: wp.array(dtype=wp.int32), vt_capacity: int, ee_capacity: int, groups: int,
+                      whole: wp.array(dtype=wp.int32)):
+        # The queries gathered (gather_queries), at the anchors, searchLanes threads to a query
+        if whole[0] != 0:
+            return
+        t = int(wp.tid())
+        group = t // searchLanes
+        lane = t - group * searchLanes
+        q = group
+        while q < query_count[0]:
+            code = queries[q]
+            q += groups
+            kind = code % 4
+            if kind == 0:
+                around_vertex(code // 4, lane, anchor, faces, face_lo, face_hi, bucket_start, entries,
+                              entry_capacity, inv_cell, mask, radius, pad, oversized, oversized_counts, over_capacity,
+                              use_filter, near_offsets, near, vt_vertex, vt_face, pair_counts, vt_capacity)
+            elif kind == 1:
+                around_face(code // 4, lane, anchor, faces, edges, owner, hot, face_lo, face_hi, face_status,
+                            edge_lo, edge_hi, bucket_start, entries, entry_capacity, table_size, inv_cell, mask,
+                            radius, pad, oversized, oversized_counts, over_capacity, use_filter, near_offsets, near,
+                            vt_vertex, vt_face, pair_counts, vt_capacity)
+            else:
+                around_edge(code // 4, lane, anchor, edges, hot, edge_lo, edge_hi, edge_status, bucket_start,
+                            entries, entry_capacity, table_size, inv_cell, mask, radius, pad, epsilon, oversized,
+                            oversized_counts, over_capacity, use_filter, near_offsets, near, ee_first, ee_second,
+                            pair_counts, ee_capacity)
+
+    @staticmethod
+    @wp.kernel
+    def wide_pairs(anchor: wp.array(dtype=wp.vec3), faces: wp.array2d(dtype=wp.int32),
+                    edges: wp.array2d(dtype=wp.int32), hot: wp.array(dtype=wp.int32),
+                    wide_queries: wp.array(dtype=wp.int32), wide_count: wp.array(dtype=wp.int32),
+                    face_lo: wp.array(dtype=wp.vec3), face_hi: wp.array(dtype=wp.vec3),
+                    edge_lo: wp.array(dtype=wp.vec3), edge_hi: wp.array(dtype=wp.vec3),
+                    edge_status: wp.array(dtype=wp.int32), radius: float, pad: float, epsilon: float,
+                    use_filter: int, near_offsets: wp.array(dtype=wp.int32), near: wp.array(dtype=wp.int32),
+                    vt_vertex: wp.array(dtype=wp.int32), vt_face: wp.array(dtype=wp.int32),
+                    ee_first: wp.array(dtype=wp.int32), ee_second: wp.array(dtype=wp.int32),
+                    pair_counts: wp.array(dtype=wp.int32), vt_capacity: int, ee_capacity: int,
+                    vertex_count: int):
+        # The wide faces and edges of the search around the vertices, from the other side: thread t < vertex_count
+        # is vertex t against the wide faces (a vertex that took a new anchor found them itself, in nedo_warp's
+        # oversized list), the others are edge t - vertex_count against the wide edges (of two edges that took a new
+        # anchor, the smaller id takes the pair, as in around_edge). nedo_warp's tests.
+        count = wp.min(wide_count[0], wide_queries.shape[0])
+        t = int(wp.tid())
+        radius_sq = radius * radius
+        if t < vertex_count:
+            if hot[t] != 0:
+                return
+            p = anchor[t]
+            if not bp._valid_point(p):
+                return
+            reach = pad + bp._ROUNDING * bp._max_abs(p, p)
+            for k in range(count):
+                code = wide_queries[k]
+                if code % 4 != 1:
+                    continue
+                f = code // 4
+                if bp._box_gap_sq(p, p, face_lo[f], face_hi[f]) >= reach * reach:
+                    continue
+                if bp._accept_vt(t, p, f, anchor, faces, use_filter, near_offsets, near, radius_sq):
+                    slot = bp._reserve(pair_counts, 0, 1)
+                    if slot >= 0 and slot < vt_capacity:
+                        vt_vertex[slot] = t
+                        vt_face[slot] = f
+            return
+        e2 = t - vertex_count
+        if edge_status[e2] == 0:
+            return
+        hot2 = hot[edges[e2, 0]] + hot[edges[e2, 1]] > 0
+        c = anchor[edges[e2, 0]]
+        d = anchor[edges[e2, 1]]
+        lo2 = edge_lo[e2]
+        hi2 = edge_hi[e2]
+        for k in range(count):
+            code = wide_queries[k]
+            if code % 4 != 2:
+                continue
+            e = code // 4
+            if e2 == e or (hot2 and e2 < e):
+                continue
+            # the reach of the wide edge's own query (as around_edge)
+            lo = edge_lo[e]
+            hi = edge_hi[e]
+            reach = pad + bp._ROUNDING * bp._max_abs(lo, hi)
+            if bp._box_gap_sq(lo, hi, lo2, hi2) >= reach * reach:
+                continue
+            a = edges[e, 0]
+            b = edges[e, 1]
+            if bp._accept_ee(a, b, anchor[a], anchor[b], e2, anchor, edges, use_filter, near_offsets, near, radius,
+                             radius_sq, epsilon):
+                slot = bp._reserve(pair_counts, 1, 1)
+                if slot >= 0 and slot < ee_capacity:
+                    ee_first[slot] = wp.min(e, e2)
+                    ee_second[slot] = wp.max(e, e2)
+
+    @staticmethod
+    @wp.kernel
+    def searched_around(pair_counts: wp.array(dtype=wp.int32), vt_capacity: int, ee_capacity: int,
+                        overflow: wp.array(dtype=wp.int32), whole: wp.array(dtype=wp.int32)):
+        # A list that the search around the vertices filled up, or a grid that overflowed: the whole cloth is
+        # searched again (which leaves the lists without the dropped entries, or marks them incomplete)
+        if pair_counts[0] > vt_capacity or pair_counts[1] > ee_capacity:
+            whole[0] = 1
+        for k in range(4):
+            if overflow[k] > 0:
+                whole[0] = 1
 
     @staticmethod
     @wp.kernel
@@ -1449,6 +2004,7 @@ class Cloth(Input):
                       dim=self.numParticles,
                       inputs=[
                           dt,
+                          math.exp(-airDrag * dt),
                           self.invMass,
                           self.pos,
                           self.prevPos,
@@ -1552,9 +2108,92 @@ class Cloth(Input):
         self.project()
 
     def search_pairs(self):
+        # The vertices past contactReanchor of their ball take a new anchor where they are, and the pairs are
+        # searched again around them only: theirs, their faces' and their edges' (the others' pairs at their anchors
+        # did not change). The whole cloth is searched when too many took one, and to start.
+        self.hotCount.zero_()
+        wp.launch(Cloth.reanchor, dim=self.numParticles,
+                  inputs=[self.pos, self.moved, self.anchor, contactReanchor * self.ballRadius, self.hot,
+                          self.hotList, self.hotCount])
+        wp.launch(Cloth.choose_search, dim=1,
+                  inputs=[self.hotCount, self.hotList.shape[0], self.broadphase.incomplete, self.whole])
+        wp.capture_if(self.whole, on_false=self.search_hot)
+        wp.capture_if(self.whole, on_true=self.search_whole)
+        wp.launch(kernel=Cloth.searched, dim=1, inputs=[self.refresh, self.hotCount, self.counters])
+
+    def search_whole(self):
         self.broadphase.detect(self.pos)
         wp.copy(self.anchor, self.pos)
-        wp.launch(kernel=Cloth.searched, dim=1, inputs=[self.refresh, self.counters])
+        wp.launch(Cloth.searched_whole, dim=1, inputs=[self.whole, self.counters])
+
+    def search_wide(self):
+        b = self.broadphase
+        wp.launch(Cloth.wide_pairs, dim=self.numParticles + self.model.edge_count,
+                  inputs=[self.anchor, self.model.faces_wp, self.model.edges_wp, self.hot, self.wideQueries,
+                          self.wideCount, b.face_lo, b.face_hi, b.edge_lo, b.edge_hi, b.edge_status, b.query_radius,
+                          b.pad, b.edge_epsilon, 1 if b.rings >= 2 else 0, b.near_offsets_wp, b.near_wp,
+                          b.vt_vertex, b.vt_face, b.ee_first, b.ee_second, b.pair_counts, b.vt_capacity,
+                          b.ee_capacity, self.numParticles])
+
+    def bin_anchors(self):
+        # The first half of nedo_warp's Broadphase.detect, at the anchors: the boxes of the faces and edges, its
+        # oversized lists and its grid, without its queries (the pair lists are left as they are)
+        b = self.broadphase
+        mask = wp.uint32(b.table_size - 1)
+        inv_cell = 1.0 / b.cell_size
+        faces, edges = self.model.faces_wp, self.model.edges_wp
+        cap = b.oversized_capacity
+        b.bucket_count.zero_()
+        b.overflow.zero_()
+        b.oversized_counts.zero_()
+        wp.launch(bp._bin_faces, dim=self.model.face_count, block_dim=bp.BLOCK_DIM,
+                  inputs=[self.anchor, faces, inv_cell, mask, b.max_span, b.face_lo, b.face_hi, b.face_status,
+                          b.oversized, b.oversized_counts, cap, b.overflow, b.bucket_count])
+        wp.launch(bp._bin_edges, dim=self.model.edge_count, block_dim=bp.BLOCK_DIM,
+                  inputs=[self.anchor, edges, inv_cell, mask, b.max_span, b.table_size, b.edge_lo, b.edge_hi,
+                          b.edge_status, b.oversized, b.oversized_counts, cap, b.overflow, b.bucket_count])
+        wp.launch_tiled(bp._scan_blocks, dim=[b._scan_blocks], block_dim=bp.BLOCK_DIM,
+                        inputs=[b.bucket_count, b.bucket_start, b._block_sums])
+        wp.launch_tiled(bp._scan_sums, dim=[1], block_dim=bp.BLOCK_DIM, inputs=[b._block_sums, b._block_offsets])
+        wp.launch(bp._scan_add, dim=b.bucket_start.shape[0], block_dim=bp.BLOCK_DIM,
+                  inputs=[b.bucket_start, b._block_offsets])
+        wp.launch(bp._scatter, dim=self.model.face_count, block_dim=bp.BLOCK_DIM,
+                  inputs=[b.face_lo, b.face_hi, b.face_status, inv_cell, mask, 0, 0, b.bucket_start, b.bucket_count,
+                          b.entries, b.entry_capacity, b.overflow])
+        wp.launch(bp._scatter, dim=self.model.edge_count, block_dim=bp.BLOCK_DIM,
+                  inputs=[b.edge_lo, b.edge_hi, b.edge_status, inv_cell, mask, b.table_size, 1, b.bucket_start,
+                          b.bucket_count, b.entries, b.entry_capacity, b.overflow])
+
+    def search_hot(self):
+        b = self.broadphase
+        threads = 256 * self.blocks
+        faces, edges = self.model.faces_wp, self.model.edges_wp
+        self.kept.zero_()
+        wp.launch(Cloth.keep_pairs, dim=threads,
+                  inputs=[self.hot, faces, edges, b.vt_vertex, b.vt_face, b.ee_first, b.ee_second, b.pair_counts,
+                          threads, self.keepA, self.keepB, self.kept])
+        wp.launch(Cloth.restore_pairs, dim=8 * threads,
+                  inputs=[self.keepA, self.keepB, self.kept, 8 * threads, b.vt_vertex, b.vt_face, b.ee_first,
+                          b.ee_second, b.pair_counts])
+        self.bin_anchors()
+        self.queryCount.zero_()
+        self.wideCount.zero_()
+        wp.launch(Cloth.gather_queries, dim=threads,
+                  inputs=[faces, edges, self.hot, self.hotList, self.hotCount, self.vertexFaces, self.vertexEdges,
+                          self.faceSlots, self.edgeSlots, b.face_status, b.edge_status, threads, self.queries,
+                          self.queryCount, self.wideQueries, self.wideCount, self.whole])
+        around = 256 * self.blocks * aroundBlocks
+        wp.launch(Cloth.search_around, dim=around,
+                  inputs=[self.anchor, faces, edges, self.hot, self.queries, self.queryCount, self.owner, b.face_lo,
+                          b.face_hi, b.face_status, b.edge_lo, b.edge_hi, b.edge_status, b.bucket_start, b.entries,
+                          b.entry_capacity, b.table_size, 1.0 / b.cell_size, wp.uint32(b.table_size - 1),
+                          b.query_radius, b.pad, b.edge_epsilon, b.oversized, b.oversized_counts,
+                          b.oversized_capacity, 1 if b.rings >= 2 else 0, b.near_offsets_wp, b.near_wp,
+                          b.vt_vertex, b.vt_face, b.ee_first, b.ee_second, b.pair_counts, b.vt_capacity,
+                          b.ee_capacity, around // searchLanes, self.whole])
+        wp.capture_if(self.wideCount, on_true=self.search_wide)
+        wp.launch(Cloth.searched_around, dim=1,
+                  inputs=[b.pair_counts, b.vt_capacity, b.ee_capacity, b.overflow, self.whole])
 
     def project(self):
         # nedo_warp.dat's truncation (as dat.launch_truncate_vt and launch_truncate_ee, but both lists in each
@@ -1615,9 +2254,17 @@ class Cloth(Input):
         self.broadphase = Broadphase(self.model, self.queryRadius, rings=1, **self.searchGrid, **sizes)
         self.closeVT = dat.close_list(self.broadphase.vt_capacity)
         self.closeEE = dat.close_list(self.broadphase.ee_capacity)
+        self.keep_room()
         self.graphs = {}
         self.refresh.fill_(1)
+        self.whole.fill_(1)
         return True
+
+    def keep_room(self):
+        # The pairs that a search around some vertices keeps, on their way back to the lists (search_hot)
+        room = self.broadphase.vt_capacity + self.broadphase.ee_capacity
+        self.keepA = wp.empty(room, dtype=wp.int32)
+        self.keepB = wp.empty(room, dtype=wp.int32)
 
     def update_mesh(self):
         self.mesh.refit()
@@ -1665,6 +2312,19 @@ class Cloth(Input):
 
         self._attach()
 
+    @staticmethod
+    def incidence(cells, count, slots):
+        # For each of `count` vertices, the cells (faces or edges, in increasing order) it is a vertex of, `slots`
+        # of them padded with -1
+        vertex = cells.ravel()
+        order = np.argsort(vertex, kind="stable")
+        cell = (order // cells.shape[1]).astype(np.int32)
+        start = np.searchsorted(vertex[order], np.arange(count))
+        rank = np.arange(len(vertex)) - start[vertex[order]]
+        table = np.full((count, slots), -1, dtype=np.int32)
+        table[vertex[order], rank] = cell
+        return table
+
     def init_headless(self):
         # The GL-free counterpart of init(), with the same simulation: plain device arrays instead of GL buffers
         self.pos = wp.array(self.hostPos.numpy(), dtype=wp.vec3)
@@ -1695,6 +2355,8 @@ class Cloth(Input):
         self.broadphase = Broadphase(self.model, self.queryRadius, rings=1, **self.searchGrid)
         self.closeVT = dat.close_list(self.broadphase.vt_capacity)
         self.closeEE = dat.close_list(self.broadphase.ee_capacity)
+        self.keep_room()
+        self.kept = wp.zeros(2, dtype=wp.int32)
         self.blocks = wp.get_device().sm_count
         self.anchor = wp.clone(self.pos)  # the positions at the last pair search
         self.displacement = wp.zeros_like(self.restPos)
@@ -1705,8 +2367,28 @@ class Cloth(Input):
         self.marked = wp.zeros_like(self.restPos)  # the planes of the slide that a projection found, before its commit
         self.fractions = wp.ones(self.numParticles, dtype=float)
         self.refresh = wp.ones(1, dtype=wp.int32)  # a pair search is due
-        self.counters = wp.zeros(2, dtype=wp.int32)  # projections and pair searches of the frame
-        self.hostCounters = wp.zeros(2, dtype=wp.int32, device="cpu", pinned=True)
+        self.whole = wp.ones(1, dtype=wp.int32)  # of the whole cloth
+        # The search around the vertices that took a new anchor: they are listed (when more than this many took one,
+        # the whole cloth is searched), with each vertex's faces and edges (-1 where it has fewer than the most),
+        # and for each vertex one of its edges, through which the faces near it find it
+        n = self.numParticles
+        self.hot = wp.zeros(n, dtype=wp.int32)
+        self.hotList = wp.zeros(max(1, int(n * contactHotShare)), dtype=wp.int32)
+        self.hotCount = wp.zeros(1, dtype=wp.int32)
+        faces, edges = self.model.faces, self.model.edges
+        self.faceSlots = int(np.bincount(faces.ravel(), minlength=n).max())
+        self.edgeSlots = int(np.bincount(edges.ravel(), minlength=n).max())
+        self.vertexFaces = wp.array(Cloth.incidence(faces, n, self.faceSlots).ravel(), dtype=wp.int32)
+        incident = Cloth.incidence(edges, n, self.edgeSlots)
+        self.vertexEdges = wp.array(incident.ravel(), dtype=wp.int32)
+        self.owner = wp.array(incident[:, 0], dtype=wp.int32)
+        self.queries = wp.zeros(self.hotList.shape[0] * (1 + self.faceSlots + self.edgeSlots), dtype=wp.int32)
+        self.queryCount = wp.zeros(1, dtype=wp.int32)
+        self.wideQueries = wp.zeros(256, dtype=wp.int32)  # more of them: the whole cloth is searched
+        self.wideCount = wp.zeros(1, dtype=wp.int32)
+        # projections, pair searches, of the whole cloth, and vertices that took a new anchor, in the frame
+        self.counters = wp.zeros(4, dtype=wp.int32)
+        self.hostCounters = wp.zeros(4, dtype=wp.int32, device="cpu", pinned=True)
         self.hostIncomplete = wp.zeros(1, dtype=wp.int32, device="cpu", pinned=True)
         self.full = False  # the pair lists cannot grow any more
         self.graphs = {}
@@ -1747,6 +2429,7 @@ class Cloth(Input):
         wp.copy(self.proposal, self.restPos)
         wp.copy(self.hostPos, self.restPos)
         self.refresh.fill_(1)
+        self.whole.fill_(1)
         self.slide.zero_()
         self.marked.zero_()
         self.full = False

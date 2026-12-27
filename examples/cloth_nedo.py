@@ -203,6 +203,7 @@ from OpenGL.GL import *
 from OpenGL.GLU import *
 
 # The NeDO solver, the package nedo_warp next to this file.
+from nedo_warp import AIR_DRAG
 from nedo_warp import energy as colliders
 from nedo_warp.driver import ClothDriver
 from nedo_warp.model import Material
@@ -289,7 +290,7 @@ if nedoNetwork not in ("tiles", "native"):
 nedoDampingPresets = {
     "off": (0.0, 0.0, 0.0, 0.0),
     "minimal": (0.4, -300.0 * math.log(1.0 - 0.025), 0.045, -300.0 * math.log(0.84)),
-    "low": (0.9, -300.0 * math.log(1.0 - 0.045), 0.05, -300.0 * math.log(0.78)),
+    "low": (AIR_DRAG, -300.0 * math.log(1.0 - 0.045), 0.05, -300.0 * math.log(0.78)),
     "medium": (1.8, -300.0 * math.log(1.0 - 0.08), 0.055, -300.0 * math.log(0.72)),
     "high": (3.2, -300.0 * math.log(1.0 - 0.12), 0.06, -300.0 * math.log(0.65)),
 }
@@ -480,13 +481,16 @@ class Cloth(Input):
       and a truncation that no step of the cloth passes. A sphere that moves is another matter: the cloth gets
       out of its way in a few bounded hops per time step, so the sphere's own speed is limited (see `_attach`),
       and its surface runs no more than one frame's move ahead of cloth that does not give way
-      (`_sphere_room`). Free cloth lags a few centimetres inside the sphere while it is pushed and comes out
-      when the sphere stops. Cloth pushed into other cloth gets away more slowly: the sphere slows down, with
-      cloth in it by up to that frame's move (89 mm at 200 cells). Cloth that does not get away at all (a heap
-      in front of the sphere, at any height) takes off the sphere's move the part that runs at it
-      (`_sphere_slide`): the sphere goes along that cloth or over it, turned aside or lifted, and stays where
-      that took it (it has no weight). Cloth caught between the sphere and the ground stays in the sphere by
-      what it is thicker than the room left there (up to 9 cm seen).
+      (`_sphere_room`). Moved sideways, it keeps the cloth that it pushes out of it within a few millimetres
+      (5 mm at 200 cells; up to 11 mm at 300 while it grows), a layer pushed into another too: each time step
+      starts from the gap that the cloth had from it, and a vertex still inside it gets more hops
+      (nedo_warp/solver.py). Cloth folded onto itself in front of it, as when it comes down onto the cloth
+      hanging under it, gets away more slowly: the sphere slows down, with cloth in it by up to that frame's
+      move (89 mm at 200 cells), and the extra hops take two to three times the pair searches of those frames.
+      Cloth that does not get away at all (a heap in front of the sphere, at any height) takes off the
+      sphere's move the part that runs at it (`_sphere_slide`): the sphere goes along that cloth or over it,
+      turned aside or lifted, and stays where that took it (it has no weight). Cloth caught between the sphere
+      and the ground stays in the sphere by what it is thicker than the room left there (up to 9 cm seen).
     """
 
     def __init__(self, y_offset, num_x, num_y, spacing):
