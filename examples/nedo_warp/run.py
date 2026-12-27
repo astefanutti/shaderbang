@@ -73,7 +73,7 @@ class Runner:
             solver.set_colliders(scene.colliders(self.time + s * dt, self.time + (s + 1) * dt), s)
         self._write_targets(solver.target_start, self.time)
         self._write_targets(solver.target_end, self.time + self.frame_dt)
-        if solver.broadphase is not None and int(solver.starved.numpy()[0]):
+        if solver.broadphase is not None and solver.needs.numpy().any():
             solver.grow_pairs()  # the last frame ran out of room for its pairs and stood still: make room
         wp.synchronize_device(solver.device)
         start = time.perf_counter()

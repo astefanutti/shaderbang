@@ -2730,6 +2730,60 @@ def isolated_step(kind, quads, disps, slide):
     return fractions.numpy().reshape(k, 4), displacement.numpy().reshape(k, 4, 3), out.numpy().reshape(k, 4, 3)
 
 
+def test_slide_short_close_lists():
+    """Lists of the pairs left to float64 that are shorter than the pair list (`dat.SlideLists`): long enough for those
+    pairs, they give the steps of the full lists bit for bit; one of them too short, or both, no vertex moves,
+    ``needed`` says how many entries there were, and nothing is written past the lists."""
+    rng = np.random.default_rng(5)
+    k, near = 400, 60
+    vt, ee = np.zeros((k, 4, 3), np.float32), np.zeros((k, 4, 3), np.float32)
+    vt[:, 1:] = [[0.0, 0.0, 0.0], [0.03, 0.0, 0.0], [0.0, 0.0, 0.03]]
+    vt[:, 0] = [0.01, 1.0e-3, 0.01]
+    ee[:] = [[0.0, 0.0, 0.0], [0.03, 0.0, 0.0], [0.015, 1.0e-3, -0.015], [0.015, 1.0e-3, 0.015]]
+    for quads, above in ((vt, [0]), (ee, [2, 3])):
+        quads += np.float32(0.1) * np.arange(k, dtype=np.float32)[:, None, None]
+        quads[:near, above, 1] = np.nextafter(quads[:near, 1, 1], np.float32(np.inf))[:, None]  # no plane in float32
+    x = vec3_array(np.concatenate((vt, ee)).reshape(-1, 3))
+    asked = np.asarray(rng.uniform(-5.0e-3, 5.0e-3, (8 * k, 3)), np.float32)
+    ids = np.arange(8 * k, dtype=np.int32).reshape(2 * k, 4)
+    faces = wp.array(np.ascontiguousarray(ids[:k, 1:]), dtype=wp.int32)
+    edges = wp.array(ids[k:].reshape(-1, 2), dtype=wp.int32)
+    order = np.arange(k, dtype=np.int32)
+    pairs = pairs_on_device(ids[:k, 0], order, 2 * order, 2 * order + 1)
+
+    def project(*close_capacities):
+        displacement, fractions = vec3_array(asked), wp.ones(8 * k, dtype=wp.float32)
+        needed = wp.zeros(2, dtype=wp.int32)
+        lists = [dat.SlideLists(k, close_capacity=capacity) for capacity in close_capacities]
+        spare = 64  # the lists' arrays go on past their ends, to see that nothing is written there
+        kept = []
+        for part in lists:
+            for name, mark in (("close", -7), ("normal", -7.0), ("point", -7.0)):
+                array = getattr(part, name)
+                size = array.shape[0]
+                longer = wp.full(size + spare, mark, dtype=array.dtype)
+                setattr(part, name, longer[:size])
+                kept.append((longer, size, mark))
+        dat.launch_slide(x, displacement, faces, edges, pairs.vt_vertex, pairs.vt_face, pairs.ee_first, pairs.ee_second,
+                         pairs.pair_counts, GAMMA, fractions, *lists, dat.SlideBuffers(8 * k), needed=needed)
+        assert all((longer.numpy()[size:] == mark).all() for longer, size, mark in kept), "written past a list"
+        return displacement.numpy(), fractions.numpy(), needed.numpy()
+
+    steps, fractions, needed = project(None, None)
+    assert (needed == 0).all()
+    moves = steps * fractions[:, None]
+    counts = [int(n) for n in project(1, 1)[2]]
+    assert all(near <= n < k for n in counts), f"{counts} pairs left to float64"
+    for more in ((0, 0), (7, 0), (0, 7)):
+        steps, fractions, needed = project(*(n + m for n, m in zip(counts, more)))
+        assert (needed == 0).all() and np.array_equal(steps * fractions[:, None], moves), f"room for {more} more"
+    for short in ((1, None), (None, 1), (1, 1), (counts[0] - 1, None), (None, counts[1] - 1),
+                  (counts[0] - 1, counts[1] - 1)):
+        steps, fractions, needed = project(*short)
+        assert needed.tolist() == counts and (fractions == 0.0).all(), f"room for {short}: needed {needed}"
+    _note(f"{counts[0]} VT and {counts[1]} EE pairs of {k} left to float64")
+
+
 def _pair_frame(kind, q):
     """Unit normal of each pair, pointing from its second primitive to its first (float64)."""
     if kind == "vt":
@@ -3067,6 +3121,7 @@ TESTS = [
     test_extreme_displacements,
     test_bad_indices_and_empty_lists,
     test_timing_stacked_sheets,
+    test_slide_short_close_lists,
     test_slide_keeps_the_part_along,
     test_slide_safety_isolated_pairs,
     test_slide_safety_meshes,

@@ -175,12 +175,14 @@ def test_reset_in_place():
 
 
 def test_out_of_rows_makes_the_solver_anew():
-    """Cuts past the room: the solver is made anew from the mesh, with room again, and goes on as the one made anew
+    """Cuts past the room: the solver is made anew from the mesh, with twice the room, and goes on as the one made anew
     at every cut."""
     anew, torn, _, _ = _run(0)
     kept, torn_kept, driver, in_place = _run(3)
     assert not all(in_place) and any(in_place), in_place
-    assert driver.model.room == 3 and driver.model.vertex_count - driver.model.mesh_vertex_count <= 6
+    room = 3 << in_place.count(False)
+    assert driver.model.room == driver.room == room
+    assert driver.model.vertex_count - driver.model.mesh_vertex_count <= room + -(-room // R.SHARE)
     assert _gap(anew, kept) == 0.0
     return f"in place: {in_place}"
 

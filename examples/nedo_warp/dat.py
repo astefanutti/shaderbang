@@ -1337,12 +1337,21 @@ def slide_again(origin: wp.array[wp.vec3], proposal: wp.array[wp.vec3], displace
                 ee_near_normal: wp.array[wp.vec3], ee_near_point: wp.array[wp.vec3], vt_close: wp.array[wp.int32],
                 ee_close: wp.array[wp.int32], vt_normal: wp.array[wp.vec3d], vt_point: wp.array[wp.vec3d],
                 ee_normal: wp.array[wp.vec3d], ee_point: wp.array[wp.vec3d], push: wp.array[wp.vec3d],
-                worst: wp.array[float], fractions: wp.array[float]):
+                worst: wp.array[float], fractions: wp.array[float], needed: wp.array[wp.int32]):
     """A later pass of the slide (``SLIDE_AGAIN``: pushes, ``SLIDE_CUT``: fractions) over the pairs that the
     first one listed, those none of whose vertices had its step changed left out: ``threads`` threads over the
     entries of the ``*_near`` lists, then of the ``*_close`` lists, each against the plane kept for it, thread
-    ``t`` taking ``t``, ``t + threads``, ..."""
+    ``t`` taking ``t``, ``t + threads``, ... Where more pairs were left to float64 than a ``*_close`` list holds, the
+    last pass holds every vertex where it is, and ``needed`` (VT, EE) gets the length the lists should have had."""
     t = int(wp.tid())
+    if mode == SLIDE_CUT and (vt_close[0] >= vt_close.shape[0] or ee_close[0] >= ee_close.shape[0]):
+        if t == 0:
+            needed[0] = wp.max(needed[0], vt_close[0])
+            needed[1] = wp.max(needed[1], ee_close[0])
+        while t < fractions.shape[0]:
+            fractions[t] = 0.0
+            t += threads
+        return
     nv = wp.min(vt_near[0], vt_near.shape[0] - 1)
     ne = nv + wp.min(ee_near[0], ee_near.shape[0] - 1)
     cv = ne + wp.min(vt_close[0], vt_close.shape[0] - 1)
@@ -1641,25 +1650,30 @@ class SlideBuffers:
         self.changed = wp.zeros(count, dtype=wp.int32, device=device)
         self.push = wp.zeros(count, dtype=wp.vec3d, device=device)
         self.worst = wp.zeros(count, dtype=float, device=device)
+        self.needed = wp.zeros(2, dtype=wp.int32, device=device)
 
 
 class SlideLists:
     """The lists of `launch_slide` for a pair list of ``capacity`` entries: the pairs left to float64 (``close``,
     as `close_list`) with their planes (``normal``, ``point``), and the pairs that a step that slid could bring
-    too close (``near``, in the format of `close_list`) with theirs (``near_normal``, ``near_point``)."""
+    too close (``near``, in the format of `close_list`) with theirs (``near_normal``, ``near_point``). The close pairs
+    are few and their planes long, so ``close_capacity`` can make their lists shorter than the pair list (by default
+    they are as long): a projection with more of them moves nothing and says how many there were (``needed`` of
+    `launch_slide`)."""
 
-    def __init__(self, capacity: int, device=None):
+    def __init__(self, capacity: int, device=None, close_capacity: int | None = None):
         self.capacity = int(capacity)
-        self.close = close_list(capacity, device)
+        self.close_capacity = self.capacity if close_capacity is None else min(int(close_capacity), self.capacity)
+        self.close = close_list(self.close_capacity, device)
         self.near = close_list(capacity, device)
-        self.normal = wp.zeros(capacity, dtype=wp.vec3d, device=device)
-        self.point = wp.zeros(capacity, dtype=wp.vec3d, device=device)
+        self.normal = wp.zeros(self.close_capacity, dtype=wp.vec3d, device=device)
+        self.point = wp.zeros(self.close_capacity, dtype=wp.vec3d, device=device)
         self.near_normal = wp.zeros(capacity, dtype=wp.vec3, device=device)
         self.near_point = wp.zeros(capacity, dtype=wp.vec3, device=device)
 
 
 def launch_slide(origin, displacement, faces, edges, vt_vertex, vt_face, ee_first, ee_second, pair_counts, gamma,
-                 fractions, vt_lists, ee_lists, buffers, passes=None, before_cut=None, device=None):
+                 fractions, vt_lists, ee_lists, buffers, passes=None, before_cut=None, device=None, needed=None):
     """Truncation that keeps the part of a step along the division planes: what `launch_truncate_vt` and
     `launch_truncate_ee` do, with the steps first moved off the planes they come too close to.
 
@@ -1691,6 +1705,9 @@ def launch_slide(origin, displacement, faces, edges, vt_vertex, vt_face, ee_firs
 
     ``vt_lists``, ``ee_lists``: `SlideLists` of at least the capacities of the two pair lists (emptied at the
     start). ``buffers``: a `SlideBuffers` for the vertex count.
+
+    ``needed`` (int32 [2] on the device), when given, is raised to the numbers of VT and EE pairs left to float64 when
+    a list of theirs (``SlideLists.close``) was too short for them: such a projection moves no vertex.
 
     ``before_cut(asked, changed)``, when given, is called after the last move, before the cut, with the steps as
     asked (``buffers.proposal``) and the flags of the changed ones (``buffers.changed``): it may take a changed
@@ -1728,7 +1745,8 @@ def launch_slide(origin, displacement, faces, edges, vt_vertex, vt_face, ee_firs
         if mode == SLIDE_CUT and before_cut is not None:
             before_cut(b.proposal, b.changed)
         wp.launch(slide_again, threads, inputs=shared + [gamma, int(mode), threads, b.changed],
-                  outputs=near + close + [b.push, b.worst, fractions], device=device)
+                  outputs=near + close + [b.push, b.worst, fractions, b.needed if needed is None else needed],
+                  device=device)
 
 
 class DAT:

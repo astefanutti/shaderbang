@@ -52,7 +52,7 @@ from . import dat as _dat
 from . import energy as _energy
 from . import room as _room
 from .broadphase import pair_threads
-from .geometry import separation_eps
+from .geometry import separation_eps, triangle_offset
 from .model import ClothModel
 from .nearby import Nearby
 from .network import NedoNetwork
@@ -121,15 +121,15 @@ class SolverConfig:
     """Capacity of the vertex-triangle pair list; 0 chooses it from the size of the mesh."""
     ee_capacity: int = 0
     """Capacity of the edge-edge pair list; 0 chooses it from the size of the mesh."""
-    pair_layers: float = 5.0
+    pair_layers: float = 10.0
     """With a capacity 0: the lists hold the pairs of this many extra layers of cloth lying on the whole mesh
     (`broadphase.Broadphase`). Lists that overflow are grown (`grow_pairs`): the frame that overflowed stands still
     from there, and `driver.ClothDriver.frame` runs it again. The larger lists cost no time where the pairs are fewer
-    (their launches go over the pairs found). At 200 cells, 5 (four times the broadphase's own default) makes lists
-    of 1.49 M VT and 4.24 M EE pairs, and Warp's memory pool holds 564 MiB with the slide's lists.
-    Headless, twists of 1 to 5 turns and the growth to 1.25 m fitted in them without the stack (27 runs); with it,
-    2.5-turn twists grew them in 1 of 3 runs and knots of 3.5 turns in 19 growths of 19, and lists for 10 layers never
-    grew in those (3 and 22)."""
+    (their launches go over the pairs found). At 200 cells, 10 (eight times the broadphase's own default) makes lists
+    of 2.97 M VT and 8.49 M EE pairs, and Warp's memory pool holds 490 MiB with the slide's lists (509 with the rows
+    that `driver.ClothDriver` keeps for 512 cuts, with ``stack`` or without). Headless, the sphere grown to 1.25 m in
+    knots of 3.5 turns of a cloth that tears never filled them in 74 growths with ``stack``, and did in 2 of 137
+    without (the frame that made them longer took 0.33 and 0.36 s)."""
     max_colliders: int = 4
     """Largest number of analytic colliders of a time step (half-spaces, spheres, cylinders)."""
     network: str = "tiles"
@@ -164,10 +164,13 @@ class SolverConfig:
     search_few: bool = False
     """With ``search_again``: give the vertices that are about to leave their room in the iterations another one, along
     the way they are going, and search for the pairs that can meet there for those vertices only (`nearby.Nearby`), or
-    for the whole cloth when they are many. The pairs are added to the lists. Off, the whole cloth is searched.
-    Headless at 200 cells it does not change how much a knot of 3.5 turns tears: with this and the integer minima of
-    `dat.lower_to` a median of 128 edges, with neither 120 (26 and 28 growths of the sphere in them), and a frame that
-    cuts took 63 and 105 ms. With ``stack``, 187 and 191 edges (19 and 16 growths), in frames of 101 and 149 ms."""
+    for the whole cloth when they are many (`nearby.MOST`, `nearby.COUPLES`). The pairs are added to the lists. Off,
+    the whole cloth is searched.
+    Headless at 200 cells, a frame that cuts a knot of 3.5 turns took 51 ms with this and 94 ms without. The knot tears
+    about as much: of two growths of the sphere from the same state, one with and one without, the one with it cut more
+    edges in 0.47 of the pairs (95 % interval 0.37 to 0.58; 137 and 37 growths from four states). With ``stack`` the
+    frames took 100 and 156 ms, and it cut more in 0.58 of the pairs (0.45 to 0.71; 55 and 28 growths from three
+    states)."""
 
     stack: bool = False
     """Carry the cloth in front of a round body with its surface, as a solid carries what lies on it: a vertex that
@@ -187,6 +190,10 @@ class SolverConfig:
         """How far a vertex may go from its position at the last detection [m]."""
         return 0.5 * self.dat_gamma * self.query_radius
 
+
+CLOSE_PART = 16
+"""One place in the slide's list of pairs left to float64 (`dat.SlideLists`, 52 bytes a place) for so many places in a
+pair list. Room only: a projection that needs more moves nothing, and the frame runs again with longer lists."""
 
 _INIT_MODES = {"inertial": 0, "adaptive": 1, "gravity": 2}
 
@@ -578,23 +585,46 @@ def _behind(a: int, b: int, clear: wp.array[float], gap: wp.array[float], on: wp
 
 
 @wp.kernel(enable_backward=False)
-def _stack_pass(faces: wp.array2d[wp.int32], vt_vertex: wp.array[wp.int32], vt_face: wp.array[wp.int32],
-                pair_counts: wp.array[wp.int32], clear: wp.array[float], gap: wp.array[float],
-                on: wp.array[wp.int32], room: float, threads: int, moved: wp.array[wp.int32]):
-    """One pass of the stack over the vertex-triangle pairs: the vertex and each corner of the triangle keep their
-    order from the body (`_behind`), one way or the other. Thread ``t`` of ``threads`` takes the pairs ``t``, ``t +
-    threads``, ... below the count (`broadphase.pair_threads`)."""
+def _stack_pairs(positions: wp.array[wp.vec3], faces: wp.array2d[wp.int32], vt_vertex: wp.array[wp.int32],
+                 vt_face: wp.array[wp.int32], pair_counts: wp.array[wp.int32], reach: float, threads: int,
+                 pairs: wp.array[wp.int32]):
+    """The listed vertex-triangle pairs closer than ``reach``, into ``pairs``: their number first, then their places
+    in the list. Thread ``t`` of ``threads`` takes the pairs ``t``, ``t + threads``, ... below the count
+    (`broadphase.pair_threads`)."""
     pair = int(wp.tid())
     count = wp.min(pair_counts[0], vt_vertex.shape[0])
     while pair < count:
         v = vt_vertex[pair]
         f = vt_face[pair]
-        if v >= 0 and v < clear.shape[0] and f >= 0 and f < faces.shape[0]:
-            for k in range(3):
-                t = faces[f, k]
-                _behind(v, t, clear, gap, on, room, moved)
-                _behind(t, v, clear, gap, on, room, moved)
+        if v >= 0 and v < positions.shape[0] and f >= 0 and f < faces.shape[0]:
+            x = positions[v]
+            offset, bary = triangle_offset(positions[faces[f, 0]] - x, positions[faces[f, 1]] - x,
+                                           positions[faces[f, 2]] - x, wp.vec3(0.0))
+            if wp.length_sq(offset) < reach * reach:
+                place = 1 + wp.atomic_add(pairs, 0, 1)
+                if place < pairs.shape[0]:  # always: the list is as long as the pair list
+                    pairs[place] = pair
         pair += threads
+
+
+@wp.kernel(enable_backward=False)
+def _stack_pass(faces: wp.array2d[wp.int32], vt_vertex: wp.array[wp.int32], vt_face: wp.array[wp.int32],
+                pairs: wp.array[wp.int32], clear: wp.array[float], gap: wp.array[float],
+                on: wp.array[wp.int32], room: float, threads: int, moved: wp.array[wp.int32]):
+    """One pass of the stack over the pairs of `_stack_pairs`: the vertex and each corner of the triangle keep their
+    order from the body (`_behind`), one way or the other. Thread ``t`` of ``threads`` takes the entries ``t``, ``t +
+    threads``, ... below the count."""
+    entry = int(wp.tid())
+    count = wp.min(pairs[0], pairs.shape[0] - 1)
+    while entry < count:
+        pair = pairs[1 + entry]
+        v = vt_vertex[pair]
+        f = vt_face[pair]
+        for k in range(3):
+            t = faces[f, k]
+            _behind(v, t, clear, gap, on, room, moved)
+            _behind(t, v, clear, gap, on, room, moved)
+        entry += threads
 
 
 @wp.kernel(enable_backward=False)
@@ -785,12 +815,28 @@ def _set_flag(target: wp.array[wp.int32], value: int):
 
 
 @wp.kernel(enable_backward=False)
-def _detected(incomplete: wp.array[wp.int32], refresh: wp.array[wp.int32], detections: wp.array[wp.int32],
-              starved: wp.array[wp.int32]):
+def _stale(refresh: wp.array[wp.int32], stale: wp.array[wp.int32]):
+    """Whether the lists say nothing about where the cloth is now (`NedoSolver.invalidate`)."""
+    stale[0] = wp.where(refresh[0] > 1, 1, 0)
+
+
+@wp.kernel(enable_backward=False)
+def _detected(refresh: wp.array[wp.int32], detections: wp.array[wp.int32]):
     refresh[0] = 0
     detections[0] = detections[0] + 1
+
+
+@wp.kernel(enable_backward=False)
+def _starve(incomplete: wp.array[wp.int32], pair_counts: wp.array[wp.int32], entry_total: wp.array[wp.int32],
+            oversized_counts: wp.array[wp.int32], needs: wp.array[wp.int32]):
+    """Note that the cloth goes on with incomplete lists (it stands still with them), and what they should have held:
+    the most over the searches since `NedoSolver.grow_pairs` looked."""
     if incomplete[0] != 0:
-        starved[0] = 1
+        needs[0] = 1
+        needs[1] = wp.max(needs[1], pair_counts[0])
+        needs[2] = wp.max(needs[2], pair_counts[1])
+        needs[3] = wp.max(needs[3], entry_total[0])
+        needs[4] = wp.max(needs[4], wp.max(oversized_counts[0], oversized_counts[1]))
 
 
 @wp.kernel(enable_backward=False)
@@ -915,7 +961,7 @@ class NedoSolver:
         self.attach_stiffness = wp.zeros(n, dtype=float, device=d)
         self.log_scale = wp.full(3, math.log(c.initial_scale), dtype=float, device=d)
         self.new_log_scale = wp.zeros(3, dtype=float, device=d)
-        self.refresh = wp.ones(1, dtype=wp.int32, device=d)
+        self.refresh = wp.full(1, 2, dtype=wp.int32, device=d)
         """Set when a new detection is needed: at the start, after `invalidate`, and by DAT."""
         self.active = wp.zeros(1, dtype=wp.int32, device=d)
         self.again = wp.zeros(1, dtype=wp.int32, device=d)
@@ -931,7 +977,7 @@ class NedoSolver:
         the vertex stays within ``ball_radius`` of it until the next."""
         self._planned = vectors()
         self._ask, self._searched, self._short = (wp.zeros(1, dtype=wp.int32, device=d) for _ in range(3))
-        self._strayed = wp.zeros(1, dtype=wp.int32, device=d)  # 1 when the last search was one of `_search_few`
+        self._starved_few = wp.zeros(1, dtype=wp.int32, device=d)  # `Nearby.search` writes it: `_shorten` decides
         self._ahead = False  # whether the projection being recorded asks for rooms a step before they are left
         self._hop = 0.0  # the longest step of the projection being recorded, if it is a hop
         self._lifted = wp.zeros(n, dtype=wp.int32, device=d)
@@ -956,10 +1002,16 @@ class NedoSolver:
         self.nearby = Nearby(self.broadphase) if self.broadphase and c.search_again and c.search_few else None
         self.incomplete = self.broadphase.incomplete if self.broadphase else wp.zeros(1, dtype=wp.int32, device=d)
         """1 while the pair lists in use miss pairs (a capacity overflowed in the last detection): nothing moves."""
+        self.left = [0, 0]
+        """The most VT pairs and EE pairs left to float64 at once by a projection that a list was too short for: the
+        lists made from then on have room for them (`_allocate_close_lists`)."""
         self._allocate_close_lists()
         self._slide = _dat.SlideBuffers(n, d) if c.dat_slide and self.broadphase else None
-        self.starved = wp.zeros(1, dtype=wp.int32, device=d)
-        """Set when a detection was incomplete; `grow_pairs` makes room and clears it."""
+        self.needs = wp.zeros(7, dtype=wp.int32, device=d)
+        """What lists that were too short for the cloth should have held, the most since `grow_pairs` looked: [1 when a
+        search left the lists incomplete, VT pairs, EE pairs, grid entries, long triangles or edges, VT pairs and EE
+        pairs left to float64]."""
+        self.starved = self.needs[:1]
         self._graphs = {}
         self._warned_fast_collider = False
 
@@ -980,21 +1032,31 @@ class NedoSolver:
         self.last_update.zero_()
         self.log_scale.fill_(math.log(self.config.initial_scale))
         self.incomplete.zero_()  # the detection of the next step decides again
-        self.starved.zero_()
+        self.needs.zero_()
         self.invalidate()
 
     def _allocate_close_lists(self):
-        """Lists of the pairs that DAT leaves to its float64 pass, one for each pair list."""
-        b = self.broadphase
-        self._close_vt = _dat.close_list(b.vt_capacity, self.device) if b else None
-        self._close_ee = _dat.close_list(b.ee_capacity, self.device) if b else None
-        if b and self.config.dat_slide:
-            self._slide_vt = _dat.SlideLists(b.vt_capacity, self.device)
-            self._slide_ee = _dat.SlideLists(b.ee_capacity, self.device)
+        """Lists of the pairs that DAT leaves to its float64 pass, one for each pair list, and the slide's lists."""
+        b, d = self.broadphase, self.device
+        if b is None:
+            return
+        if self.config.dat_slide:
+            self._slide_vt = _dat.SlideLists(b.vt_capacity, d, self._close_capacity(b.vt_capacity, self.left[0]))
+            self._slide_ee = _dat.SlideLists(b.ee_capacity, d, self._close_capacity(b.ee_capacity, self.left[1]))
+        else:
+            self._close_vt, self._close_ee = _dat.close_list(b.vt_capacity, d), _dat.close_list(b.ee_capacity, d)
+        # between two projections this list is free, and empty without the slide (which empties its own as it starts)
+        self._stack_list = self._slide_vt.near if self.config.dat_slide else self._close_vt
+
+    @staticmethod
+    def _close_capacity(capacity, needed):
+        """Length of the slide's lists of pairs left to float64, for a pair list of ``capacity`` entries of which
+        ``needed`` were left to it at once."""
+        return max(capacity // CLOSE_PART, _dat.CLOSE_THREADS, 2 * needed)
 
     def invalidate(self):
         """Ask for a detection at the next step. Call it after changing ``positions`` from outside."""
-        self.refresh.fill_(1)
+        self.refresh.fill_(2)
 
     PER_VERTEX = ("positions", "velocity", "previous_velocity", "candidate", "last_gradient", "last_update",
                   "target_start", "target_end", "free")
@@ -1042,7 +1104,7 @@ class NedoSolver:
         return True
 
     def grow_pairs(self, limit: int = 1 << 26) -> bool:
-        """Make room for what the last incomplete detection could not hold, and ask for a new detection.
+        """Make room for what the lists could not hold (`needs`), and ask for a new detection.
 
         Every capacity that overflowed grows to at least twice its size and 1.5 times what was needed, up to
         ``limit`` entries. The frames are captured again at the next `simulate`. It waits for the device.
@@ -1051,29 +1113,34 @@ class NedoSolver:
         detection runs, and a held vertex that the host moves does not start one.
         """
         from .broadphase import Broadphase
-        self.starved.zero_()
+        needs = self.needs.numpy().copy()  # on the CPU numpy() is the array itself
+        self.needs.zero_()
         b, c = self.broadphase, self.config
         if b is None:
             return False
-        counts, overflow = b.pair_counts.numpy(), b.overflow.numpy()
-        oversized, entries = b.oversized_counts.numpy(), int(b.entry_total.numpy()[0])
 
         def grown(capacity, needed):
             if needed <= capacity:
                 return capacity
             return min(int(limit), max(2 * capacity, int(1.5 * needed)))
 
-        sizes = dict(vt_capacity=grown(b.vt_capacity, int(counts[0])),
-                     ee_capacity=grown(b.ee_capacity, int(counts[1])),
-                     entry_capacity=grown(b.entry_capacity, entries if overflow[0] or overflow[1] else 0),
-                     oversized_capacity=grown(b.oversized_capacity, int(oversized.max())))
-        if all(sizes[name] == getattr(b, name) for name in sizes):
+        names = ("vt_capacity", "ee_capacity", "entry_capacity", "oversized_capacity")
+        sizes = {name: grown(getattr(b, name), int(need)) for name, need in zip(names, needs[1:5])}
+        longer = any(sizes[name] != getattr(b, name) for name in names)
+        if not longer and not needs[5] and not needs[6]:
             return False
-        self.broadphase = Broadphase(self.model, c.query_radius, rings=c.filter_rings, **sizes)
-        self.nearby = Nearby(self.broadphase) if self.nearby is not None else None
-        self.incomplete = self.broadphase.incomplete
-        self._allocate_close_lists()
+        # The old lists go before the new ones are made: together they would be the most memory the cloth ever takes.
         self._graphs = {}
+        self._slide_vt = self._slide_ee = self._close_vt = self._close_ee = self._stack_list = None
+        self.left = [max(most, int(need)) for most, need in zip(self.left, needs[5:7])]
+        if longer:
+            again = self.nearby is not None
+            del b
+            self.broadphase = self.nearby = self.incomplete = None
+            self.broadphase = Broadphase(self.model, c.query_radius, rings=c.filter_rings, **sizes)
+            self.nearby = Nearby(self.broadphase) if again else None
+            self.incomplete = self.broadphase.incomplete
+        self._allocate_close_lists()
         self.invalidate()
         return True
 
@@ -1170,13 +1237,37 @@ class NedoSolver:
             wp.copy(self.way, way)
         self.broadphase.detect(self.candidate, way)
         wp.copy(self.anchor, self.candidate)
-        wp.launch(_detected, dim=1, inputs=[self.incomplete, self.refresh, self.detections, self.starved],
-                  device=self.device)
+        wp.launch(_detected, dim=1, inputs=[self.refresh, self.detections], device=self.device)
         wp.launch(_set_flag, dim=1, inputs=[self._searched, 1], device=self.device)
-        wp.launch(_set_flag, dim=1, inputs=[self._strayed, 0], device=self.device)
+
+    def _detect_ways(self):
+        self._detect(self._planned)
 
     def _detect_along(self):
-        self._detect(self._planned)
+        """The search at the start of a step, along the planned ways, and a note when the lists cannot hold its pairs:
+        nothing moves then, and `driver.ClothDriver.frame` runs the frame again with longer ones. No plain search takes
+        its place: the hops would end one ball radius from where the step began, and a body that advances farther in a
+        step would leave cloth inside."""
+        self._detect_ways()
+        self._note_short()
+
+    def _shorten(self):
+        """A plain search in the iterations when the lists cannot hold the pairs of the last one (long ways in a tight
+        knot have several times as many), and a note when they are too short for that too."""
+        wp.capture_if(self.incomplete, on_true=self._detect_short)
+
+    def _detect_short(self):
+        self._detect()
+        self._note_short()
+
+    def _note_short(self):
+        b = self.broadphase
+        wp.launch(_starve, dim=1, inputs=[self.incomplete, b.pair_counts, b.entry_total, b.oversized_counts,
+                                          self.needs], device=self.device)
+
+    def _detect_here(self):
+        self._detect()
+        self._note_short()
 
     def _search_few(self, left):
         """New rooms in the iterations, ``left`` of which are still to come, for the vertices that ask for one
@@ -1187,12 +1278,9 @@ class NedoSolver:
                   inputs=[self.candidate, self.displacement, self.fractions, self.anchor, self.way, c.ball_radius,
                           float(left), c.predictor_passes * c.ball_radius, self._planned, near.asks],
                   device=self.device)
-        near.search(self.candidate, self._planned, self.anchor, self.way, self.starved, self.refresh)
-        wp.capture_if(near.much, on_true=self._detect_along)
-        wp.launch(_set_flag, dim=1, inputs=[self._strayed, 1], device=self.device)
-        # Long ways in a tight knot have several times the pairs of the places alone: where the lists cannot hold them,
-        # the rooms are taken around the places, as without this search, before the lists are made longer.
-        wp.capture_if(self.incomplete, on_true=self._detect)
+        near.search(self.candidate, self._planned, self.anchor, self.way, self._starved_few, self.refresh)
+        wp.capture_if(near.much, on_true=self._detect_ways)
+        self._shorten()
 
     def _project(self, applied):
         """Truncate ``displacement``, move the candidate and write the step really made into ``applied``."""
@@ -1205,7 +1293,8 @@ class NedoSolver:
             _dat.launch_slide(self.candidate, self.displacement, m.faces_wp, m.edges_wp, b.vt_vertex, b.vt_face,
                               b.ee_first, b.ee_second, b.pair_counts, c.dat_gamma, self.fractions, self._slide_vt,
                               self._slide_ee, self._slide,
-                              before_cut=self._slid_back if c.collider_truncation else None, device=d)
+                              before_cut=self._slid_back if c.collider_truncation else None, device=d,
+                              needed=self.needs[5:7])
         else:
             _dat.launch_truncate_vt(b.vt_capacity, self.candidate, self.displacement, m.faces_wp, b.vt_vertex,
                                     b.vt_face, b.pair_counts, c.dat_gamma, self.fractions, self._close_vt, d)
@@ -1228,23 +1317,31 @@ class NedoSolver:
 
     def _stack(self, colliders):
         """The cloth in front of a round body starts its iterations out of the body's way as a whole: a vertex that
-        `_keep_clear` moved out takes with it the cloth farther out that lies against it (the vertex-triangle pairs of
-        the last detection), layer after layer, each keeping the gap it had from the one under it where the step
-        began, up to the room of one layer (the cloth's contact radius), and none farther from the body than its own
-        gap then (the surface, for cloth that began inside the body) and that room. Only the starts move: the hops
-        toward them and the iterations are truncated as before. The gap grows strictly along a chain, so the passes
-        end; at most ``stack_passes`` of them are made in a step. Nothing runs for a body that moved no start."""
+        `_keep_clear` moved out takes with it the cloth farther out that is closer to it than the query radius
+        (`_stack_pairs`), layer after layer, each keeping the gap it had from the one under it where the step began, up
+        to the room of one layer (the cloth's contact radius), and none farther from the body than its own gap then
+        (the surface, for cloth that began inside the body) and that room. Only the starts move: the hops toward them
+        and the iterations are truncated as before. The gap grows strictly along a chain, so the passes end; at most
+        ``stack_passes`` of them are made in a step. Nothing runs for a body that moved no start."""
         # one element each: without a graph, capture_if copies the whole condition into one
         wp.capture_if(self._stacks[:1], on_true=self._stack_bodies, colliders=colliders)
 
     def _stack_bodies(self, colliders):
-        if self.nearby is not None:
-            # The searches of the iterations leave pairs of rooms along the ways in the lists, up to eight balls
-            # apart: through them the stack would lift cloth that lies against nothing it carries.
-            wp.capture_if(self.refresh, on_true=self._detect)
-            wp.capture_if(self._strayed, on_true=self._detect)
-        for slot in range(self.config.max_colliders):
+        b, c, d = self.broadphase, self.config, self.device
+        wp.launch(_set_flag, dim=1, inputs=[self._ask, 0], device=d)
+        wp.launch(_stale, dim=1, inputs=[self.refresh, self._ask], device=d)
+        wp.capture_if(self._ask, on_true=self._detect_here)
+        # The searches of the iterations leave pairs of rooms along the ways in the lists, up to eight balls apart:
+        # through them the stack would lift cloth that lies against nothing it carries.
+        threads = pair_threads(b.vt_capacity, d)
+        wp.launch(_set_flag, dim=1, inputs=[self._stack_list, 0], device=d)
+        wp.launch(_stack_pairs, dim=threads,
+                  inputs=[self.candidate, self.model.faces_wp, b.vt_vertex, b.vt_face, b.pair_counts, c.query_radius,
+                          threads, self._stack_list], device=d)
+        for slot in range(c.max_colliders):
             wp.capture_if(self._stacks[slot + 1:slot + 2], on_true=self._stack_body, colliders=colliders, slot=slot)
+        # Left empty: without the slide the list is the one that `dat.launch_truncate_vt` must find empty.
+        wp.launch(_set_flag, dim=1, inputs=[self._stack_list, 0], device=d)
 
     def _stack_body(self, colliders, slot):
         d, n = self.device, self.vertex_count
@@ -1262,7 +1359,7 @@ class NedoSolver:
         b, d = self.broadphase, self.device
         threads = pair_threads(b.vt_capacity, d)
         wp.launch(_stack_pass, dim=threads,
-                  inputs=[self.model.faces_wp, b.vt_vertex, b.vt_face, b.pair_counts, self._stack_clear,
+                  inputs=[self.model.faces_wp, b.vt_vertex, b.vt_face, self._stack_list, self._stack_clear,
                           self._stack_gap, self._stack_on, self.config.contact_radius, threads, self._stack_moved],
                   device=d)
         wp.launch(_stack_next, dim=1, inputs=[self._stack_moved, self._stack_more, self.stack_passes,
@@ -1309,7 +1406,7 @@ class NedoSolver:
             wp.launch(_set_flag, dim=1, inputs=[self._searched, 0], device=d)
             if c.stack and c.collider_truncation:  # the stack reads the pairs around x, and moves the guess
                 if self.nearby is None:  # else the stack makes that search itself, when it runs (`_stack_bodies`)
-                    wp.capture_if(self.refresh, on_true=self._detect)
+                    wp.capture_if(self.refresh, on_true=self._detect_here)
                 self._stack(colliders)
             wp.launch(_set_flag, dim=1, inputs=[self._ask, 0], device=d)
             wp.launch(_plan, dim=n, inputs=[self.candidate, self.guess, self.anchor, self.way, c.ball_radius,
@@ -1354,7 +1451,7 @@ class NedoSolver:
             elif contact:
                 wp.launch(_may_search, dim=1, inputs=[self.refresh, self._searched, int(c.search_again), self._ask],
                           device=d)
-                wp.capture_if(self._ask, on_true=self._detect)
+                wp.capture_if(self._ask, on_true=self._detect_here)
 
         wp.launch(_finish, dim=n,
                   inputs=[self.positions, self.candidate, self.velocity, self.previous_velocity, 1.0 / dt],
@@ -1380,6 +1477,14 @@ class NedoSolver:
                 self.step(s, steps)
             return
         if graph is None:
+            graph = self.record(steps)
+        wp.capture_launch(graph)
+
+    def record(self, steps: int = 1):
+        """The CUDA graph of a frame of ``steps`` time steps, captured when there is none yet. Nothing runs: the state
+        stays as it is."""
+        graph = self._graphs.get(steps)
+        if graph is None:
             # Python's cycle collector waits while the steps are captured: what it frees there can end the capture
             # (Warp frees pinned host memory with cudaFreeHost, which a capturing stream does not allow, and no error
             # is shown until the next launch fails). With NEDO_NETWORK=tiles, R in the time-step mode after cuts made
@@ -1394,7 +1499,7 @@ class NedoSolver:
                 if collecting:
                     gc.enable()
             graph = self._graphs[steps] = capture.graph
-        wp.capture_launch(graph)
+        return graph
 
     def statistics(self) -> dict:
         """Diagnostics read back from the device (it waits for the device)."""

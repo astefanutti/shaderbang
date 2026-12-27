@@ -52,6 +52,54 @@ def labels(edges, vertex_count: int):
 
 
 @wp.func
+def _root(under: wp.array[wp.int32], i: int):
+    at = i
+    while under[at] != at:
+        at = under[at]
+    return at
+
+
+@wp.kernel
+def _alone(vertex_count: int, under: wp.array[wp.int32]):
+    i = wp.tid()
+    under[i] = wp.where(i < vertex_count, i, -1)
+
+
+@wp.kernel
+def _join(edges: wp.array2d[wp.int32], under: wp.array[wp.int32]):
+    """Joins the trees of the two ends of each edge: the higher root goes under the lower one."""
+    e = wp.tid()
+    a = _root(under, edges[e, 0])
+    b = _root(under, edges[e, 1])
+    while a != b:
+        high = wp.max(a, b)
+        low = wp.min(a, b)
+        was = wp.atomic_cas(under, high, high, low)
+        if was == high:
+            return
+        a = _root(under, was)  # another thread was first: on from where it put that root
+        b = _root(under, low)
+
+
+@wp.kernel
+def _lowest(under: wp.array[wp.int32], first: wp.array[wp.int32]):
+    i = wp.tid()
+    first[i] = wp.where(under[i] == i, 1, 0)
+
+
+@wp.kernel
+def _name(under: wp.array[wp.int32], number: wp.array[wp.int32], piece: wp.array[wp.int32],
+          several: wp.array[wp.int32]):
+    """``number``: the pieces whose lowest vertex is at most this one."""
+    i = wp.tid()
+    piece[i] = -1
+    if under[i] >= 0:
+        piece[i] = number[_root(under, i)] - 1
+    if i == 0:
+        several[0] = wp.where(number[number.shape[0] - 1] > 1, 1, 0)
+
+
+@wp.func
 def _add(sums: wp.array2d[wp.float64], piece: int, way: wp.vec4d):
     if piece >= 0:
         for k in range(4):
@@ -165,6 +213,7 @@ class Pieces:
         """The piece of each row, -1 for a spare one."""
         self.several = wp.zeros(1, dtype=wp.int32, device=self.device)
         """1 while the mesh is in more than one piece."""
+        self._under, self._first, self._number = (wp.zeros_like(self.piece) for _ in range(3))
         count = labels(model.edges, len(model.rest))[1]  # and no cut makes more pieces than a third of the rows:
         self.sums = wp.zeros((max(count, model.vertex_count // 3), SUMS), dtype=wp.float64, device=self.device)
         self.met = wp.zeros(self.sums.shape[0], dtype=wp.int32, device=self.device)
@@ -173,13 +222,19 @@ class Pieces:
         """1 for a piece with a vertex that is in the contact of a body, held or pulled."""
         self.update()
 
+    @property
+    def count(self) -> int:
+        """The number of pieces (it waits for the device)."""
+        return int(self._number.numpy()[-1])
+
     def update(self):
-        """Find the pieces of the model's mesh."""
-        label, self.count = labels(self.model.edges, len(self.model.rest))
-        full = np.full(self.piece.shape[0], -1, dtype=np.int32)
-        full[:len(label)] = label
-        self.piece.assign(full)
-        self.several.fill_(int(self.count > 1))
+        """Find the pieces of the model's mesh, on the device (no wait): the same as `labels`."""
+        m, d, n = self.model, self.device, self.piece.shape[0]
+        wp.launch(_alone, dim=n, inputs=[len(m.rest), self._under], device=d)
+        wp.launch(_join, dim=len(m.edges), inputs=[m.edges_wp, self._under], device=d)
+        wp.launch(_lowest, dim=n, inputs=[self._under, self._first], device=d)
+        wp.utils.array_scan(self._first, self._number, inclusive=True)
+        wp.launch(_name, dim=n, inputs=[self._under, self._number, self.piece, self.several], device=d)
 
     def fall(self, solver, colliders, look: bool = True):
         """Correct ``solver.update`` so that it takes each piece that then touches nothing to where it falls. ``look``:

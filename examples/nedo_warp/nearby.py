@@ -10,22 +10,30 @@ taken out: a pair too many costs its share of the passes over the lists until th
 (A pair twice would count its contact force twice: the listed pairs of the asking vertices are noted in a hash table
 first, and looked up.)
 
-The searches have no grid: every edge of the cloth is held against the box of every edge that moved to a new room, and
-the vertices and faces likewise. That is cheap while those are few, and past `MOST` of them the caller makes a whole
-search.
+The cells of space that the faces of the asking vertices reach into on their new ways are marked first (every edge and
+vertex that moved to a new room lies in one of those faces). A primitive of the cloth looks at the marks of its own
+cells, and only one that finds a mark is held against the boxes of all that moved. That is cheap while those are few
+and close together: past `MOST` vertices or `COUPLES` the caller makes a whole search.
 """
 
 import warp as wp
 
-from .broadphase import (_flush_ee, _flush_vt, _box_gap_sq, _max_abs, _near_ee, _near_vt, _open_ee, _open_vt,
-                         _PAIR_BUFFER, _ROUNDING, _valid_point, _vec_buffer, pair_threads)
+from .broadphase import (_box_gap_sq, _bucket, _cell, _max_abs, _near_ee, _near_vt, _open_ee, _open_vt, _reserve,
+                         _ROUNDING, _valid_point, pair_threads)
 
 wp.set_module_options({"enable_backward": False})
 
-MOST = 128
-"""Vertices one search here takes; with more, `much` is set and the caller searches the whole cloth. A search
-here costs the more the more vertices ask, and in loose cloth the whole search is the cheaper one sooner than in a
-knot: a number set for speed alone, the pairs that can meet are listed with any."""
+MOST = 1024
+"""Vertices one search here takes; with more, `much` is set and the caller searches the whole cloth. Set for speed
+alone, the pairs that can meet are listed with any: on states of a tearing knot of 200 x 200 cells, a search for the
+1024 vertices nearest one of those that asked took 0.2 to 0.4 ms of the GPU, one of the whole cloth 1.0 to 1.3 (medians
+of 5, four states)."""
+
+COUPLES = 512
+"""Couples of a primitive that moved and one near a marked cell that a search here goes through, per vertex, edge and
+face of the cloth; with more, `much` is set. Vertices that ask all over the cloth mark all of it: 192 of them spread at
+random made 115 and 129 million couples (0.7 ms), 1024 made a billion (9 ms and more), on the states above. At 200 x
+200 cells this stops at 124 million. For speed alone, as `MOST`."""
 
 _SHARE = 8
 """Edges or faces the lists here hold per vertex: about six edges and six faces meet at one of a triangle mesh."""
@@ -37,6 +45,13 @@ _PROBES = wp.constant(64)
 """Places tried for one pair; a table so full that one finds none sets `much`."""
 
 _NONE = wp.constant(wp.int64(-1))
+
+_MARKS = 1 << 16
+"""Places of the hashed table of marked cells (a power of two). Two cells at one place only cost extra reads."""
+
+_CELLS = wp.constant(512)
+"""Most cells one box is looked up in, or marks. A larger box is taken as near everything that moved, and one that
+moved as near everything (`wide`): both only cost extra reads."""
 
 
 @wp.func
@@ -74,6 +89,34 @@ def _noted(key: wp.int64, notes: wp.array[wp.int64]):
     return False
 
 
+@wp.func
+def _cells(lo: wp.vec3, hi: wp.vec3, inv_cell: float):
+    """The first cell of a box, and how many it has along each axis (0: more than `_CELLS` in all)."""
+    first = _cell(lo, inv_cell)
+    span = _cell(hi, inv_cell) - first + wp.vec3i(1)
+    if wp.max(span[0], wp.max(span[1], span[2])) > _CELLS or span[0] * span[1] * span[2] > _CELLS:
+        span = wp.vec3i(0)
+    return first, span
+
+
+@wp.func
+def _beside(lo: wp.vec3, hi: wp.vec3, reach: float, inv_cell: float, marks: wp.array[wp.int32],
+            wide: wp.array[wp.int32]):
+    """False only when no box that marked its cells comes within ``reach`` of this one."""
+    if wide[0] != 0:
+        return True
+    first, span = _cells(lo - wp.vec3(reach), hi + wp.vec3(reach), inv_cell)
+    if span[0] == 0:
+        return True
+    mask = wp.uint32(marks.shape[0] - 1)
+    for z in range(span[2]):
+        for y in range(span[1]):
+            for x in range(span[0]):
+                if marks[_bucket(first[0] + x, first[1] + y, first[2] + z, mask)] != 0:
+                    return True
+    return False
+
+
 @wp.kernel
 def _new_rooms(candidate: wp.array[wp.vec3], planned: wp.array[wp.vec3], asks: wp.array[wp.int32],
                anchor: wp.array[wp.vec3], way: wp.array[wp.vec3], vertices: wp.array[wp.int32],
@@ -92,62 +135,66 @@ def _new_rooms(candidate: wp.array[wp.vec3], planned: wp.array[wp.vec3], asks: w
 
 
 @wp.kernel
-def _new_edges(anchor: wp.array[wp.vec3], way: wp.array[wp.vec3], edges: wp.array2d[wp.int32], asks: wp.array[wp.int32],
-               edge_lo: wp.array[wp.vec3], edge_hi: wp.array[wp.vec3], found: wp.array[wp.int32],
-               count: wp.array[wp.int32], much: wp.array[wp.int32]):
-    """The edges of the asking vertices, and their boxes along their new ways."""
-    e = wp.tid()
-    i = edges[e, 0]
-    j = edges[e, 1]
-    if asks[i] == 0 and asks[j] == 0:
-        return
-    slot = wp.atomic_add(count, 1, 1)
-    if slot >= found.shape[0]:
-        much[0] = 1
-        return
-    found[slot] = e
-    a = anchor[i]
-    b = anchor[j]
-    lo = wp.min(wp.min(a, b), wp.min(a + way[i], b + way[j]))
-    hi = wp.max(wp.max(a, b), wp.max(a + way[i], b + way[j]))
-    if not (_valid_point(lo) and _valid_point(hi)):
-        much[0] = 1
-    edge_lo[e] = lo
-    edge_hi[e] = hi
-
-
-@wp.kernel
-def _new_faces(anchor: wp.array[wp.vec3], way: wp.array[wp.vec3], faces: wp.array2d[wp.int32], asks: wp.array[wp.int32],
-               face_lo: wp.array[wp.vec3], face_hi: wp.array[wp.vec3], found: wp.array[wp.int32],
-               count: wp.array[wp.int32], much: wp.array[wp.int32]):
-    """`_new_edges` for the faces."""
-    f = wp.tid()
-    i = faces[f, 0]
-    j = faces[f, 1]
-    k = faces[f, 2]
-    if asks[i] == 0 and asks[j] == 0 and asks[k] == 0:
-        return
-    slot = wp.atomic_add(count, 2, 1)
-    if slot >= found.shape[0]:
-        much[0] = 1
-        return
-    found[slot] = f
-    a = anchor[i]
-    b = anchor[j]
-    c = anchor[k]
-    lo = wp.min(wp.min(wp.min(a, b), c), wp.min(wp.min(a + way[i], b + way[j]), c + way[k]))
-    hi = wp.max(wp.max(wp.max(a, b), c), wp.max(wp.max(a + way[i], b + way[j]), c + way[k]))
-    if not (_valid_point(lo) and _valid_point(hi)):
-        much[0] = 1
-    face_lo[f] = lo
-    face_hi[f] = hi
+def _new_boxes(anchor: wp.array[wp.vec3], way: wp.array[wp.vec3], edges: wp.array2d[wp.int32],
+               faces: wp.array2d[wp.int32], asks: wp.array[wp.int32], edge_lo: wp.array[wp.vec3],
+               edge_hi: wp.array[wp.vec3], face_lo: wp.array[wp.vec3], face_hi: wp.array[wp.vec3],
+               edge_asks: wp.array[wp.int32], face_asks: wp.array[wp.int32], new_edges: wp.array[wp.int32],
+               new_faces: wp.array[wp.int32], count: wp.array[wp.int32], much: wp.array[wp.int32], inv_cell: float,
+               marks: wp.array[wp.int32], wide: wp.array[wp.int32]):
+    """The edges and the faces of the asking vertices (``edge_asks``, ``face_asks``), their boxes along their new ways,
+    and the marks of the cells that the boxes of the faces overlap. Thread ``t`` takes edge ``t`` and face ``t``."""
+    t = wp.tid()
+    if t < edges.shape[0]:
+        i = edges[t, 0]
+        j = edges[t, 1]
+        edge_asks[t] = 0
+        if asks[i] != 0 or asks[j] != 0:
+            edge_asks[t] = 1
+            a = anchor[i]
+            b = anchor[j]
+            lo = wp.min(wp.min(a, b), wp.min(a + way[i], b + way[j]))
+            hi = wp.max(wp.max(a, b), wp.max(a + way[i], b + way[j]))
+            slot = wp.atomic_add(count, 1, 1)
+            if slot < new_edges.shape[0] and _valid_point(lo) and _valid_point(hi):
+                new_edges[slot] = t
+                edge_lo[t] = lo
+                edge_hi[t] = hi
+            else:
+                much[0] = 1
+    if t < faces.shape[0]:
+        i = faces[t, 0]
+        j = faces[t, 1]
+        k = faces[t, 2]
+        face_asks[t] = 0
+        if asks[i] != 0 or asks[j] != 0 or asks[k] != 0:
+            face_asks[t] = 1
+            a = anchor[i]
+            b = anchor[j]
+            c = anchor[k]
+            lo = wp.min(wp.min(wp.min(a, b), c), wp.min(wp.min(a + way[i], b + way[j]), c + way[k]))
+            hi = wp.max(wp.max(wp.max(a, b), c), wp.max(wp.max(a + way[i], b + way[j]), c + way[k]))
+            slot = wp.atomic_add(count, 2, 1)
+            if not (slot < new_faces.shape[0] and _valid_point(lo) and _valid_point(hi)):
+                much[0] = 1
+                return
+            new_faces[slot] = t
+            face_lo[t] = lo
+            face_hi[t] = hi
+            first, span = _cells(lo, hi, inv_cell)
+            if span[0] == 0:
+                wide[0] = 1
+            mask = wp.uint32(marks.shape[0] - 1)
+            for z in range(span[2]):
+                for y in range(span[1]):
+                    for x in range(span[0]):
+                        marks[_bucket(first[0] + x, first[1] + y, first[2] + z, mask)] = 1
 
 
 @wp.kernel
 def _note_listed(vt_vertex: wp.array[wp.int32], vt_face: wp.array[wp.int32], ee_first: wp.array[wp.int32],
-                 ee_second: wp.array[wp.int32], pair_counts: wp.array[wp.int32], faces: wp.array2d[wp.int32],
-                 edges: wp.array2d[wp.int32], asks: wp.array[wp.int32], threads: int, notes: wp.array[wp.int64],
-                 much: wp.array[wp.int32]):
+                 ee_second: wp.array[wp.int32], pair_counts: wp.array[wp.int32], asks: wp.array[wp.int32],
+                 edge_asks: wp.array[wp.int32], face_asks: wp.array[wp.int32], threads: int,
+                 notes: wp.array[wp.int64], much: wp.array[wp.int32]):
     """Note the listed pairs that have an asking vertex. Thread ``t`` of ``threads`` takes the pairs ``t``,
     ``t + threads``, ... of the two lists, one after the other."""
     k = int(wp.tid())
@@ -157,120 +204,128 @@ def _note_listed(vt_vertex: wp.array[wp.int32], vt_face: wp.array[wp.int32], ee_
         if k < vt:
             v = vt_vertex[k]
             f = vt_face[k]
-            if asks[v] != 0 or asks[faces[f, 0]] != 0 or asks[faces[f, 1]] != 0 or asks[faces[f, 2]] != 0:
+            if asks[v] != 0 or face_asks[f] != 0:
                 _note(_key(0, v, f), notes, much)
         else:
             a = ee_first[k - vt]
             b = ee_second[k - vt]
-            if (asks[edges[a, 0]] != 0 or asks[edges[a, 1]] != 0 or asks[edges[b, 0]] != 0
-                    or asks[edges[b, 1]] != 0):
+            if edge_asks[a] != 0 or edge_asks[b] != 0:
                 _note(_key(1, a, b), notes, much)
         k += threads
 
 
 @wp.kernel
-def _meet_edges(anchor: wp.array[wp.vec3], way: wp.array[wp.vec3], edges: wp.array2d[wp.int32],
-                asks: wp.array[wp.int32], edge_lo: wp.array[wp.vec3], edge_hi: wp.array[wp.vec3],
-                edge_status: wp.array[wp.int32], found: wp.array[wp.int32], count: wp.array[wp.int32], radius: float,
-                pad: float, use_filter: int, near_offsets: wp.array[wp.int32], near: wp.array[wp.int32],
-                notes: wp.array[wp.int64], ee_first: wp.array[wp.int32], ee_second: wp.array[wp.int32],
-                pair_counts: wp.array[wp.int32]):
-    """Every edge of the cloth against the edges of the asking vertices (of two of those, once)."""
-    e = wp.tid()
-    a = edges[e, 0]
-    b = edges[e, 1]
-    if edge_status[e] == 0:
-        return
-    asking = asks[a] != 0 or asks[b] != 0
-    lo = edge_lo[e]
-    hi = edge_hi[e]
-    reach = pad + _ROUNDING * _max_abs(lo, hi)
-    buffer = _vec_buffer()
-    n = int(0)
-    for k in range(wp.min(count[1], found.shape[0])):
-        other = found[k]
-        if asking and other <= e:
-            continue
-        if _box_gap_sq(lo, hi, edge_lo[other], edge_hi[other]) >= reach * reach:
-            continue
-        if not _open_ee(a, b, other, edges, use_filter, near_offsets, near):
-            continue
-        if not _near_ee(e, other, anchor, way, edges, radius):
-            continue
-        if _noted(_key(1, wp.min(e, other), wp.max(e, other)), notes):
-            continue
-        buffer[n] = other
-        n += 1
-        if n == _PAIR_BUFFER:
-            _flush_ee(e, buffer, n, ee_first, ee_second, pair_counts, ee_first.shape[0])
-            n = 0
-    if n > 0:
-        _flush_ee(e, buffer, n, ee_first, ee_second, pair_counts, ee_first.shape[0])
+def _look_round(anchor: wp.array[wp.vec3], way: wp.array[wp.vec3], edge_lo: wp.array[wp.vec3],
+                edge_hi: wp.array[wp.vec3], edge_status: wp.array[wp.int32], face_lo: wp.array[wp.vec3],
+                face_hi: wp.array[wp.vec3], face_status: wp.array[wp.int32], face_asks: wp.array[wp.int32],
+                pad: float, inv_cell: float, marks: wp.array[wp.int32], wide: wp.array[wp.int32],
+                edges_round: wp.array[wp.int32], vertices_round: wp.array[wp.int32], faces_round: wp.array[wp.int32],
+                round: wp.array[wp.int32]):
+    """The primitives of the cloth that may come near one that moved (`_beside`), and their numbers in ``round``: the
+    edges, the vertices, and the faces with no asking vertex. Thread ``t`` takes edge, vertex and face ``t``."""
+    t = wp.tid()
+    if t < edge_lo.shape[0] and edge_status[t] != 0:
+        lo = edge_lo[t]
+        hi = edge_hi[t]
+        if _beside(lo, hi, pad + _ROUNDING * _max_abs(lo, hi), inv_cell, marks, wide):
+            edges_round[wp.atomic_add(round, 0, 1)] = t
+    if t < anchor.shape[0]:
+        p = anchor[t]
+        lo = wp.min(p, p + way[t])
+        hi = wp.max(p, p + way[t])
+        if _valid_point(lo) and _valid_point(hi):
+            if _beside(lo, hi, pad + _ROUNDING * _max_abs(lo, hi), inv_cell, marks, wide):
+                vertices_round[wp.atomic_add(round, 1, 1)] = t
+    if t < face_lo.shape[0] and face_status[t] != 0 and face_asks[t] == 0:
+        lo = face_lo[t]
+        hi = face_hi[t]
+        if _beside(lo, hi, pad + _ROUNDING * _max_abs(lo, hi), inv_cell, marks, wide):
+            faces_round[wp.atomic_add(round, 2, 1)] = t
 
 
 @wp.kernel
-def _meet_faces(anchor: wp.array[wp.vec3], way: wp.array[wp.vec3], faces: wp.array2d[wp.int32],
-                face_lo: wp.array[wp.vec3], face_hi: wp.array[wp.vec3], found: wp.array[wp.int32],
-                count: wp.array[wp.int32], radius: float, pad: float, use_filter: int,
-                near_offsets: wp.array[wp.int32], near: wp.array[wp.int32], notes: wp.array[wp.int64],
-                vt_vertex: wp.array[wp.int32], vt_face: wp.array[wp.int32], pair_counts: wp.array[wp.int32]):
-    """Every vertex of the cloth against the faces of the asking vertices."""
-    v = wp.tid()
+def _look_size(count: wp.array[wp.int32], round: wp.array[wp.int32], most: int, much: wp.array[wp.int32]):
+    """``much`` when `_meet` would have more than ``most`` couples to look at."""
+    couples = wp.int64(round[0]) * wp.int64(count[1]) + wp.int64(round[1]) * wp.int64(count[2])
+    if couples + wp.int64(round[2]) * wp.int64(count[0]) > wp.int64(most):
+        much[0] = 1
+
+
+@wp.func
+def _meet_vt(v: int, f: int, anchor: wp.array[wp.vec3], way: wp.array[wp.vec3], faces: wp.array2d[wp.int32],
+             face_lo: wp.array[wp.vec3], face_hi: wp.array[wp.vec3], radius: float, pad: float, use_filter: int,
+             near_offsets: wp.array[wp.int32], near: wp.array[wp.int32], notes: wp.array[wp.int64],
+             vt_vertex: wp.array[wp.int32], vt_face: wp.array[wp.int32], pair_counts: wp.array[wp.int32]):
     p = anchor[v]
     lo = wp.min(p, p + way[v])
     hi = wp.max(p, p + way[v])
-    if not (_valid_point(lo) and _valid_point(hi)):
-        return
     reach = pad + _ROUNDING * _max_abs(lo, hi)
-    buffer = _vec_buffer()
-    n = int(0)
-    for k in range(wp.min(count[2], found.shape[0])):
-        f = found[k]
-        if _box_gap_sq(lo, hi, face_lo[f], face_hi[f]) >= reach * reach:
-            continue
-        if not _open_vt(v, f, faces, use_filter, near_offsets, near):
-            continue
-        if not _near_vt(v, f, anchor, way, faces, radius):
-            continue
-        if _noted(_key(0, v, f), notes):
-            continue
-        buffer[n] = f
-        n += 1
-        if n == _PAIR_BUFFER:
-            _flush_vt(v, buffer, n, vt_vertex, vt_face, pair_counts, vt_vertex.shape[0])
-            n = 0
-    if n > 0:
-        _flush_vt(v, buffer, n, vt_vertex, vt_face, pair_counts, vt_vertex.shape[0])
+    if _box_gap_sq(lo, hi, face_lo[f], face_hi[f]) >= reach * reach:
+        return
+    if not _open_vt(v, f, faces, use_filter, near_offsets, near) or not _near_vt(v, f, anchor, way, faces, radius):
+        return
+    if _noted(_key(0, v, f), notes):
+        return
+    slot = _reserve(pair_counts, 0, 1)
+    if slot >= 0 and slot < vt_vertex.shape[0]:
+        vt_vertex[slot] = v
+        vt_face[slot] = f
+
+
+@wp.func
+def _meet_ee(e: int, other: int, anchor: wp.array[wp.vec3], way: wp.array[wp.vec3], edges: wp.array2d[wp.int32],
+             edge_asks: wp.array[wp.int32], edge_lo: wp.array[wp.vec3], edge_hi: wp.array[wp.vec3], radius: float,
+             pad: float, use_filter: int, near_offsets: wp.array[wp.int32], near: wp.array[wp.int32],
+             notes: wp.array[wp.int64], ee_first: wp.array[wp.int32], ee_second: wp.array[wp.int32],
+             pair_counts: wp.array[wp.int32]):
+    if other <= e and edge_asks[e] != 0:  # two that moved: once
+        return
+    lo = edge_lo[e]
+    hi = edge_hi[e]
+    reach = pad + _ROUNDING * _max_abs(lo, hi)
+    if _box_gap_sq(lo, hi, edge_lo[other], edge_hi[other]) >= reach * reach:
+        return
+    if (not _open_ee(edges[e, 0], edges[e, 1], other, edges, use_filter, near_offsets, near)
+            or not _near_ee(e, other, anchor, way, edges, radius)):
+        return
+    first = wp.min(e, other)
+    second = wp.max(e, other)
+    if _noted(_key(1, first, second), notes):
+        return
+    slot = _reserve(pair_counts, 1, 1)
+    if slot >= 0 and slot < ee_first.shape[0]:
+        ee_first[slot] = first
+        ee_second[slot] = second
 
 
 @wp.kernel
-def _meet_vertices(anchor: wp.array[wp.vec3], way: wp.array[wp.vec3], faces: wp.array2d[wp.int32],
-                   asks: wp.array[wp.int32], face_lo: wp.array[wp.vec3], face_hi: wp.array[wp.vec3],
-                   face_status: wp.array[wp.int32], vertices: wp.array[wp.int32], count: wp.array[wp.int32],
-                   radius: float, pad: float, use_filter: int, near_offsets: wp.array[wp.int32],
-                   near: wp.array[wp.int32], notes: wp.array[wp.int64], vt_vertex: wp.array[wp.int32],
-                   vt_face: wp.array[wp.int32], pair_counts: wp.array[wp.int32]):
-    """Every face of the cloth that has no asking vertex (`_meet_faces` takes those) against the asking vertices."""
-    f = wp.tid()
-    if face_status[f] == 0 or asks[faces[f, 0]] != 0 or asks[faces[f, 1]] != 0 or asks[faces[f, 2]] != 0:
-        return
-    lo = face_lo[f]
-    hi = face_hi[f]
-    reach = pad + _ROUNDING * _max_abs(lo, hi)
-    for k in range(wp.min(count[0], vertices.shape[0])):
-        v = vertices[k]
-        p = anchor[v]
-        if _box_gap_sq(lo, hi, wp.min(p, p + way[v]), wp.max(p, p + way[v])) >= reach * reach:
-            continue
-        if not _open_vt(v, f, faces, use_filter, near_offsets, near):
-            continue
-        if not _near_vt(v, f, anchor, way, faces, radius):
-            continue
-        if _noted(_key(0, v, f), notes):
-            continue
-        buffer = _vec_buffer()
-        buffer[0] = f
-        _flush_vt(v, buffer, 1, vt_vertex, vt_face, pair_counts, vt_vertex.shape[0])
+def _meet(anchor: wp.array[wp.vec3], way: wp.array[wp.vec3], edges: wp.array2d[wp.int32],
+          faces: wp.array2d[wp.int32], edge_asks: wp.array[wp.int32], edge_lo: wp.array[wp.vec3],
+          edge_hi: wp.array[wp.vec3], face_lo: wp.array[wp.vec3], face_hi: wp.array[wp.vec3],
+          vertices: wp.array[wp.int32], new_edges: wp.array[wp.int32], new_faces: wp.array[wp.int32],
+          count: wp.array[wp.int32], edges_round: wp.array[wp.int32], vertices_round: wp.array[wp.int32],
+          faces_round: wp.array[wp.int32], round: wp.array[wp.int32], radius: float, pad: float, use_filter: int,
+          near_offsets: wp.array[wp.int32], near: wp.array[wp.int32], notes: wp.array[wp.int64], threads: int,
+          vt_vertex: wp.array[wp.int32], vt_face: wp.array[wp.int32], ee_first: wp.array[wp.int32],
+          ee_second: wp.array[wp.int32], pair_counts: wp.array[wp.int32]):
+    """The pairs that can meet and are not listed yet: every edge round the new ones with each of those, every vertex
+    round with each new face, every other face round with each asking vertex. Thread ``t`` of ``threads`` takes the
+    couples ``t``, ``t + threads``, ... of the three products, one after the other."""
+    k = int(wp.tid())
+    ee = round[0] * count[1]
+    vf = ee + round[1] * count[2]
+    total = vf + round[2] * count[0]
+    while k < total:
+        if k < ee:
+            _meet_ee(edges_round[k // count[1]], new_edges[k % count[1]], anchor, way, edges, edge_asks, edge_lo,
+                     edge_hi, radius, pad, use_filter, near_offsets, near, notes, ee_first, ee_second, pair_counts)
+        elif k < vf:
+            _meet_vt(vertices_round[(k - ee) // count[2]], new_faces[(k - ee) % count[2]], anchor, way, faces, face_lo,
+                     face_hi, radius, pad, use_filter, near_offsets, near, notes, vt_vertex, vt_face, pair_counts)
+        else:
+            _meet_vt(vertices[(k - vf) % count[0]], faces_round[(k - vf) // count[0]], anchor, way, faces, face_lo,
+                     face_hi, radius, pad, use_filter, near_offsets, near, notes, vt_vertex, vt_face, pair_counts)
+        k += threads
 
 
 @wp.kernel
@@ -278,7 +333,7 @@ def _look_done(vt_capacity: int, ee_capacity: int,
                pair_counts: wp.array[wp.int32], much: wp.array[wp.int32], incomplete: wp.array[wp.int32],
                starved: wp.array[wp.int32], refresh: wp.array[wp.int32], searches: wp.array[wp.int32]):
     """After the search: ``much`` when it could not take all that ask, else no vertex asks any more. Lists too short
-    stop the cloth, as after a whole search (`broadphase._finish`, `solver._detected`)."""
+    stop the cloth (``incomplete``), as after a whole search (`broadphase._finish`), until the caller searches again."""
     if much[0] != 0:
         return
     refresh[0] = 0
@@ -304,6 +359,14 @@ class Nearby:
         self.count = wp.zeros(3, dtype=wp.int32, device=d)
         self.much = wp.zeros(1, dtype=wp.int32, device=d)
         self.notes = wp.zeros(_NOTES, dtype=wp.int64, device=d)
+        self.edge_asks = wp.zeros(b.model.edge_count, dtype=wp.int32, device=d)
+        self.face_asks = wp.zeros(b.model.face_count, dtype=wp.int32, device=d)
+        self.edges_round = wp.zeros(b.model.edge_count, dtype=wp.int32, device=d)
+        self.vertices_round = wp.zeros(n, dtype=wp.int32, device=d)
+        self.faces_round = wp.zeros(b.model.face_count, dtype=wp.int32, device=d)
+        self.round = wp.zeros(3, dtype=wp.int32, device=d)
+        self.marks = wp.zeros(_MARKS, dtype=wp.int32, device=d)
+        self.wide = wp.zeros(1, dtype=wp.int32, device=d)
         self.searches = wp.zeros(1, dtype=wp.int32, device=d)
         """Number of these searches since the solver was created (a diagnostic)."""
 
@@ -315,30 +378,43 @@ class Nearby:
         self.much.zero_()
         wp.launch(_new_rooms, dim=m.vertex_count, device=d,
                   inputs=[candidate, planned, self.asks, anchor, way, self.vertices, self.count, self.much])
+        wp.capture_if(self.much, on_false=self._look, anchor=anchor, way=way, starved=starved, refresh=refresh)
+
+    def _look(self, anchor, way, starved, refresh):
+        b = self.broadphase
+        m, d = b.model, b.device
+        self.notes.fill_(-1)
+        self.marks.zero_()
+        self.wide.zero_()
+        inv_cell = 1.0 / b.cell_size
+        self.round.zero_()
+        wp.launch(_new_boxes, dim=max(m.edge_count, m.face_count), device=d,
+                  inputs=[anchor, way, m.edges_wp, m.faces_wp, self.asks, b.edge_lo, b.edge_hi, b.face_lo, b.face_hi,
+                          self.edge_asks, self.face_asks, self.edges, self.faces, self.count, self.much, inv_cell,
+                          self.marks, self.wide])
+        threads = pair_threads(b.vt_capacity + b.ee_capacity, d)
+        wp.launch(_note_listed, dim=threads, device=d,
+                  inputs=[b.vt_vertex, b.vt_face, b.ee_first, b.ee_second, b.pair_counts, self.asks, self.edge_asks,
+                          self.face_asks, threads, self.notes, self.much])
+        wp.launch(_look_round, dim=max(m.edge_count, m.face_count, m.vertex_count), device=d,
+                  inputs=[anchor, way, b.edge_lo, b.edge_hi, b.edge_status, b.face_lo, b.face_hi, b.face_status,
+                          self.face_asks, b.pad, inv_cell, self.marks, self.wide, self.edges_round,
+                          self.vertices_round, self.faces_round, self.round])
+        most = min(COUPLES * (m.vertex_count + m.edge_count + m.face_count), 1 << 30)  # 1 << 30: an index counts them
+        wp.launch(_look_size, dim=1, inputs=[self.count, self.round, most, self.much], device=d)
         wp.capture_if(self.much, on_false=self._meet, anchor=anchor, way=way, starved=starved, refresh=refresh)
 
     def _meet(self, anchor, way, starved, refresh):
         b = self.broadphase
         m, d = b.model, b.device
-        self.notes.fill_(-1)
-        wp.launch(_new_edges, dim=m.edge_count, device=d,
-                  inputs=[anchor, way, m.edges_wp, self.asks, b.edge_lo, b.edge_hi, self.edges, self.count, self.much])
-        wp.launch(_new_faces, dim=m.face_count, device=d,
-                  inputs=[anchor, way, m.faces_wp, self.asks, b.face_lo, b.face_hi, self.faces, self.count, self.much])
-        threads = pair_threads(b.vt_capacity + b.ee_capacity, d)
-        wp.launch(_note_listed, dim=threads, device=d,
-                  inputs=[b.vt_vertex, b.vt_face, b.ee_first, b.ee_second, b.pair_counts, m.faces_wp, m.edges_wp,
-                          self.asks, threads, self.notes, self.much])
-        rule = [b.query_radius, b.pad, 1 if b.rings >= 2 else 0, b.near_offsets_wp, b.near_wp, self.notes]
-        wp.launch(_meet_edges, dim=m.edge_count, device=d,
-                  inputs=[anchor, way, m.edges_wp, self.asks, b.edge_lo, b.edge_hi, b.edge_status, self.edges,
-                          self.count, *rule, b.ee_first, b.ee_second, b.pair_counts])
-        wp.launch(_meet_faces, dim=m.vertex_count, device=d,
-                  inputs=[anchor, way, m.faces_wp, b.face_lo, b.face_hi, self.faces, self.count, *rule, b.vt_vertex,
-                          b.vt_face, b.pair_counts])
-        wp.launch(_meet_vertices, dim=m.face_count, device=d,
-                  inputs=[anchor, way, m.faces_wp, self.asks, b.face_lo, b.face_hi, b.face_status, self.vertices,
-                          self.count, *rule, b.vt_vertex, b.vt_face, b.pair_counts])
+        threads = pair_threads(1 << 30, d)
+        wp.launch(_meet, dim=threads, device=d,
+                  inputs=[anchor, way, m.edges_wp, m.faces_wp, self.edge_asks, b.edge_lo, b.edge_hi, b.face_lo,
+                          b.face_hi, self.vertices, self.edges, self.faces, self.count, self.edges_round,
+                          self.vertices_round, self.faces_round, self.round, b.query_radius, b.pad,
+                          1 if b.rings >= 2 else 0,
+                          b.near_offsets_wp, b.near_wp, self.notes, threads, b.vt_vertex, b.vt_face, b.ee_first,
+                          b.ee_second, b.pair_counts])
         wp.launch(_look_done, dim=1, device=d,
                   inputs=[b.vt_capacity, b.ee_capacity, b.pair_counts, self.much, b.incomplete,
                           starved, refresh, self.searches])

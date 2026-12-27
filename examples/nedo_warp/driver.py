@@ -51,7 +51,7 @@ def _adopt(host: wp.array[wp.vec3], inverse_mass: wp.array[float], last: wp.arra
     if held and wp.isfinite(q):
         p = q
     elif p[0] != q[0] or p[1] != q[1] or p[2] != q[2]:
-        wp.atomic_max(refresh, 0, 1)
+        wp.atomic_max(refresh, 0, 2)
     positions[i] = p
     target_start[i] = p
 
@@ -115,7 +115,8 @@ class ClothDriver:
             from the pointer than ``pull_reach`` (see ``_pull_patches``). Off by default: the driver then does
             nothing to the scales.
         room: with more than 0, the model keeps rows for that many more vertices and edges than the mesh
-            (`room.ClothModelWithRoom`), so that `remesh` writes a cut into the running solver. The device arrays
+            (`room.ClothModelWithRoom`), so that `remesh` writes a cut into the running solver; when a cut needs
+            more, the solver is made anew with twice the room (``room`` is then that). The device arrays
             then have more rows than the mesh has vertices: the mesh's come first. Ignored (no room) with
             ``filter_rings`` above 2: its table is made from the mesh's own rows.
         config: other fields of :class:`~nedo_warp.solver.SolverConfig`.
@@ -190,6 +191,11 @@ class ClothDriver:
             found[id(kernel.module)] = kernel.module
         wp.force_load(device=self.solver.device, modules=list(found.values()))
 
+    def record(self):
+        """Capture the CUDA graph of a whole frame, so that the first `frame` does not pay for it. Nothing runs."""
+        if self.capture and self.solver.device.is_cuda:
+            self.solver.record(self.steps)
+
     def set_colliders(self, step: int, colliders, key=None):
         """Colliders of time step ``step`` of the next frames. With a ``key``, an unchanged key skips the upload."""
         step = self.solver.step_index(step)
@@ -229,7 +235,7 @@ class ClothDriver:
         faces = np.asarray(faces, dtype=np.int32)
         before, after = len(self.model.rest), len(origin)
         d = old.device
-        if old.broadphase is not None and int(old.starved.numpy()[0]) and old.grow_pairs():
+        if old.broadphase is not None and old.needs.numpy().any() and old.grow_pairs():
             self.grown += 1
         kept = min(before, after)
         if (old.can_recut() and len(faces) == self.model.face_count
@@ -251,6 +257,8 @@ class ClothDriver:
                     wp.copy(self._last, x)
                 wp.synchronize_device(d)
                 return True
+            if after > before and not self.model.fits(topology):
+                self.room *= 2  # the rows ran out: twice as many, so that cloth cut on and on runs out ever more rarely
         self.model = self._model(self.model.rest[origin], faces, self.model.material, self.model.device,
                                  hinge_rows=self.model.hinge_count)
         s = NedoSolver(self.model, self._tensors, self.config, max_steps=self.steps)
@@ -278,11 +286,14 @@ class ClothDriver:
             b, c = old.broadphase, s.broadphase
             sizes = {name: max(getattr(b, name), getattr(c, name))
                      for name in ("vt_capacity", "ee_capacity", "entry_capacity", "oversized_capacity")}
-            if any(sizes[name] != getattr(c, name) for name in sizes):
+            s.left = list(old.left)
+            longer = any(sizes[name] != getattr(c, name) for name in sizes)
+            if longer:
                 s.broadphase = broadphase.Broadphase(self.model, self.config.query_radius,
                                                      rings=self.config.filter_rings, **sizes)
                 s.nearby = nearby.Nearby(s.broadphase) if s.nearby is not None else None
                 s.incomplete = s.broadphase.incomplete
+            if longer or any(s.left):
                 s._allocate_close_lists()
         self.solver = s
         self.positions, self.velocity = s.positions, s.velocity
@@ -417,7 +428,7 @@ class ClothDriver:
         s, n = self.solver, self.solver.vertex_count
         steps = self.steps if steps is None else min(int(steps), self.steps)
         if s.broadphase is not None:
-            if int(s.starved.numpy()[0]) and s.grow_pairs():
+            if s.needs.numpy().any() and s.grow_pairs():
                 # The last frame ran out of room for its pairs and stood still from there: there is room now.
                 self.grown += 1
             self.stalled = int(s.incomplete.numpy()[0]) != 0
@@ -432,7 +443,7 @@ class ClothDriver:
         self._pull_patches(list(grabs)[:self.max_grabs], host_positions.numpy() if grabs else None, weights)
         start = self._keep(s) if s.broadphase is not None else None
         s.simulate(steps, capture=self.capture)
-        while start is not None and int(s.starved.numpy()[0]) and s.grow_pairs():
+        while start is not None and s.needs.numpy().any() and s.grow_pairs():
             # The frame ran out of room for its pairs and stood still from there while the colliders went on: it is
             # run again from where it started, with more room (each growth doubles a list at least, up to a limit).
             self.grown += 1

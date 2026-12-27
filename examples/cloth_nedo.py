@@ -142,12 +142,13 @@ The solver reads these environment variables:
                       (less far with a lower NEDO_TEAR_STRETCH). The sheet snaps back, and the hole, a slit about a
                       metre long in the flat sheet, lies in its folds, nearly shut.
                       Two fingers do not tear the cloth at such a border, and a tear that comes to it runs along it.
-                      What the band costs: a sheet locked at four corners may move again after it has been still for
-                      many seconds, by 8 and 23 cm in 2 runs of 8 watched for 40 s (it does so without the band too:
+                      What the band costs: a sheet locked at four corners may go on moving, or move again after it has
+                      been still for many seconds: later than 10 s after the hands were off, some part of it still went
+                      more than 5 cm in 2 s (up to 20 cm) in 8 of 19 runs watched for about 40 s (without the band too:
                       14 and 19 cm in 2 runs of 3, there after it tore off). With NEDO_TEAR=1 a cloth wound tight tears
                       more: in knots of 3.5 turns a median of 178 edges against 125 (44 and 45 growths), and wound two
-                      turns it tore one edge in 1 run of 6 (none in 6). A finger that draws the band sideways leads it
-                      by 11 to 14 cm (1 to 2 cm without the band; 1 run each)
+                      turns it tore in 3 runs of 21, one, one and 101 edges (in none of 6 without the band). A finger
+                      that draws the band sideways leads it by 11 to 14 cm (1 to 2 cm without the band; 1 run each)
                       The band is drawn as a dark webbing strap with a light stripe near either edge and metal
                       eyelets, one at each corner and the others about every half metre between, on both sides of
                       the cloth and in the wireframe. The eyelets are drawn only: the cloth has no hole there
@@ -177,11 +178,10 @@ The solver reads these environment variables:
                       hand sends it, at the ground too; its round surface carries the cloth in front of it out
                       of its way, layer after layer (SolverConfig.stack in nedo_warp/solver.py), and cloth
                       stretched round it tears. Headless at 200 cells on an RTX 5090: with the cloth wound
-                      round it 2.5 turns it grew to 1.25 m in 2.5 to 2.7 s on the clock and tore nothing (3 runs;
-                      1.8 to 1.9 s with the slide, 3 runs); 3.5 turns took 3.1 to 3.3 s (3 runs) and tore the cloth
-                      (NEDO_TEAR). At the ground, pressed, dragged, grown and shrunk at 0.25, 0.5 and 1.25 m, it was
-                      where the hand sent it at every hold (8 runs). It takes 1.1 GB of GPU memory, against 0.6 with
-                      NEDO_TEAR=1 alone: its pair lists are twice as long
+                      round it 2.5 turns it grew to 1.25 m in 2.4 to 2.7 s on the clock and tore nothing (5 runs;
+                      1.8 to 1.9 s with the slide, 3 runs); 3.5 turns took 2.7 to 3.2 s and tore the cloth in 2 of
+                      3 runs (NEDO_TEAR). At the ground, pressed, dragged, grown and shrunk at 0.25, 0.5 and 1 m, it
+                      followed the hand at every hold (8 runs)
     NEDO_SPHERE_THICK 1 (the default with NEDO_SPHERE_ROOM=0): the flat face rests on the cloth under it,
                       one contact radius for each layer of the thickest pile there, and an edge that runs into
                       the sphere through the face is pushed out round its rim, by at most one ball radius of the
@@ -197,16 +197,16 @@ The solver reads these environment variables:
                       only the part toward it is cut (nedo_warp/dat.py, launch_slide); 0: its whole step is
                       scaled down, as the release does, which can leave cloth stretched in a heap and cloth
                       inside the sphere for seconds. The slide costs most where much cloth is pressed together,
-                      and GPU memory (its lists are as long as the pair lists)
+                      and GPU memory (its lists take about four times that of the pairs themselves)
     NEDO_TEAR         1 (the default with NEDO_SPHERE_ROOM=0): the cloth tears. Once a frame, every edge whose
                       stretch across it passes tearStretch is cut (the stretch of its two triangles in the
                       direction that pulls them apart, the smaller of the two), unless its middle lies deeper
                       than the contact radius (2 mm) in the sphere or the ground, or under the sphere's flat face,
                       and the cloth goes on as the mesh that the cuts leave (nedo_warp/tear.py; R gives the whole
                       cloth back). 0 (the default otherwise): it does not tear. Headless at 200 cells,
-                      the sphere grown to 1.25 m in cloth wound round it: no edge was cut at 2 turns (8 runs), at 2.5
-                      turns none in 5 runs of 6 and 168 in the other, at 3.5 turns 70 to 259 (6 runs; from one
-                      state just before the growth the count varies as much) and at 5 turns 158 and 265.
+                      the sphere grown to 1.25 m in cloth wound round it: no edge was cut at 2 turns (3 runs), at 2.5
+                      turns none in 5 runs of 9 and 77 to 106 in the others, at 3.5 turns 207 to 441 (3 runs; grown
+                      137 times from four states just before the growth, 38 to 541, in half of them 136 or fewer).
                       At most 32 vertices are doubled a frame, the most stretched first; the others wait,
                       held, and so do vertices whose lips cannot start apart. No edge is cut at a triangle of a
                       held vertex until it is doubled, and one whose lips stayed shut is tried again when a new cut
@@ -224,7 +224,7 @@ The solver reads these environment variables:
     NEDO_TEAR_ROOM    with NEDO_TEAR=1, rows kept for that many more vertices and edges than the cloth has
                       (default: 512; 0, none): a cut is written into the running solver, which keeps its pair
                       lists and its captured graph, instead of making it anew (past that room it is made anew,
-                      with room again: two slow frames)
+                      with twice the room from then on, also after R: two slow frames)
     NEDO_SPHERE_MASS  the sphere's mass [kg] at 0.5 m, as the cube of its radius (default: 0, none). With one, the
                       sphere that no hand holds keeps the motion and the spin that its last held frames gave it; the
                       cloth it touches slows it by the momentum it gives that cloth (the cloth's own budget over
@@ -549,7 +549,7 @@ if not 2.0 <= tearStretch <= 12.0:
 # Room for the cuts (NEDO_TEAR_ROOM): the solver's arrays keep rows for that many more vertices and edges than the
 # whole cloth, and a cut is written into them in place (nedo_warp/room.py): the solver, its pair lists and its
 # captured graphs go on, and the frame that cuts costs the host's cut and the rows it writes. Past that room the
-# solver is made anew from the mesh, with room again. The rows are there from the start, so that the first cut costs
+# solver is made anew from the mesh, with twice the room. The rows are there from the start, so that the first cut costs
 # no more than the others; most kernels run over them too: a frame at rest took 8.8 to 8.9 ms with NEDO_TEAR=1 and
 # 8.6 without (medians of 2 runs each, 200 cells).
 nedoTearRoom = os.environ.get("NEDO_TEAR_ROOM") or "512"
@@ -792,9 +792,6 @@ class Cloth(Input):
             query_radius=query_radius, contact_radius=self.contactRadius, cloth_friction=0.4, network=nedoNetwork,
             dat_slide=nedoSlide == "1", face_edges=sphereThick,
             stack=sphereStack, room=int(nedoTearRoom) if nedoTear == "1" else 0,
-            # Cloth wound up on the stack lies closer: up to 6.7 million edge pairs at 200 cells in a knot of 3.5 turns,
-            # where the lists of 5 layers hold 4.2.
-            pair_layers=10.0 if sphereStack else 5.0,
             search_again=nedoTear == "1",  # cloth that can tear is not left stretched by vertices that wait
             # The search for the few runs between the iterations of a step: with one iteration it never runs, and
             # its bound of one ball a step would hold the cloth back alone.
@@ -876,15 +873,17 @@ class Cloth(Input):
         glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0)
 
     def prepare(self):
-        """Make the solver and compile its kernels, before run() takes the display: on an empty kernel cache that
-        takes seconds with the network's native kernels and minutes with its tile kernels (see Settings in the
-        docstring), and inside the first frame it held the screen on a buffer that was never drawn."""
+        """Make the solver, compile its kernels and capture the graph of a frame, before run() takes the display. On an
+        empty kernel cache the compilation takes seconds with the network's native kernels and minutes with its tile
+        kernels (see Settings in the docstring), and inside the first frame it held the screen on a buffer that was
+        never drawn; the capture made the first running frame a long one."""
         if self.driver is None:
             self._attach()
         self.driver.load_kernels(Cloth.add_normals.module,
                                  *([tear.stretch_across.module, pieces.Pieces.module] if self.tearing else []),
                                  *([Cloth.weigh_cloth.module] if nedoSphereMass > 0.0 else []))
         cloth_look.load_kernels()
+        self.driver.record()
 
     def init_headless(self):
         """The GL-free counterpart of init(), with the same simulation: to test and benchmark it without a

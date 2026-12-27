@@ -342,23 +342,65 @@ def test_search_again():
 
 
 def test_search_for_the_few():
-    """The same with ``search_few``: more searches than steps, and no vertex starts an iteration at the edge of its room
-    (one that the last iteration of a step took there has another before it moves again)."""
+    """The same with ``search_few``: more searches than steps, and no vertex starts a step or an iteration at the edge
+    of its room (one that the last iteration of a step took there has another before it moves again), but the first
+    iteration of a step: a hop can end there."""
     searches, steps, at_edge, moved = _searches_of_a_growing_ball(watch=True, search_again=True, search_few=True)
     assert searches > steps and at_edge == 0, f"{searches} searches in {steps} steps, {at_edge} vertices at the edge"
     return f"{searches} searches in {steps} steps, 0 crossings"
 
 
 def test_the_stack_with_the_search_for_the_few():
-    """... and with ``stack``: it goes over the pairs around the cloth, whatever the last iterations' searches left."""
+    """... and with ``stack``: whatever searches came before, it goes over every pair of cloth that lies against cloth
+    and none farther apart than the query radius, each pair once, without a search of its own."""
     searches, steps, _, _ = _searches_of_a_growing_ball(watch=True, search_again=True, search_few=True, stack=True)
     assert searches > steps, f"{searches} searches in {steps} steps"
     return f"{searches} searches in {steps} steps, 0 crossings"
 
 
+def test_the_stack_without_the_slide():
+    """The stack writes its pairs into the list of the truncation's float64 pass: that must find it empty."""
+    searches, steps, _, _ = _searches_of_a_growing_ball(watch=True, search_again=True, search_few=True, stack=True,
+                                                        dat_slide=False)
+    return f"{searches} searches in {steps} steps, 0 crossings"
+
+
+def test_the_pairs_of_the_few_that_leave():
+    """With ``search_few``, two sheets on the ground, a corner of the upper one moved by the host: after every frame
+    each pair that the rooms let meet is listed, none twice, and nothing crosses."""
+    rest, triangles = merge_meshes([grid_mesh(21, 21, SPACING, origin=(-0.3, 0.003 + 0.004 * k, -0.3))
+                                    for k in range(2)])
+    driver = ClothDriver(rest, triangles, material=Material(**MATERIAL), query_radius=0.018, contact_radius=0.002,
+                         dat_slide=True, search_again=True, search_few=True)
+    for step in range(driver.steps):
+        driver.set_colliders(step, [E.half_space((0, 0, 0), (0, 1, 0), friction=0.65)])
+    host = wp.array(rest, dtype=wp.vec3, device="cpu")
+    held = np.ones(len(rest), dtype=np.float32)
+    corner = 21 * 21 + np.array([0, 1, 21, 22])
+    held[corner] = 0.0
+    inverse_mass = wp.array(held, dtype=float, device="cpu")
+    s, frames, listed = driver.solver, 15, 0
+    around = Broadphase(s.model, s.config.query_radius, rings=s.config.filter_rings, pair_layers=20.0)
+    for frame in range(frames):
+        host.numpy()[corner] += np.float32([0.03, 0.03, 0.0])
+        _frame(driver, host, inverse_mass)
+        around.detect(s.anchor, s.way)
+        assert not around.summary()["incomplete"], around.summary()
+        for got, want in zip(s.broadphase.pairs(), around.pairs()):
+            got, want = (pairs.astype(np.int64) @ [1 << 32, 1] for pairs in (got, want))
+            assert len(np.unique(got)) == len(got), f"frame {frame}: a pair is listed twice"
+            assert np.isin(want, got).all(), f"frame {frame}: {(~np.isin(want, got)).sum()} pairs are not listed"
+            listed += len(want)
+        assert diagnostics.count_intersections(s.positions, driver.model) == 0, f"frame {frame}: crossings"
+    whole, few = int(s.detections.numpy()[0]), int(s.nearby.searches.numpy()[0])
+    assert whole > 0 and few > 0, f"{whole} searches of the whole cloth and {few} for the few"
+    return f"{whole} searches of the whole cloth, {few} for the few in {frames * driver.steps} steps, {listed} pairs"
+
+
 def test_ways_that_the_lists_cannot_hold():
     """A search along ways in the iterations whose pairs are more than the lists hold: the rooms are then taken around
-    the places, the lists have the pairs of a plain search there, and nothing asks for longer ones."""
+    the places, the lists have the pairs of a plain search there, and nothing asks for longer ones. The search at the
+    start of a step asks for longer lists instead: its hops go farther than a room around the places."""
     rest, triangles = merge_meshes([grid_mesh(11, 11, SPACING, origin=(-0.15, 0.3 + 0.012 * k, -0.15))
                                     for k in range(6)])
     options = dict(material=Material(**MATERIAL), query_radius=0.018, contact_radius=0.002, search_again=True,
@@ -384,20 +426,29 @@ def test_ways_that_the_lists_cannot_hold():
     for got, want in zip(s.broadphase.pairs(), around.pairs()):
         got, want = (np.unique(pairs.astype(np.int64) @ [1 << 32, 1]) for pairs in (got, want))
         assert np.array_equal(got, want), f"{len(got)} pairs listed, {len(want)} around the places"
+    assert not s.needs.numpy().any(), "longer lists were asked for"
+    s._planned.assign(5.0 * step)
+    s._detect_along()
+    assert int(s.incomplete.numpy()[0]) == 1 and int(s.needs.numpy()[2]) == counts[0], "the start of a step went on"
+    assert s.grow_pairs()
+    s._detect_along()
+    assert int(s.incomplete.numpy()[0]) == 0 and s.way.numpy().any()
+    assert int(s.broadphase.pair_counts.numpy()[1]) == counts[0], "the pairs of the ways"
     return f"{counts[0]} edge pairs along the ways, {counts[1]} around the places"
 
 
 def _searches_of_a_growing_ball(watch=False, **options):
     """The searches for pairs of a run, its time steps, the most vertices at the edge of their room at a frame's end
-    (with ``watch``, which runs the steps without a graph: before any iteration moves them) and the longest way of a
-    vertex to the start of the iterations [m]: two sheets on a ball that moves fast enough (15 mm a step, two balls)
-    that every step hops on. After every frame each vertex is within a ball radius of its way from its anchor, and
-    nothing crosses. With ``watch`` no iteration moves a vertex farther than a ball radius, and a stack
-    after a search in the iterations goes over the pairs of a plain search around where the cloth is."""
+    (with ``watch``, which runs the steps without a graph: before a projection moves them, but after a hop) and the
+    longest way of a vertex to the start of the iterations [m]: two sheets on a ball that moves fast enough (15 mm a
+    step, two balls) that every step hops on. After every frame each vertex is within a ball radius of its way from
+    its anchor, and nothing crosses. With ``watch`` no iteration moves a vertex farther than a ball radius, and every
+    stack goes over all pairs closer than the query radius less two balls that a search made here finds where the
+    cloth is, and over none farther apart than the query radius."""
     rest, triangles = merge_meshes([grid_mesh(21, 21, SPACING, origin=(-0.3 + 0.007 * k, 0.32 + 0.004 * k, -0.3))
                                     for k in range(2)])
     driver = ClothDriver(rest, triangles, material=Material(**MATERIAL), query_radius=0.018, contact_radius=0.002,
-                         dat_slide=True, **options)
+                         **{"dat_slide": True, **options})
     host = wp.array(rest, dtype=wp.vec3, device="cpu")
     inverse_mass = wp.ones(len(rest), dtype=float, device="cpu")
     s, frames, moved, at_edge = driver.solver, 12, 0.0, 0
@@ -412,35 +463,36 @@ def _searches_of_a_growing_ball(watch=False, **options):
 
     project, edge = s._project, ball * (1.0 - 1.0e-6)
     if watch:
+        hopped = [False]
+
         def watched(applied):
             nonlocal at_edge
-            if s._hop == 0.0:
+            if not hopped[0]:
                 at_edge = max(at_edge, int((out_of_way()[0] >= edge).sum()))
+            hopped[0] = s._hop > 0.0
+            assert s._slide is not None or not s._close_vt.numpy()[0], "the list of close pairs is not empty"
             project(applied)
             if s._hop == 0.0:
                 longest = float(np.linalg.norm(applied.numpy(), axis=1).max())
                 assert longest <= ball * (1.0 + 1.0e-4), f"an iteration moves a vertex {1e3 * longest:.2f} mm"
 
-        around, stack = Broadphase(s.model, s.config.query_radius, rings=s.config.filter_rings, pair_layers=20.0), []
-        last = [None]  # the last search but those of the stack
-
-        def noted(name):
-            search = getattr(s, name)
-
-            def run(*args, **options):
-                search(*args, **options)
-                last[0] = name
-            return run
+        reach, stack = s.config.query_radius - 2.0 * ball, []
+        near, wide = (Broadphase(s.model, radius, rings=s.config.filter_rings, pair_layers=layers)
+                      for radius, layers in (((1.0 - 1.0e-4) * reach, 100.0),
+                                             ((1.0 + 1.0e-4) * s.config.query_radius, 20.0)))
 
         def watched_stack(colliders, slot, body=s._stack_body):
-            if last[0] == "_search_few":
-                around.detect(s.candidate)
-                got, want = (np.unique(b.pairs()[0].astype(np.int64) @ [1 << 32, 1]) for b in (s.broadphase, around))
-                assert np.array_equal(got, want), f"the stack goes over {len(got)} pairs, {len(want)} are around"
-                stack.append(len(got))
             body(colliders, slot)
+            entries = s._stack_list.numpy()
+            got = s.broadphase.pairs()[0].astype(np.int64)[entries[1:1 + entries[0]]] @ [1 << 32, 1]
+            near.detect(s.candidate)
+            wide.detect(s.candidate)
+            want, most = (b.pairs()[0].astype(np.int64) @ [1 << 32, 1] for b in (near, wide))
+            assert np.isin(want, got).all() and len(np.unique(got)) == len(got), (
+                f"the stack goes over {len(got)} pairs, not over all of the {len(want)} that lie against each other")
+            assert np.isin(got, most).all(), "the stack goes over pairs farther apart than the query radius"
+            stack.append(len(want))
         driver.capture, s._project, s._stack_body = False, watched, watched_stack
-        s._detect_along, s._search_few = noted("_detect_along"), noted("_search_few")
     for frame in range(frames):
         for step in range(driver.steps):
             k = frame * driver.steps + step
@@ -454,7 +506,7 @@ def _searches_of_a_growing_ball(watch=False, **options):
         assert out <= ball * (1.0 + 1.0e-4), f"frame {frame}: a vertex is {1e3 * out:.3f} mm from its way"
         moved = max(moved, float(np.sqrt(length.max())))
         assert diagnostics.count_intersections(s.positions, driver.model) == 0, f"frame {frame}: crossings"
-    assert not watch or bool(stack) == s.config.stack, f"{len(stack)} stacks"
+    assert not watch or (sum(stack) > 0) == s.config.stack, f"{len(stack)} stacks over {sum(stack)} pairs"
     searches = int(s.detections.numpy()[0]) - before + (int(s.nearby.searches.numpy()[0]) if s.nearby else 0)
     assert moved > ball, f"no way was longer than {1e3 * moved:.1f} mm: the hops were not tested"
     return searches, frames * driver.steps, at_edge, moved
@@ -546,7 +598,8 @@ def test_cut_sphere_keeps_edges_out():
 def test_pair_lists_grow():
     """Pair lists far too short: a frame that runs out of room is run again with longer lists, and it goes on."""
     side = 81
-    driver, host, inverse_mass, rest = _sheet(side, 1.0, query_radius=0.018, vt_capacity=1000, ee_capacity=1500)
+    driver, host, inverse_mass, rest = _sheet(side, 1.0, query_radius=0.018, vt_capacity=1000, ee_capacity=1500,
+                                              dat_slide=True)
     _colliders(driver, [E.half_space((0, 0, 0), (0, 1, 0)), E.sphere((0.0, 0.5, 0.0), 0.35)])
     for frame in range(90):
         positions = _frame(driver, host, inverse_mass)
@@ -557,6 +610,21 @@ def test_pair_lists_grow():
     assert not driver.stalled and statistics["incomplete"] == 0
     assert statistics["vt_pairs"] <= statistics["vt_capacity"] and statistics["ee_pairs"] <= statistics["ee_capacity"]
     assert positions[:, 1].min() < 0.05, "the sheet did not reach the ground"
+    # The lists of pairs left to float64 grow alone, to twice what a projection asked for.
+    solver, lists, asked = driver.solver, driver.solver.broadphase, 3 * driver.solver._slide_ee.close_capacity
+    solver.needs.assign(np.array([0, 0, 0, 0, 0, 0, asked], np.int32))
+    assert solver.grow_pairs() and solver.broadphase is lists and not solver.needs.numpy().any()
+    long = solver._slide_ee.close_capacity
+    assert long >= min(2 * asked, lists.ee_capacity)
+    _frame(driver, host, inverse_mass)
+    # None gets shorter when another grows, nor in a solver made anew.
+    solver.needs.assign(np.array([0, 0, 0, 0, 0, 1, 0], np.int32))
+    assert solver.grow_pairs() and solver._slide_ee.close_capacity == long
+    solver.needs.assign(np.array([1, lists.vt_capacity + 1, 0, 0, 0, 0, 0], np.int32))
+    assert solver.grow_pairs() and solver.broadphase is not lists and solver._slide_ee.close_capacity == long
+    assert not driver.remesh(driver.model.faces, np.arange(len(rest))) and driver.solver is not solver
+    assert driver.solver._slide_ee.close_capacity == long
+    _frame(driver, host, inverse_mass)
     return (f"grown {driver.grown} times to {statistics['vt_capacity']} + {statistics['ee_capacity']} pairs "
             f"({statistics['vt_pairs']} + {statistics['ee_pairs']} in use)")
 
@@ -1329,11 +1397,14 @@ def test_stack_keeps_the_layers_in_order():
     in the step. `_keep_clear` keeps each start as far out of the grown surface as the cap was from it, but no
     farther than its room (the body's contact radius and the cloth's), and puts a cap that was inside on the surface;
     the stack then keeps each cap behind the one under it by the gap it had, up to the room of one layer (the
-    cloth's contact radius). With it the starts keep their order; without it the outer caps start on one another."""
+    cloth's contact radius). With it the starts keep their order; without it the outer caps start on one another.
+    In the last case the outer cap is farther from the one under it than cloth that lies on cloth, and the growth
+    would take the inner one onto it."""
     radius, growth, side = 0.3, 0.005, 7
     cases = (((-0.003, -0.001), (0.0, 0.0), (0.0, 0.002)),
              ((0.001, 0.003, 0.005, 0.007, 0.009), (0.001, 0.003, 0.004, 0.004, 0.004),
-              (0.001, 0.003, 0.005, 0.007, 0.009)))
+              (0.001, 0.003, 0.005, 0.007, 0.009)),
+             ((0.004, 0.008), (0.004, 0.004), (0.004, 0.006)))
     out = []
     for gaps, without, wanted in cases:
         caps = []
@@ -1355,10 +1426,10 @@ def test_stack_keeps_the_layers_in_order():
             wp.launch(S._keep_clear, dim=s.vertex_count,
                       inputs=[colliders, s.positions, s.guess, s.config.contact_radius, s._lifted, s._stacks],
                       device=s.device)
-            s._detect()
+            s._detect_here()
             while int(s.starved.numpy()[0]):
                 assert s.grow_pairs()
-                s._detect()
+                s._detect_here()
             if stack:
                 s._stack(colliders)
             clear = (np.linalg.norm(s.guess.numpy().astype(np.float64), axis=1) - radius).reshape(len(gaps), -1)
@@ -1426,10 +1497,10 @@ def test_stack_lays_the_cloth_inside_at_the_surface():
     wp.launch(S._keep_clear, dim=s.vertex_count,
               inputs=[colliders, s.positions, s.guess, s.config.contact_radius, s._lifted, s._stacks],
               device=s.device)
-    s._detect()
+    s._detect_here()
     while int(s.starved.numpy()[0]):
         assert s.grow_pairs()
-        s._detect()
+        s._detect_here()
     s._stack(colliders)
     clear = (np.linalg.norm(s.guess.numpy().astype(np.float64), axis=1) - radius).reshape(len(gaps), -1)
     assert np.abs(clear - np.asarray(wanted)[:, None]).max() < 1.0e-5, (
