@@ -69,8 +69,10 @@ Keyboard Controls
                       while running, a slow motion)
     R               Reset the cloth to its initial state
     W               Toggle wireframe rendering
+    L               The next light: top -> sun -> none -> top (see CLOTH_SHADOWS below)
     Ctrl+A          Select all anchors
     Delete / Bksp   Remove selected anchors
+    N               Lock the cloth where it is at its four corners (anchors, as Ctrl + release makes them)
     Ctrl+C          Quit
 
 Mouse Controls
@@ -146,6 +148,15 @@ The solver reads these environment variables:
                       more: in knots of 3.5 turns a median of 178 edges against 125 (44 and 45 growths), and wound two
                       turns it tore one edge in 1 run of 6 (none in 6). A finger that draws the band sideways leads it
                       by 11 to 14 cm (1 to 2 cm without the band; 1 run each)
+                      The band is drawn as a dark webbing strap with a light stripe near either edge and metal
+                      eyelets, one at each corner and the others about every half metre between, on both sides of
+                      the cloth and in the wireframe. The eyelets are drawn only: the cloth has no hole there
+    CLOTH_SHADOWS     the light at the start (default: top); the key L goes on to the next: top, sun, none, top.
+                      top and sun: the light stands in the room, straight above or 41 degrees above the ground, and
+                      the cloth and the sphere throw their shadows on the ground, on the cloth and on the sphere
+                      (cloth_look.py). 0 (none): the light follows the camera, and the cloth and the sphere throw a
+                      shadow on the ground alone, straight down; what the light does not reach is darker with top
+                      and sun than with 0
     NEDO_PULL         stiffness per area of a pointer's pull on its patch [N/m^3] (default: 6.0e4)
     NEDO_PULL_REACH   farthest a pointer leads the cloth it pulls [m] (default: 0.22)
     NEDO_PULL_HELD    3 (the default with NEDO_TEAR=1): a pull that the cloth holds the other way (another pointer
@@ -311,7 +322,8 @@ from nedo_warp.driver import ClothDriver
 from nedo_warp.model import Material
 
 # The drawing, the same as examples/cloth_xpbd_dat.py's: cloth_look.py, next to this file.
-from cloth_look import draw_background, draw_cloth, draw_ground, draw_sphere, init_gl
+import cloth_look
+from cloth_look import draw_background, draw_cloth, draw_ground, draw_sphere, init_gl, next_light
 
 
 # Settings
@@ -732,6 +744,8 @@ class Cloth(Input):
         self.pos_gl_buffer = GLuint()
         self.normals_gl_buffer = GLuint()
         self.triIds_gl_buffer = GLuint()
+        self.rest_gl_buffer = GLuint()  # with a band in the border: each vertex's place in the rest sheet
+        self.border = None  # with a band in the border: half the rest sheet's side and the band's width (_hem)
         self._pos_gl = None  # CUDA's view of the GL buffers, made by init() (none without OpenGL)
         self._normals_gl = None
         self._gl_rows = 0  # the vertex rows of the GL buffers' storage
@@ -757,6 +771,7 @@ class Cloth(Input):
         band = np.min(half - np.abs(middle), axis=1, where=[True, False, True], initial=math.inf) < width
         if band.all():
             raise ValueError(f"NEDO_HEM_WIDTH={nedoHemWidth}: a number below half the sheet's side")
+        self.border = float(half[0]), width  # for the drawing: the same triangles
         return dict(stiffness_factor=np.where(band, nedoHemTimes, 1.0),
                     weight_factor=np.where(band, nedoHemWeight, 1.0))
 
@@ -813,6 +828,8 @@ class Cloth(Input):
         glGenBuffers(1, ctypes.pointer(self.pos_gl_buffer))
         glGenBuffers(1, ctypes.pointer(self.normals_gl_buffer))
         glGenBuffers(1, ctypes.pointer(self.triIds_gl_buffer))
+        if nedoHem == "1":
+            glGenBuffers(1, ctypes.pointer(self.rest_gl_buffer))
         self._fill_gl_buffers()
 
         if self.driver is None:  # not made by prepare()
@@ -822,7 +839,8 @@ class Cloth(Input):
         """The GL buffers' storage, for the mesh as it is (at the start, and when a tear or a reset changes it). The
         vertex buffers have a row for each of the solver's rows, its spare ones too (NEDO_TEAR_ROOM): while cuts are
         written into the solver where it is, they keep their storage and CUDA its view of them, and only the
-        triangles are written again."""
+        triangles are written again (and, with a band in the border, each vertex's place in the rest sheet: a cut
+        doubles vertices)."""
         rows = max(len(self.driver.positions) if self.driver is not None else 0, self.numParticles)
         if self._pos_gl is None or self._gl_rows != rows:
             self._pos_gl = self._normals_gl = None  # CUDA lets go of the buffers before their storage changes
@@ -844,6 +862,13 @@ class Cloth(Input):
                                                      fallback_to_copy=False)
             self._gl_rows = rows
 
+        if nedoHem == "1":
+            place = np.zeros((rows, 2), dtype=np.float32)
+            place[:self.numParticles] = self.restPos.numpy()[:, [0, 2]]
+            glBindBuffer(GL_ARRAY_BUFFER, self.rest_gl_buffer)
+            glBufferData(GL_ARRAY_BUFFER, place.nbytes, place, GL_STATIC_DRAW)
+            glBindBuffer(GL_ARRAY_BUFFER, 0)
+
         # The index buffer changes only with the mesh: plain static GL upload, no interop.
         tri_ids = self.hostTriIds
         glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, self.triIds_gl_buffer)
@@ -859,6 +884,7 @@ class Cloth(Input):
         self.driver.load_kernels(Cloth.add_normals.module,
                                  *([tear.stretch_across.module, pieces.Pieces.module] if self.tearing else []),
                                  *([Cloth.weigh_cloth.module] if nedoSphereMass > 0.0 else []))
+        cloth_look.load_kernels()
 
     def init_headless(self):
         """The GL-free counterpart of init(), with the same simulation: to test and benchmark it without a
@@ -872,8 +898,7 @@ class Cloth(Input):
             self.simulate(steps=1 if State.TIME_STEP in state else None)
         self.update_mesh()
         if self._pos_gl is not None:
-            # The ground, drawn before the cloth, draws the cloth's shadow from these buffers.
-            self._upload_gl()
+            self._upload_gl()  # for the wireframe; filled, the cloth is drawn from the solver's own arrays
 
     def render(self, **kwargs):
         host_pos = self.hostPos.numpy()
@@ -902,11 +927,12 @@ class Cloth(Input):
         # ... that no pointer is dragging already: two pointers on one anchor would share its one target,
         # and the first to lift would lock it again under the other. ray_to_sphere meets the whole line, also
         # behind the ray's start: an anchor counts only if it is in front of it, where it is drawn (the middle
-        # of the two distances is the anchor's own).
+        # of the two distances is the anchor's own), and in sight.
         for anchor in filter(lambda a: a.flags & AnchorFlag.LOCKED and not a.flags & AnchorFlag.ACTIVE,
                              self.anchors):
             dist = ray_to_sphere(origin, direction, wp.vec3f(host_pos[anchor.id]), 0.08)
-            if dist and dist[0] + dist[1] > 0.0 and (not min_anchor_dist or dist[0] < min_anchor_dist):
+            if (dist and dist[0] + dist[1] > 0.0 and (not min_anchor_dist or dist[0] < min_anchor_dist)
+                    and self._in_sight(origin, host_pos[anchor.id])):
                 min_anchor_dist = dist[0]
                 near_anchor = anchor
 
@@ -945,7 +971,7 @@ class Cloth(Input):
                     particle_id = cand
                     grab_depth = min_tri_dist
                     break
-        if particle_id < 0:
+        if particle_id < 0 and near_anchor is None:
             o = np.array([origin[0], origin[1], origin[2]])
             dn = np.array([direction[0], direction[1], direction[2]])
             rel = host_pos - o
@@ -970,8 +996,9 @@ class Cloth(Input):
                 and (particle_id < 0 or dist[0] < grab_depth):
             return None
 
-        # Check if the hit locked anchor is closer than the hit fabric
-        if near_anchor and (particle_id < 0 or min_anchor_dist <= grab_depth):
+        # A locked anchor in sight within a finger's radius of the ray is the one pressed, also where the ray meets
+        # cloth before its ball: seen at a slant, the cloth that lies in front of it.
+        if near_anchor:
             near_anchor.flags |= AnchorFlag.ACTIVE
             near_anchor.screen = wp.vec2(screen_x, screen_y)
             near_anchor.pulling = False  # held where it is until the pointer moves (update_anchors)
@@ -990,6 +1017,22 @@ class Cloth(Input):
 
         self.anchors.append(anchor)
         return anchor.drag()
+
+    def _in_sight(self, origin, point) -> bool:
+        """Neither cloth nor the sphere on the way from ``origin`` to the anchor at ``point``, up to the ball that it
+        is drawn as (0.02 m): the cloth it is on does not hide it, nor does a layer that lies on it."""
+        way = wp.vec3(float(point[0]), float(point[1]), float(point[2])) - origin
+        reach = wp.length(way) - 0.02
+        direction = wp.normalize(way)
+        self._pickDist.fill_(1.0e6)
+        wp.launch(kernel=Cloth.cast_ray,
+                  dim=self.numTris,
+                  inputs=[origin, direction, self.pos, self.triIds],
+                  outputs=[self._pickDist])
+        if float(self._pickDist.numpy()[0]) < reach:
+            return False
+        dist = ray_to_sphere(origin, direction, sphere.center, sphere.radius)
+        return not (dist and 0.0 < dist[0] < reach)
 
     def _fingertip_patch(self, particle_id, host_pos, claimed):
         """Membership of a fingertip grab centered on particle_id: every particle
@@ -1016,6 +1059,28 @@ class Cloth(Input):
             off = host_pos[mid] - center
             group.append((mid, wp.vec3f(off[0], off[1], off[2])))
         return group
+
+    def lock_corners(self):
+        """Lock the cloth where it is at its four corners (key N): at each, the vertex one cell inside both borders
+        with its fingertip patch, as an anchor that a pointer has grabbed there and locked: it is moved, selected
+        and removed as one. A corner whose vertex a pointer or a lock has already is left as it is."""
+        host_pos = self.hostPos.numpy()
+        claimed = {a.id for a in self.anchors}
+        for a in self.anchors:
+            claimed.update(mid for mid, _ in a.group)
+        last = int(self.root.max())  # the whole cloth's last vertex
+        for row in (1, last // self.numCols - 1):
+            for col in (1, last % self.numCols - 1):
+                # of a torn corner's copies of that vertex, the first
+                vertex = int(np.argmax(self.root == row * self.numCols + col))
+                if vertex in claimed:
+                    continue
+                anchor = Particle(id=vertex, screen=wp.vec2(0.0, 0.0), depth=0.0)  # a pointer that moves it sets both
+                anchor.flags = AnchorFlag.LOCKED
+                anchor.group = self._fingertip_patch(vertex, host_pos, claimed)
+                claimed.add(vertex)
+                claimed.update(mid for mid, _ in anchor.group)
+                self.anchors.append(anchor)
 
     def update_anchors(self):
         """The pulls of the pointers for this frame (activeGrabs) and the vertices the locked anchors hold
@@ -1922,7 +1987,7 @@ class Ground(Input):
         super().__init__("ground")
 
     def render(self, frame, time):
-        draw_ground(cloth, sphere)
+        draw_ground(cloth, sphere, State.WIREFRAME in state)
 
 
 class Sphere(Input):
@@ -2288,6 +2353,8 @@ class Keyboard(shaderbang.input.Keyboard):
             state ^= State.TIME_STEP
         if self.pressed(EV_KEY.KEY_W):
             state ^= State.WIREFRAME
+        if self.pressed(EV_KEY.KEY_L):
+            next_light()
         if self.down(any, EV_KEY.KEY_RIGHT, EV_KEY.KEY_SPACE):
             state |= State.STEP
         if self.down(any, EV_KEY.KEY_LEFTCTRL, EV_KEY.KEY_RIGHTCTRL) and self.pressed(EV_KEY.KEY_A):
@@ -2296,6 +2363,9 @@ class Keyboard(shaderbang.input.Keyboard):
         if self.pressed(any, EV_KEY.KEY_DELETE, EV_KEY.KEY_BACKSPACE):
             for anchor in filter(lambda a: AnchorFlag.SELECTED in a.flags, cloth.anchors):
                 anchor.flags &= ~(AnchorFlag.LOCKED | AnchorFlag.SELECTED)
+        if self.pressed(EV_KEY.KEY_N):
+            wp.synchronize_stream()  # hostPos: where the corners are
+            cloth.lock_corners()
 
     def post_render(self, **kwargs):
         global state

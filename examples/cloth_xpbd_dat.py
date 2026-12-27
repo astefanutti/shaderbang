@@ -127,8 +127,9 @@ What differs from examples/cloth.py
   frame through the contact step: it lags where cloth is in its way.
 - The scene is drawn as examples/cloth_nedo.py draws it, by the same
   code (cloth_look.py, next to this file), so that only the cloth
-  differs: filled from the start (W shows the wireframe), its two sides
-  in two colours lit per pixel, the sphere grey with its lines painted
+  differs: filled from the start (W shows the wireframe) and rounded,
+  as a finer mesh than the simulation's, its two sides in two colours
+  lit per pixel, the sphere grey with its lines painted
   on it, a checkered ground with the shadows of the cloth and the
   sphere, a sky. examples/cloth.py starts as a wireframe, lit per
   vertex, and its F key shows the cloth's two sides in two colours.
@@ -145,6 +146,8 @@ Keyboard Controls
     C               Toggle the particle contacts (the cushion between
                     layers; the cloth never crosses itself either way)
     W               Toggle wireframe rendering
+    L               The next light: top -> sun -> none -> top (see
+                    CLOTH_SHADOWS in --help)
     Ctrl+A          Select all anchors
     Delete / Bksp   Remove selected anchors
 
@@ -216,10 +219,17 @@ from nedo_warp.model import ClothModel
 from nedo_warp import broadphase as bp
 
 # The drawing, the same as examples/cloth_nedo.py's: cloth_look.py, next to this file.
-from cloth_look import draw_background, draw_cloth, draw_ground, draw_sphere, init_gl
+import cloth_look
+from cloth_look import draw_background, draw_cloth, draw_ground, draw_sphere, init_gl, next_light
 
 
-parser = argparse.ArgumentParser(description="Run cloth simulation")
+parser = argparse.ArgumentParser(description="Run cloth simulation",
+                                 epilog="CLOTH_SHADOWS in the environment is the light at the start (default: "
+                                        "top); the key L goes on to the next: top, sun, none, top. With top and sun "
+                                        "the light stands in the room, straight above or 41 degrees above the "
+                                        "ground, and the cloth and the sphere throw their shadows on the ground, on "
+                                        "the cloth and on the sphere; with 0 (none) it follows the camera, and they "
+                                        "throw a shadow on the ground alone, straight down.")
 parser.add_argument("-D", "--device", metavar="DEVICE", type=Path,
                     help="the DRM device")
 parser.add_argument("-C", "--connector", metavar="CONNECTOR", type=int,
@@ -2311,6 +2321,7 @@ class Cloth(Input):
         self.triIds = buffer.map(dtype=wp.int32, shape=(self.numTris, 3))
 
         self._attach()
+        cloth_look.load_kernels()
 
     @staticmethod
     def incidence(cells, count, slots):
@@ -2411,8 +2422,8 @@ class Cloth(Input):
                           solve_constraints=State.CONTACT_STEP not in state)
 
         self.update_mesh()
-        # Make sure all the CUDA operations have completed before calling OpenGL: the ground, drawn before the
-        # cloth, draws the cloth's shadow from its GL buffers.
+        # Make sure all the CUDA operations have completed before calling OpenGL, which draws the wireframe from the
+        # cloth's GL buffers
         wp.synchronize_stream()
 
     def render(self, **kwargs):
@@ -2446,7 +2457,7 @@ class Ground(Input):
         super().__init__("ground")
 
     def render(self, frame, time):
-        draw_ground(cloth, sphere)
+        draw_ground(cloth, sphere, State.WIREFRAME in state)
 
 
 class Sphere(Input):
@@ -2771,6 +2782,8 @@ class Keyboard(shaderbang.input.Keyboard):
             state |= step
         if self.pressed(EV_KEY.KEY_W):
             state ^= State.WIREFRAME
+        if self.pressed(EV_KEY.KEY_L):
+            next_light()
         if self.down(any, EV_KEY.KEY_RIGHT, EV_KEY.KEY_SPACE):
             state |= State.STEP
         if self.down(any, EV_KEY.KEY_LEFTCTRL, EV_KEY.KEY_RIGHTCTRL) and self.pressed(EV_KEY.KEY_A):
