@@ -294,8 +294,8 @@ TOWARD = (0.05, 0.0, 0.0)  # a move into them
 def _sheets_stand_in(tearing=False):
     """A stand-in for the cloth (tools/test_cloth_sphere.py's, its solver doing nothing but take the positions of a
     new mesh) that is two sheets on the ground, as in `test_cloth_under`: 5 by 5 vertices 3 cm apart 2 mm up, and as
-    many 6 mm up over most of it; with the cloth's own `_cloth_under`, `_face_height`, `_tear` and `_remesh` (and with
-    ``tearing``, a `Tearing` of the sheets, so that `Cloth._remesh` and `Cloth.reset` can run on it)."""
+    many 6 mm up over most of it; with the cloth's own `_cloth_under`, `_face_height`, `_tear`, `_tear_due` and `_remesh` (and
+    with ``tearing``, a `Tearing` of the sheets, so that `Cloth._remesh` and `Cloth.reset` can run on it)."""
     n, step = 5, 0.03
     points, tris = [], []
     for k, (corner, height) in enumerate((((0.0, 0.0), 0.002), ((0.015, 0.015), 0.006))):
@@ -320,6 +320,7 @@ def _sheets_stand_in(tearing=False):
     cloth._cloth_under = lambda: C.Cloth._cloth_under(cloth)
     cloth._face_height = lambda: C.Cloth._face_height(cloth)
     cloth._tear = lambda: C.Cloth._tear(cloth)
+    cloth._untested, cloth._tear_due = 0, lambda count: C.Cloth._tear_due(cloth, count)
     cloth._remesh = lambda faces, origin, positions: C.Cloth._remesh(cloth, faces, origin, positions)
     if tearing:
         cloth.tearing = C.tear.Tearing(points, tris, C.tearStretch)
