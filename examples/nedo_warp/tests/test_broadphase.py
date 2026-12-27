@@ -3,7 +3,7 @@
 
 Run from the ``examples`` directory:
 ``WARP_CACHE_PATH=... python nedo_warp/tests/test_broadphase.py`` (or with pytest).
-The last test, ``test_timing_demo_size``, is the one heavy run: the 401 x 401 demo sheet.
+``test_timing_demo_size`` is the one heavy run: the 401 x 401 demo sheet.
 """
 
 import os
@@ -16,7 +16,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..",
 
 import warp as wp  # noqa: E402
 
-from nedo_warp.broadphase import CELL_SCALE, Broadphase  # noqa: E402
+from nedo_warp.broadphase import BLOCK_DIM, CELL_SCALE, Broadphase  # noqa: E402
 from nedo_warp.model import ClothModel, grid_mesh, merge_meshes  # noqa: E402
 from nedo_warp.nearby import Nearby  # noqa: E402
 
@@ -1076,7 +1076,7 @@ def test_oversized_levels():
 def test_left_out_edges_on_the_levels():
     """Oversized lists past their capacity with the coarse levels on: the oversized edges the full list leaves out
     were not binned, so their query starts on the first level, where a box of 70 m covers about 1.6e8 cells of
-    12.8 cm. On CUDA (16 lanes a query) that count times the lanes is past int32; counted in floating point, the query
+    12.8 cm. On CUDA (32 lanes a query) that count times the lanes is past int32; counted in floating point, the query
     reads the level's own list instead of walking the cells, and the (incomplete) search ends at once (about 1 ms on
     an RTX 5090). With an int32 count the query walks the cells instead: a regression shows as a hang."""
     rest, faces = grid_mesh(30, 30, SPACING)
@@ -1340,6 +1340,100 @@ def test_timing_demo_size(radii=(0.018, 0.02), verify=True):
                 line += f"  exact (VT {compared[0]}, EE {compared[1]} pairs compared)"
             lines.append(line)
     return lines
+
+
+def test_pairs_of_a_query_lie_together():
+    """The pairs of one query, and of the others of its block of threads, follow each other in the lists, in the order
+    of the queries (a query here has fewer pairs than one thread holds, so none is stored before the end)."""
+    positions, faces = stacked(40, 3, 0.006)
+    counts = []
+    for way in (None, np.full_like(positions, 0.001)):
+        model, broadphase = make(positions, faces, 0.012)
+        x = wp.array(positions, dtype=wp.vec3)
+        broadphase.detect(x, None if way is None else wp.array(way, dtype=wp.vec3))
+        assert not broadphase.incomplete.numpy()[0]
+        block = BLOCK_DIM // broadphase.query_lanes
+        for pairs in broadphase.pairs():
+            first = pairs[:, 0]
+            starts = 1 + np.count_nonzero(np.diff(first))
+            assert starts == len(np.unique(first)), (starts, len(np.unique(first)))
+            blocks = first // block
+            assert 1 + np.count_nonzero(np.diff(blocks)) == len(np.unique(blocks))
+            assert np.all(np.diff(first)[np.diff(blocks) == 0] >= 0)
+            counts.append(len(pairs))
+    return counts
+
+
+def test_sparse_searches():
+    """The exactness tests once more with ``sparse`` objects: the same pairs from the other query kernels (on the CPU
+    device a sparse object has the kernels of any other)."""
+    from nedo_warp import broadphase as module
+
+    names = globals()
+    default = Broadphase
+    made = []
+
+    def sparse(*args, **kwargs):
+        made.append(default(*args, sparse=True, **kwargs))
+        return made[-1]
+
+    tests = (test_flat_grid, test_compressed_grid, test_crumpled_grids, test_folded_sheets, test_stacked_sheets,
+             test_stretched_primitives, test_grid_parameters, test_non_finite_vertex, test_overflow_is_counted,
+             test_graph_capture_replay, test_exact_threshold, test_contract_at_the_radius, test_coordinate_limit,
+             test_collapsed_to_a_point, test_all_primitives_oversized, test_oversized_levels,
+             test_left_out_edges_on_the_levels, test_graph_replay_through_degenerate_states)
+    names["Broadphase"] = sparse
+    try:
+        for test in tests:
+            test()
+    finally:
+        names["Broadphase"] = default
+    cuda = wp.get_device().is_cuda
+    lanes, kernels = (module.SPARSE_LANES, module._QUERY_KERNELS_SPARSE) if cuda else (1, module._QUERY_KERNELS[1])
+    assert made and all(b.sparse and b.query_lanes == lanes and b.query_kernels is kernels for b in made)
+    try:
+        made[0].detect(wp.zeros(made[0].model.vertex_count, dtype=wp.vec3), made[0].face_lo)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("a sparse object searched along ways")
+    return [f"{len(tests)} tests, {len(made)} objects, kernels {[kernel.key for kernel in kernels]}"]
+
+
+def test_sparse_and_default_in_a_graph():
+    """A sparse search and a default one recorded in the same graph, each on its own lists: both lists are those of
+    the searches launched one by one, and hold the same pairs. The kernels of a CUDA device are set by hand, so that
+    the CPU device runs them too."""
+    from nedo_warp import broadphase as module
+
+    positions, faces = stacked(24, 3, 0.006)
+    model, sparse = make(positions, faces, 0.012, rings=1, sparse=True)
+    _, default = make(positions, faces, 0.012, rings=1)
+    sparse.query_lanes, sparse.query_kernels = module.SPARSE_LANES, module._QUERY_KERNELS_SPARSE
+    default.query_lanes, default.query_kernels = module.QUERY_LANES, module._QUERY_KERNELS[module.QUERY_LANES]
+    x = wp.array(positions, dtype=wp.vec3, device=model.device)
+
+    def lists():
+        return [np.sort(pairs[:, 0].astype(np.int64) << 32 | pairs[:, 1])
+                for search in (sparse, default) for pairs in search.pairs()]
+
+    sparse.detect(x)
+    default.detect(x)
+    expected = lists()
+    assert not sparse.incomplete.numpy()[0] and not default.incomplete.numpy()[0]
+    assert len(expected[0]) > 0 and len(expected[1]) > 0
+    with wp.ScopedCapture(device=model.device) as capture:
+        sparse.detect(x)
+        default.detect(x)
+    far = wp.array(positions * 2.0, dtype=wp.vec3, device=model.device)
+    sparse.detect(far)
+    default.detect(far)
+    assert not np.array_equal(lists()[1], expected[1])
+    wp.capture_launch(capture.graph)
+    for name, got, want in zip(("VT", "EE", "VT default", "EE default"), lists(), expected[2:] * 2):
+        assert np.array_equal(got, want), f"{name}: {len(got)} pairs from the graph, {len(want)} launched"
+    assert np.array_equal(expected[0], expected[2]) and np.array_equal(expected[1], expected[3])
+    return [f"(VT, EE) {[len(pairs) for pairs in expected[2:]]} with either"]
 
 
 if __name__ == "__main__":

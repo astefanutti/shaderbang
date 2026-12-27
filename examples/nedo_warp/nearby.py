@@ -25,15 +25,14 @@ wp.set_module_options({"enable_backward": False})
 
 MOST = 1024
 """Vertices one search here takes; with more, `much` is set and the caller searches the whole cloth. Set for speed
-alone, the pairs that can meet are listed with any: on states of a tearing knot of 200 x 200 cells, a search for the
-1024 vertices nearest one of those that asked took 0.2 to 0.4 ms of the GPU, one of the whole cloth 1.0 to 1.3 (medians
-of 5, four states)."""
+alone, the pairs that can meet are listed with any: in a tearing knot of 200 x 200 cells a search for the 1024 vertices
+nearest one of those that asked is shorter than one of the whole cloth."""
 
 COUPLES = 512
 """Couples of a primitive that moved and one near a marked cell that a search here goes through, per vertex, edge and
-face of the cloth; with more, `much` is set. Vertices that ask all over the cloth mark all of it: 192 of them spread at
-random made 115 and 129 million couples (0.7 ms), 1024 made a billion (9 ms and more), on the states above. At 200 x
-200 cells this stops at 124 million. For speed alone, as `MOST`."""
+face of the cloth; with more, `much` is set. Vertices that ask all over the cloth mark all of it, and the couples then
+grow with their number: a whole search is soon the shorter one. At 200 x 200 cells this stops at 124 million. For speed
+alone, as `MOST`."""
 
 _SHARE = 8
 """Edges or faces the lists here hold per vertex: about six edges and six faces meet at one of a triangle mesh."""

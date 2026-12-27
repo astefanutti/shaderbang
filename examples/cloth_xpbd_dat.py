@@ -2298,7 +2298,9 @@ class Cloth(Input):
         # the same either way.
         rest = self.model.rest
         diagonal = float(np.linalg.norm(rest[self.model.edges[:, 1]] - rest[self.model.edges[:, 0]], axis=1).max())
-        self.searchGrid = dict(cell_size=1.5 * max(diagonal, 2.0 * self.queryRadius))
+        # `sparse`: while the sheet falls a frame searches the whole cloth about 30 times (nearly 40 at 300 cells) and
+        # finds next to nothing.
+        self.searchGrid = dict(cell_size=1.5 * max(diagonal, 2.0 * self.queryRadius), sparse=True)
         self.broadphase = Broadphase(self.model, self.queryRadius, rings=1, **self.searchGrid)
         self.closeVT = dat.close_list(self.broadphase.vt_capacity)
         self.closeEE = dat.close_list(self.broadphase.ee_capacity)
