@@ -21,9 +21,11 @@
 # which that search certifies less than twice the separation tolerance is searched again in float64
 # (vt_separator_exact, ee_separator_exact, new) by a second kernel (truncate_vt_close, truncate_ee_close,
 # new), which clips its vertices against the float64 plane (plane_truncation_t_exact, new); a pair with a
-# non-finite position imposes nothing. The float32 results agree with the release's to rounding, not bit
-# for bit: where the compiler contracts a product and a sum into one operation depends on the layout of
-# the kernel.
+# non-finite position imposes nothing; the slide moves a vertex off the division planes that its step
+# comes too close to, keeping the part of the step along them, before the fractions apply (slide_begin to
+# slide_again, launch_slide, new; used when SolverConfig.dat_slide is set). The float32 results agree with
+# the release's to rounding, not bit for bit: where the compiler contracts a product and a sum into one
+# operation depends on the layout of the kernel.
 
 """Divide and Truncate for the NeDO solver.
 
@@ -863,6 +865,550 @@ def empty_close_list(close: wp.array[wp.int32]):
     close[0] = 0
 
 
+# --------------------------------------------------------------------------------------------------------------
+# Slide: the part of a step that comes too close to a division plane is taken off, the part along it is kept (new)
+# --------------------------------------------------------------------------------------------------------------
+
+SLIDE_GATHER = wp.constant(0)
+"""`slide_gather` and `slide_close`: the first pass of `launch_slide`."""
+SLIDE_AGAIN = wp.constant(1)
+"""`slide_again` adds to the pushes (see `launch_slide`)."""
+SLIDE_CUT = wp.constant(2)
+"""`slide_again` lowers the fractions, as `truncate_vt` and `truncate_ee` do."""
+
+SLIDE_MARGIN = wp.constant(1.0e-5)
+"""Share of the length of its step by which a slid vertex is moved off its plane beyond what the plane needs."""
+SLIDE_ROUNDING = wp.constant(1.0e-6)
+"""... and share of its distance to the point that places the plane: eight times the rounding of float32, which
+a kernel that computes the same distance in another order (another contraction into fused multiply-adds) may
+round otherwise. With both, the cut that follows (``SLIDE_CUT``) leaves a slid step whole."""
+
+
+@wp.func
+def slide_need(s0: float, along: float, length: float, reach: float, gamma: float):
+    """How far a vertex must be moved along the normal of its plane for its step to be kept whole.
+
+    ``s0``: its distance to the ``min_dist`` band of the plane (negative inside it), ``along``: its step along
+    the normal, ``length``: the length of its step, ``reach``: its distance to the point that places the plane.
+    The step may take the vertex ``gamma`` of its way to the band, and must take one already inside it ``gamma``
+    of its way out: one rule on both sides, which `plane_truncation_t` passes whole (``s0 + along >= 0`` outside
+    the band, ``along >= 0`` inside it), with ``SLIDE_MARGIN`` of the step and ``SLIDE_ROUNDING`` of the reach to
+    spare. Positive when the step must change. Keeping vertices out of the band keeps the float32 rounding of
+    where they end from bringing them nearer to their plane, step after step."""
+    return -gamma * s0 + SLIDE_MARGIN * length + SLIDE_ROUNDING * reach - along
+
+
+@wp.func
+def slide_vertex(vertex: int, pos: wp.vec3, delta: wp.vec3, normal: wp.vec3, plane: wp.vec3, gamma: float,
+                 eps: float, push: wp.array[wp.vec3d], worst: wp.array[float]):
+    """Add what the plane needs of ``vertex`` to its push (the normal weighted by the need) and to its worst need;
+    returns the need."""
+    offset = pos - plane
+    need = slide_need(wp.dot(normal, offset) - eps, wp.dot(normal, delta), wp.length(delta), wp.length(offset),
+                      gamma)
+    if need > 0.0:
+        wp.atomic_add(push, vertex, wp.float64(need) * _double(normal))
+        wp.atomic_max(worst, vertex, need)
+    return need
+
+
+@wp.func
+def slide_vertex_exact(vertex: int, pos: wp.vec3, delta: wp.vec3, normal: wp.vec3d, plane: wp.vec3d, gamma: float,
+                       eps: float, push: wp.array[wp.vec3d], worst: wp.array[float]):
+    """`slide_vertex` against a plane held in float64 (whose distances float64 rounds far below the margin)."""
+    s0 = wp.dot(normal, _double(pos) - plane) - wp.float64(eps)
+    need = (-wp.float64(gamma) * s0 + wp.float64(SLIDE_MARGIN * wp.length(delta))
+            - wp.dot(normal, _double(delta)))
+    if need > wp.float64(0.0):
+        rounded = wp.float32(need) * (1.0 + 1.2e-7)  # never less than the need
+        wp.atomic_add(push, vertex, need * normal)
+        wp.atomic_max(worst, vertex, rounded)
+
+
+@wp.func
+def _untouched(changed: wp.array[wp.int32], a: int, b: int, c: int, d: int):
+    return changed[a] == 0 and changed[b] == 0 and changed[c] == 0 and changed[d] == 0
+
+
+@wp.func
+def _within_reach(need: float, asked: wp.vec3):
+    """Whether a step that slid, as far as `slide_move` lets it from the step ``asked``, could come too close to a
+    plane that this one needs ``need`` of (negative: the room it leaves)."""
+    return need > -(1.0 + 4.0 * SLIDE_MARGIN) * wp.length(asked)
+
+
+@wp.func
+def _add_to(entries: wp.array[wp.int32], pair: int):
+    """Append ``pair`` to a list in the format of `close_list`; returns its entry (-1: no room)."""
+    slot = 1 + wp.atomic_add(entries, 0, 1)
+    if slot < entries.shape[0]:  # always, for a list as long as the pair list
+        entries[slot] = pair
+        return slot - 1
+    return -1
+
+
+@wp.func
+def _keep_near(pair: int, near: wp.array[wp.int32], near_normal: wp.array[wp.vec3], near_point: wp.array[wp.vec3],
+               normal: wp.vec3, plane: wp.vec3):
+    """List ``pair`` in ``near`` with its plane (a zero normal: none was placed)."""
+    entry = _add_to(near, pair)
+    if entry >= 0:
+        near_normal[entry] = normal
+        near_point[entry] = plane
+
+
+@wp.func
+def _freeze(fractions: wp.array[float], a: int, b: int, c: int, d: int):
+    wp.atomic_min(fractions, a, 0.0)
+    wp.atomic_min(fractions, b, 0.0)
+    wp.atomic_min(fractions, c, 0.0)
+    wp.atomic_min(fractions, d, 0.0)
+
+
+@wp.func
+def _slide_vt_pair(pair: int, origin: wp.array[wp.vec3], proposal: wp.array[wp.vec3], faces: wp.array2d[wp.int32],
+                   vt_vertex: wp.array[wp.int32], vt_face: wp.array[wp.int32], gamma: float,
+                   near: wp.array[wp.int32], near_normal: wp.array[wp.vec3], near_point: wp.array[wp.vec3],
+                   close: wp.array[wp.int32], push: wp.array[wp.vec3d], worst: wp.array[float]):
+    """The first pass of the slide over VT pair ``pair``: its division plane, placed with the steps asked for
+    (``proposal``, which ``displacement`` still holds), and the needs of its vertices."""
+    v = vt_vertex[pair]
+    f = vt_face[pair]
+    if v < 0 or v >= origin.shape[0] or f < 0 or f >= faces.shape[0]:
+        return
+    t0 = faces[f, 0]
+    t1 = faces[f, 1]
+    t2 = faces[f, 2]
+    qv = proposal[v]
+    q0 = proposal[t0]
+    q1 = proposal[t1]
+    q2 = proposal[t2]
+    if (wp.length_sq(qv) == 0.0 and wp.length_sq(q0) == 0.0
+            and wp.length_sq(q1) == 0.0 and wp.length_sq(q2) == 0.0):
+        return  # a step that slid is no longer than twice the step asked for (`slide_move`)
+    pv = origin[v]
+    p0 = origin[t0]
+    p1 = origin[t1]
+    p2 = origin[t2]
+    lo = wp.min(p0, wp.min(p1, p2))
+    hi = wp.max(p0, wp.max(p1, p2))
+    motion = wp.sqrt(wp.max(wp.length_sq(q0), wp.max(wp.length_sq(q1), wp.length_sq(q2))))
+    vlo, vhi = expand_box(pv, pv, 2.0 * wp.length(qv))  # boxes that hold the steps as they may slide
+    flo, fhi = expand_box(lo, hi, 2.0 * motion)
+    if boxes_separated(vlo, vhi, flo, fhi):
+        return
+    vlo, vhi = expand_box(pv, pv, wp.length(qv))
+    flo, fhi = expand_box(lo, hi, motion)
+    if boxes_separated(vlo, vhi, flo, fhi):  # out of reach of the steps as asked, maybe not of steps that slid
+        _keep_near(pair, near, near_normal, near_point, wp.vec3(0.0), wp.vec3(0.0))
+        return
+    kind, normal, plane, eps = vt_division_plane(pv, qv, p0, q0, p1, q1, p2, q2)
+    if kind == PLANE_SINGLE:
+        nv = slide_vertex(v, pv, qv, normal, plane, gamma, eps, push, worst)
+        n0 = slide_vertex(t0, p0, q0, -normal, plane, gamma, eps, push, worst)
+        n1 = slide_vertex(t1, p1, q1, -normal, plane, gamma, eps, push, worst)
+        n2 = slide_vertex(t2, p2, q2, -normal, plane, gamma, eps, push, worst)
+        if _within_reach(nv, qv) or _within_reach(n0, q0) or _within_reach(n1, q1) or _within_reach(n2, q2):
+            _keep_near(pair, near, near_normal, near_point, normal, plane)
+    elif kind == PLANE_CLOSE:  # `slide_close` places its plane in float64
+        _add_to(close, pair)
+
+
+@wp.func
+def _slide_vt_near(entry: int, mode: int, origin: wp.array[wp.vec3], proposal: wp.array[wp.vec3],
+                   displacement: wp.array[wp.vec3], faces: wp.array2d[wp.int32], vt_vertex: wp.array[wp.int32],
+                   vt_face: wp.array[wp.int32], gamma: float, changed: wp.array[wp.int32],
+                   near: wp.array[wp.int32], near_normal: wp.array[wp.vec3], near_point: wp.array[wp.vec3],
+                   push: wp.array[wp.vec3d], worst: wp.array[float], fractions: wp.array[float]):
+    """A later pass over entry ``entry`` of ``near`` (VT), against the plane the first pass kept for it: the
+    same plane in every pass, whatever the compiler makes of the search in each kernel."""
+    pair = near[1 + entry]
+    v = vt_vertex[pair]
+    f = vt_face[pair]
+    t0 = faces[f, 0]
+    t1 = faces[f, 1]
+    t2 = faces[f, 2]
+    if _untouched(changed, v, t0, t1, t2):
+        return
+    pv = origin[v]
+    p0 = origin[t0]
+    p1 = origin[t1]
+    p2 = origin[t2]
+    dv = displacement[v]
+    dt0 = displacement[t0]
+    dt1 = displacement[t1]
+    dt2 = displacement[t2]
+    normal = near_normal[entry]
+    plane = near_point[entry]
+    eps = separation_eps(coordinate_scale4(pv, p0, p1, p2))
+    if normal[0] == 0.0 and normal[1] == 0.0 and normal[2] == 0.0:
+        # No plane yet: the steps as asked could not reach. With the steps as they are now?
+        vlo, vhi = expand_box(pv, pv, wp.length(dv))
+        flo, fhi = expand_box(wp.min(p0, wp.min(p1, p2)), wp.max(p0, wp.max(p1, p2)),
+                              wp.sqrt(wp.max(wp.length_sq(dt0), wp.max(wp.length_sq(dt1), wp.length_sq(dt2)))))
+        if boxes_separated(vlo, vhi, flo, fhi):
+            return
+        kind, n, pl, e = vt_division_plane(pv, proposal[v], p0, proposal[t0], p1, proposal[t1], p2, proposal[t2])
+        if kind == PLANE_CLOSE and mode == SLIDE_CUT:
+            # float32 cannot place a plane, and every step is shorter than the gap (which is less than
+            # ``2 eps``): these steps are not made.
+            _freeze(fractions, v, t0, t1, t2)
+        if kind != PLANE_SINGLE:
+            return
+        normal = n
+        plane = pl
+    if mode == SLIDE_CUT:
+        clip_vertex(v, pv, dv, normal, plane, gamma, eps, fractions)
+        clip_vertex(t0, p0, dt0, -normal, plane, gamma, eps, fractions)
+        clip_vertex(t1, p1, dt1, -normal, plane, gamma, eps, fractions)
+        clip_vertex(t2, p2, dt2, -normal, plane, gamma, eps, fractions)
+    else:
+        slide_vertex(v, pv, dv, normal, plane, gamma, eps, push, worst)
+        slide_vertex(t0, p0, dt0, -normal, plane, gamma, eps, push, worst)
+        slide_vertex(t1, p1, dt1, -normal, plane, gamma, eps, push, worst)
+        slide_vertex(t2, p2, dt2, -normal, plane, gamma, eps, push, worst)
+
+
+@wp.func
+def _slide_vt_close_pair(entry: int, mode: int, origin: wp.array[wp.vec3], displacement: wp.array[wp.vec3],
+                         faces: wp.array2d[wp.int32], vt_vertex: wp.array[wp.int32], vt_face: wp.array[wp.int32],
+                         gamma: float, changed: wp.array[wp.int32], close: wp.array[wp.int32],
+                         plane_normal: wp.array[wp.vec3d], plane_point: wp.array[wp.vec3d], push: wp.array[wp.vec3d],
+                         worst: wp.array[float], fractions: wp.array[float]):
+    """A VT pair left to float64 (entry ``entry`` of ``close``), against the plane kept for it."""
+    pair = close[1 + entry]
+    n64 = plane_normal[entry]
+    if n64[0] == wp.float64(0.0) and n64[1] == wp.float64(0.0) and n64[2] == wp.float64(0.0):
+        return  # the pair touches: it imposes nothing
+    v = vt_vertex[pair]
+    f = vt_face[pair]
+    t0 = faces[f, 0]
+    t1 = faces[f, 1]
+    t2 = faces[f, 2]
+    if mode != SLIDE_GATHER and _untouched(changed, v, t0, t1, t2):
+        return
+    plane64 = plane_point[entry]
+    pv = origin[v]
+    p0 = origin[t0]
+    p1 = origin[t1]
+    p2 = origin[t2]
+    eps = separation_eps(coordinate_scale4(pv, p0, p1, p2))
+    dv = displacement[v]
+    dt0 = displacement[t0]
+    dt1 = displacement[t1]
+    dt2 = displacement[t2]
+    if mode == SLIDE_CUT:
+        clip_vertex_exact(v, pv, dv, n64, plane64, gamma, eps, fractions)
+        clip_vertex_exact(t0, p0, dt0, -n64, plane64, gamma, eps, fractions)
+        clip_vertex_exact(t1, p1, dt1, -n64, plane64, gamma, eps, fractions)
+        clip_vertex_exact(t2, p2, dt2, -n64, plane64, gamma, eps, fractions)
+    else:
+        slide_vertex_exact(v, pv, dv, n64, plane64, gamma, eps, push, worst)
+        slide_vertex_exact(t0, p0, dt0, -n64, plane64, gamma, eps, push, worst)
+        slide_vertex_exact(t1, p1, dt1, -n64, plane64, gamma, eps, push, worst)
+        slide_vertex_exact(t2, p2, dt2, -n64, plane64, gamma, eps, push, worst)
+
+
+@wp.func
+def _slide_ee_pair(pair: int, origin: wp.array[wp.vec3], proposal: wp.array[wp.vec3], edges: wp.array2d[wp.int32],
+                   ee_first: wp.array[wp.int32], ee_second: wp.array[wp.int32], gamma: float,
+                   near: wp.array[wp.int32], near_normal: wp.array[wp.vec3], near_point: wp.array[wp.vec3],
+                   close: wp.array[wp.int32], push: wp.array[wp.vec3d], worst: wp.array[float]):
+    """`_slide_vt_pair` for EE pair ``pair``."""
+    ea = ee_first[pair]
+    eb = ee_second[pair]
+    if ea < 0 or ea >= edges.shape[0] or eb < 0 or eb >= edges.shape[0]:
+        return
+    a0 = edges[ea, 0]
+    a1 = edges[ea, 1]
+    b0 = edges[eb, 0]
+    b1 = edges[eb, 1]
+    qa0 = proposal[a0]
+    qa1 = proposal[a1]
+    qb0 = proposal[b0]
+    qb1 = proposal[b1]
+    if (wp.length_sq(qa0) == 0.0 and wp.length_sq(qa1) == 0.0
+            and wp.length_sq(qb0) == 0.0 and wp.length_sq(qb1) == 0.0):
+        return
+    pa0 = origin[a0]
+    pa1 = origin[a1]
+    pb0 = origin[b0]
+    pb1 = origin[b1]
+    a_lo = wp.min(pa0, pa1)
+    a_hi = wp.max(pa0, pa1)
+    b_lo = wp.min(pb0, pb1)
+    b_hi = wp.max(pb0, pb1)
+    a_motion = wp.sqrt(wp.max(wp.length_sq(qa0), wp.length_sq(qa1)))
+    b_motion = wp.sqrt(wp.max(wp.length_sq(qb0), wp.length_sq(qb1)))
+    alo, ahi = expand_box(a_lo, a_hi, 2.0 * a_motion)
+    blo, bhi = expand_box(b_lo, b_hi, 2.0 * b_motion)
+    if boxes_separated(alo, ahi, blo, bhi):
+        return
+    alo, ahi = expand_box(a_lo, a_hi, a_motion)
+    blo, bhi = expand_box(b_lo, b_hi, b_motion)
+    if boxes_separated(alo, ahi, blo, bhi):
+        _keep_near(pair, near, near_normal, near_point, wp.vec3(0.0), wp.vec3(0.0))
+        return
+    kind, normal, plane, eps = ee_division_plane(pa0, qa0, pa1, qa1, pb0, qb0, pb1, qb1)
+    if kind == PLANE_SINGLE:
+        na0 = slide_vertex(a0, pa0, qa0, normal, plane, gamma, eps, push, worst)
+        na1 = slide_vertex(a1, pa1, qa1, normal, plane, gamma, eps, push, worst)
+        nb0 = slide_vertex(b0, pb0, qb0, -normal, plane, gamma, eps, push, worst)
+        nb1 = slide_vertex(b1, pb1, qb1, -normal, plane, gamma, eps, push, worst)
+        if (_within_reach(na0, qa0) or _within_reach(na1, qa1) or _within_reach(nb0, qb0)
+                or _within_reach(nb1, qb1)):
+            _keep_near(pair, near, near_normal, near_point, normal, plane)
+    elif kind == PLANE_CLOSE:
+        _add_to(close, pair)
+
+
+@wp.func
+def _slide_ee_near(entry: int, mode: int, origin: wp.array[wp.vec3], proposal: wp.array[wp.vec3],
+                   displacement: wp.array[wp.vec3], edges: wp.array2d[wp.int32], ee_first: wp.array[wp.int32],
+                   ee_second: wp.array[wp.int32], gamma: float, changed: wp.array[wp.int32],
+                   near: wp.array[wp.int32], near_normal: wp.array[wp.vec3], near_point: wp.array[wp.vec3],
+                   push: wp.array[wp.vec3d], worst: wp.array[float], fractions: wp.array[float]):
+    """`_slide_vt_near` for entry ``entry`` of ``near`` (EE)."""
+    pair = near[1 + entry]
+    a0 = edges[ee_first[pair], 0]
+    a1 = edges[ee_first[pair], 1]
+    b0 = edges[ee_second[pair], 0]
+    b1 = edges[ee_second[pair], 1]
+    if _untouched(changed, a0, a1, b0, b1):
+        return
+    pa0 = origin[a0]
+    pa1 = origin[a1]
+    pb0 = origin[b0]
+    pb1 = origin[b1]
+    da0 = displacement[a0]
+    da1 = displacement[a1]
+    db0 = displacement[b0]
+    db1 = displacement[b1]
+    normal = near_normal[entry]
+    plane = near_point[entry]
+    eps = separation_eps(coordinate_scale4(pa0, pa1, pb0, pb1))
+    if normal[0] == 0.0 and normal[1] == 0.0 and normal[2] == 0.0:
+        alo, ahi = expand_box(wp.min(pa0, pa1), wp.max(pa0, pa1), wp.sqrt(wp.max(wp.length_sq(da0), wp.length_sq(da1))))
+        blo, bhi = expand_box(wp.min(pb0, pb1), wp.max(pb0, pb1), wp.sqrt(wp.max(wp.length_sq(db0), wp.length_sq(db1))))
+        if boxes_separated(alo, ahi, blo, bhi):
+            return
+        kind, n, pl, e = ee_division_plane(pa0, proposal[a0], pa1, proposal[a1], pb0, proposal[b0], pb1,
+                                           proposal[b1])
+        if kind == PLANE_CLOSE and mode == SLIDE_CUT:
+            _freeze(fractions, a0, a1, b0, b1)
+        if kind != PLANE_SINGLE:
+            return
+        normal = n
+        plane = pl
+    if mode == SLIDE_CUT:
+        clip_vertex(a0, pa0, da0, normal, plane, gamma, eps, fractions)
+        clip_vertex(a1, pa1, da1, normal, plane, gamma, eps, fractions)
+        clip_vertex(b0, pb0, db0, -normal, plane, gamma, eps, fractions)
+        clip_vertex(b1, pb1, db1, -normal, plane, gamma, eps, fractions)
+    else:
+        slide_vertex(a0, pa0, da0, normal, plane, gamma, eps, push, worst)
+        slide_vertex(a1, pa1, da1, normal, plane, gamma, eps, push, worst)
+        slide_vertex(b0, pb0, db0, -normal, plane, gamma, eps, push, worst)
+        slide_vertex(b1, pb1, db1, -normal, plane, gamma, eps, push, worst)
+
+
+@wp.func
+def _slide_ee_close_pair(entry: int, mode: int, origin: wp.array[wp.vec3], displacement: wp.array[wp.vec3],
+                         edges: wp.array2d[wp.int32], ee_first: wp.array[wp.int32], ee_second: wp.array[wp.int32],
+                         gamma: float, changed: wp.array[wp.int32], close: wp.array[wp.int32],
+                         plane_normal: wp.array[wp.vec3d], plane_point: wp.array[wp.vec3d], push: wp.array[wp.vec3d],
+                         worst: wp.array[float], fractions: wp.array[float]):
+    """An EE pair left to float64 (entry ``entry`` of ``close``), against the plane kept for it."""
+    pair = close[1 + entry]
+    n64 = plane_normal[entry]
+    if n64[0] == wp.float64(0.0) and n64[1] == wp.float64(0.0) and n64[2] == wp.float64(0.0):
+        return
+    a0 = edges[ee_first[pair], 0]
+    a1 = edges[ee_first[pair], 1]
+    b0 = edges[ee_second[pair], 0]
+    b1 = edges[ee_second[pair], 1]
+    if mode != SLIDE_GATHER and _untouched(changed, a0, a1, b0, b1):
+        return
+    plane64 = plane_point[entry]
+    pa0 = origin[a0]
+    pa1 = origin[a1]
+    pb0 = origin[b0]
+    pb1 = origin[b1]
+    eps = separation_eps(coordinate_scale4(pa0, pa1, pb0, pb1))
+    da0 = displacement[a0]
+    da1 = displacement[a1]
+    db0 = displacement[b0]
+    db1 = displacement[b1]
+    if mode == SLIDE_CUT:
+        clip_vertex_exact(a0, pa0, da0, n64, plane64, gamma, eps, fractions)
+        clip_vertex_exact(a1, pa1, da1, n64, plane64, gamma, eps, fractions)
+        clip_vertex_exact(b0, pb0, db0, -n64, plane64, gamma, eps, fractions)
+        clip_vertex_exact(b1, pb1, db1, -n64, plane64, gamma, eps, fractions)
+    else:
+        slide_vertex_exact(a0, pa0, da0, n64, plane64, gamma, eps, push, worst)
+        slide_vertex_exact(a1, pa1, da1, n64, plane64, gamma, eps, push, worst)
+        slide_vertex_exact(b0, pb0, db0, -n64, plane64, gamma, eps, push, worst)
+        slide_vertex_exact(b1, pb1, db1, -n64, plane64, gamma, eps, push, worst)
+
+
+@wp.kernel
+def slide_gather(origin: wp.array[wp.vec3], proposal: wp.array[wp.vec3], faces: wp.array2d[wp.int32],
+                 edges: wp.array2d[wp.int32], vt_vertex: wp.array[wp.int32], vt_face: wp.array[wp.int32],
+                 ee_first: wp.array[wp.int32], ee_second: wp.array[wp.int32], pair_counts: wp.array[wp.int32],
+                 gamma: float, vt_near: wp.array[wp.int32], ee_near: wp.array[wp.int32],
+                 vt_near_normal: wp.array[wp.vec3], vt_near_point: wp.array[wp.vec3],
+                 ee_near_normal: wp.array[wp.vec3], ee_near_point: wp.array[wp.vec3], vt_close: wp.array[wp.int32],
+                 ee_close: wp.array[wp.int32], push: wp.array[wp.vec3d], worst: wp.array[float]):
+    """The first pass of the slide (see `launch_slide`): one thread per entry of the VT list, then one per entry
+    of the EE list (launch over the sum of their capacities). Each pair adds to the pushes of its vertices, and
+    lists itself, with its plane, in ``*_near`` when a step that slid could bring it too close, or in
+    ``*_close`` when float32 certifies less than ``2 eps`` of it (`slide_close` then decides it in float64). The
+    lists must be empty."""
+    t = int(wp.tid())
+    vt_size = vt_vertex.shape[0]
+    if t < vt_size:
+        if t < wp.min(pair_counts[0], vt_size):
+            _slide_vt_pair(t, origin, proposal, faces, vt_vertex, vt_face, gamma, vt_near, vt_near_normal,
+                           vt_near_point, vt_close, push, worst)
+    else:
+        e = t - vt_size
+        if e < wp.min(pair_counts[1], ee_first.shape[0]):
+            _slide_ee_pair(e, origin, proposal, edges, ee_first, ee_second, gamma, ee_near, ee_near_normal,
+                           ee_near_point, ee_close, push, worst)
+
+
+@wp.kernel
+def slide_again(origin: wp.array[wp.vec3], proposal: wp.array[wp.vec3], displacement: wp.array[wp.vec3],
+                faces: wp.array2d[wp.int32], edges: wp.array2d[wp.int32], vt_vertex: wp.array[wp.int32],
+                vt_face: wp.array[wp.int32], ee_first: wp.array[wp.int32], ee_second: wp.array[wp.int32],
+                gamma: float, mode: int, threads: int, changed: wp.array[wp.int32], vt_near: wp.array[wp.int32],
+                ee_near: wp.array[wp.int32], vt_near_normal: wp.array[wp.vec3], vt_near_point: wp.array[wp.vec3],
+                ee_near_normal: wp.array[wp.vec3], ee_near_point: wp.array[wp.vec3], vt_close: wp.array[wp.int32],
+                ee_close: wp.array[wp.int32], vt_normal: wp.array[wp.vec3d], vt_point: wp.array[wp.vec3d],
+                ee_normal: wp.array[wp.vec3d], ee_point: wp.array[wp.vec3d], push: wp.array[wp.vec3d],
+                worst: wp.array[float], fractions: wp.array[float]):
+    """A later pass of the slide (``SLIDE_AGAIN``: pushes, ``SLIDE_CUT``: fractions) over the pairs that the
+    first one listed, those none of whose vertices had its step changed left out: ``threads`` threads over the
+    entries of the ``*_near`` lists, then of the ``*_close`` lists, each against the plane kept for it, thread
+    ``t`` taking ``t``, ``t + threads``, ..."""
+    t = int(wp.tid())
+    nv = wp.min(vt_near[0], vt_near.shape[0] - 1)
+    ne = nv + wp.min(ee_near[0], ee_near.shape[0] - 1)
+    cv = ne + wp.min(vt_close[0], vt_close.shape[0] - 1)
+    ce = cv + wp.min(ee_close[0], ee_close.shape[0] - 1)
+    while t < ce:
+        if t < nv:
+            _slide_vt_near(t, mode, origin, proposal, displacement, faces, vt_vertex, vt_face, gamma, changed,
+                           vt_near, vt_near_normal, vt_near_point, push, worst, fractions)
+        elif t < ne:
+            _slide_ee_near(t - nv, mode, origin, proposal, displacement, edges, ee_first, ee_second, gamma, changed,
+                           ee_near, ee_near_normal, ee_near_point, push, worst, fractions)
+        elif t < cv:
+            _slide_vt_close_pair(t - ne, mode, origin, displacement, faces, vt_vertex, vt_face, gamma, changed,
+                                 vt_close, vt_normal, vt_point, push, worst, fractions)
+        else:
+            _slide_ee_close_pair(t - cv, mode, origin, displacement, edges, ee_first, ee_second, gamma, changed,
+                                 ee_close, ee_normal, ee_point, push, worst, fractions)
+        t += threads
+
+
+@wp.kernel
+def slide_close(origin: wp.array[wp.vec3], proposal: wp.array[wp.vec3], displacement: wp.array[wp.vec3],
+                faces: wp.array2d[wp.int32], edges: wp.array2d[wp.int32], vt_vertex: wp.array[wp.int32],
+                vt_face: wp.array[wp.int32], ee_first: wp.array[wp.int32], ee_second: wp.array[wp.int32],
+                gamma: float, threads: int, changed: wp.array[wp.int32], vt_close: wp.array[wp.int32],
+                ee_close: wp.array[wp.int32], vt_normal: wp.array[wp.vec3d], vt_point: wp.array[wp.vec3d],
+                ee_normal: wp.array[wp.vec3d], ee_point: wp.array[wp.vec3d], push: wp.array[wp.vec3d],
+                worst: wp.array[float], fractions: wp.array[float]):
+    """The first pass of the slide over the pairs that `slide_gather` left to float64: their planes are searched
+    and kept (entry by entry; a zero normal for a pair that touches, which imposes nothing), and their vertices
+    pushed. ``threads`` threads over the VT entries, then the EE entries (as in `truncate_vt_close`)."""
+    t = int(wp.tid())
+    cv = wp.min(vt_close[0], vt_close.shape[0] - 1)
+    ce = cv + wp.min(ee_close[0], ee_close.shape[0] - 1)
+    while t < ce:
+        if t < cv:
+            pair = vt_close[1 + t]
+            f = vt_face[pair]
+            v = vt_vertex[pair]
+            t0 = faces[f, 0]
+            t1 = faces[f, 1]
+            t2 = faces[f, 2]
+            kind, normal, plane, n64, plane64, eps = vt_division_plane_close(
+                origin[v], proposal[v], origin[t0], proposal[t0], origin[t1], proposal[t1], origin[t2], proposal[t2])
+            if kind != PLANE_DOUBLE:
+                n64 = wp.vec3d(wp.float64(0.0), wp.float64(0.0), wp.float64(0.0))
+            vt_normal[t] = n64
+            vt_point[t] = plane64
+            _slide_vt_close_pair(t, SLIDE_GATHER, origin, displacement, faces, vt_vertex, vt_face, gamma, changed,
+                                 vt_close, vt_normal, vt_point, push, worst, fractions)
+        else:
+            e = t - cv
+            pair = ee_close[1 + e]
+            a0 = edges[ee_first[pair], 0]
+            a1 = edges[ee_first[pair], 1]
+            b0 = edges[ee_second[pair], 0]
+            b1 = edges[ee_second[pair], 1]
+            kind, normal, plane, n64, plane64, eps = ee_division_plane_close(
+                origin[a0], proposal[a0], origin[a1], proposal[a1], origin[b0], proposal[b0], origin[b1], proposal[b1])
+            if kind != PLANE_DOUBLE:
+                n64 = wp.vec3d(wp.float64(0.0), wp.float64(0.0), wp.float64(0.0))
+            ee_normal[e] = n64
+            ee_point[e] = plane64
+            _slide_ee_close_pair(e, SLIDE_GATHER, origin, displacement, edges, ee_first, ee_second, gamma, changed,
+                                 ee_close, ee_normal, ee_point, push, worst, fractions)
+        t += threads
+
+
+@wp.kernel
+def slide_begin(displacement: wp.array[wp.vec3], proposal: wp.array[wp.vec3], changed: wp.array[wp.int32],
+                push: wp.array[wp.vec3d], worst: wp.array[float], vt_near: wp.array[wp.int32],
+                ee_near: wp.array[wp.int32], vt_close: wp.array[wp.int32], ee_close: wp.array[wp.int32]):
+    """Start a slide: ``proposal = displacement``, nothing changed, nothing pushed, the four lists empty. One
+    thread per vertex."""
+    i = wp.tid()
+    proposal[i] = displacement[i]
+    changed[i] = 0
+    push[i] = wp.vec3d(wp.float64(0.0), wp.float64(0.0), wp.float64(0.0))
+    worst[i] = 0.0
+    if i == 0:
+        vt_near[0] = 0
+        ee_near[0] = 0
+        vt_close[0] = 0
+        ee_close[0] = 0
+
+
+@wp.kernel
+def slide_move(proposal: wp.array[wp.vec3], push: wp.array[wp.vec3d], worst: wp.array[float],
+               displacement: wp.array[wp.vec3], changed: wp.array[wp.int32]):
+    """Move the step of each pushed vertex off its planes: by its worst need, along the sum of their normals
+    weighted by their needs (all of the need of planes that are parallel, part of it at a crease, which the
+    next pass sees again), and never farther from the step asked for than that step is long. Then clear the
+    pushes. One thread per vertex.
+
+    The pushes are summed in float64, so that the order of the additions almost never shows in the float32
+    step (the cut checks whatever step comes). A pushed vertex is marked as changed even when its step could not
+    be moved (needs that cancel out): the cut then looks at it."""
+    i = wp.tid()
+    need = worst[i]
+    if need > 0.0:
+        changed[i] = 1
+        direction = push[i]
+        length = wp.length(direction)
+        if length > wp.float64(0.0):
+            asked = proposal[i]
+            change = _double(displacement[i] - asked) + (wp.float64(need) / length) * direction
+            room = wp.float64(wp.length(asked))
+            size = wp.length(change)
+            if size > room:  # within the reach that `slide_gather` gave the lists
+                change = change * (room / size * wp.float64(1.0 - 1.0e-6))
+            moved = asked + _single(change)
+            if wp.isfinite(moved):
+                displacement[i] = moved
+        push[i] = wp.vec3d(wp.float64(0.0), wp.float64(0.0), wp.float64(0.0))
+        worst[i] = 0.0
+
+
 @wp.kernel(module="unique", module_options={"fuse_fp": False, "enable_backward": False})
 def apply_truncation(origin: wp.array[wp.vec3], displacement: wp.array[wp.vec3], fractions: wp.array[float],
                      anchor: wp.array[wp.vec3], ball_radius: float, positions: wp.array[wp.vec3],
@@ -947,6 +1493,105 @@ def launch_truncate_ee(size, origin, displacement, edges, ee_first, ee_second, p
     wp.launch(empty_close_list, 1, outputs=[close], device=device)
 
 
+SLIDE_PASSES = 2
+"""Passes of `launch_slide` that move steps off their planes before the last one cuts what is left."""
+
+
+class SlideBuffers:
+    """The per-vertex arrays of `launch_slide` for ``count`` vertices: the step as asked (``proposal``), whether
+    it was changed (``changed``), and the pushes of a pass (``push``, ``worst``)."""
+
+    def __init__(self, count: int, device=None):
+        self.proposal = wp.zeros(count, dtype=wp.vec3, device=device)
+        self.changed = wp.zeros(count, dtype=wp.int32, device=device)
+        self.push = wp.zeros(count, dtype=wp.vec3d, device=device)
+        self.worst = wp.zeros(count, dtype=float, device=device)
+
+
+class SlideLists:
+    """The lists of `launch_slide` for a pair list of ``capacity`` entries: the pairs left to float64 (``close``,
+    as `close_list`) with their planes (``normal``, ``point``), and the pairs that a step that slid could bring
+    too close (``near``, in the format of `close_list`) with theirs (``near_normal``, ``near_point``)."""
+
+    def __init__(self, capacity: int, device=None):
+        self.capacity = int(capacity)
+        self.close = close_list(capacity, device)
+        self.near = close_list(capacity, device)
+        self.normal = wp.zeros(capacity, dtype=wp.vec3d, device=device)
+        self.point = wp.zeros(capacity, dtype=wp.vec3d, device=device)
+        self.near_normal = wp.zeros(capacity, dtype=wp.vec3, device=device)
+        self.near_point = wp.zeros(capacity, dtype=wp.vec3, device=device)
+
+
+def launch_slide(origin, displacement, faces, edges, vt_vertex, vt_face, ee_first, ee_second, pair_counts, gamma,
+                 fractions, vt_lists, ee_lists, buffers, passes=None, before_cut=None, device=None):
+    """Truncation that keeps the part of a step along the division planes: what `launch_truncate_vt` and
+    `launch_truncate_ee` do, with the steps first moved off the planes they come too close to.
+
+    The release scales the whole step of a vertex by one fraction, the smallest over its pairs: a vertex at the
+    separation tolerance of another layer whose step leans the least bit into it does not move at all, not
+    even along it, however hard it is pulled. Here every listed pair first says how far each of its vertices
+    must be moved off its plane for its step to be kept whole (`slide_need`), and the step of each such vertex
+    is moved by that much (`slide_move`): its part along the planes is kept, its part toward them is what the
+    fractions would let it go. ``passes`` such passes (default `SLIDE_PASSES`), the later ones only over the
+    pairs that need it; then those pairs cut what is still too close as the release does (fractions in
+    ``fractions``, which must hold 1). ``displacement`` holds the changed steps.
+
+    The guarantee is the release's: the plane of a pair separates its two primitives at ``origin``, and the
+    vertices of each primitive end on their side of it, whatever their steps along it (the side of a plane is
+    convex, and each vertex moves on a straight line from a point on that side). The planes are placed with
+    the steps as asked (kept in ``buffers.proposal``). A step is moved no farther from the step asked for than
+    that step is long, so that the first pass knows which pairs the later ones must see again (``near``): those
+    whose swept boxes meet with steps twice as long as asked, and whose plane leaves one of their vertices less
+    room than its step could change. Each of the others, and each pair none of whose vertices had its step
+    changed, met its plane in the first pass with the steps its vertices end with. Scaling a step by a fraction
+    or by the ball (`apply_truncation`) keeps it on the same side.
+
+    The first pass keeps the plane of each pair it lists, and the later passes use that plane. Searched again
+    in another kernel, it can come out otherwise in its last bits (the compiler contracts the arithmetic of each
+    kernel into fused multiply-adds in its own way), and a pair at ``2 eps`` can then lose its float32 plane
+    altogether: that left pairs uncut, and edges went through each other. A listed pair that the steps as asked
+    could not reach has no plane yet: the later passes search one; when float32 cannot place it, its vertices
+    are not moved.
+
+    ``vt_lists``, ``ee_lists``: `SlideLists` of at least the capacities of the two pair lists (emptied at the
+    start). ``buffers``: a `SlideBuffers` for the vertex count.
+
+    ``before_cut(asked, changed)``, when given, is called after the last move, before the cut, with the steps as
+    asked (``buffers.proposal``) and the flags of the changed ones (``buffers.changed``): it may take a changed
+    step back toward the step asked for (to ``asked + s (step - asked)``, ``0 <= s <= 1``), never farther from it
+    and never a step that is not flagged. The solver takes back what the colliders refuse: DAT does not know them.
+    """
+    passes = SLIDE_PASSES if passes is None else passes
+    n = displacement.shape[0]
+    b = buffers
+    for lists, size in ((vt_lists, vt_vertex.shape[0]), (ee_lists, ee_first.shape[0])):
+        if lists.capacity < size:
+            raise ValueError(f"the slide's lists hold {lists.capacity} pairs: {size} are needed (see SlideLists)")
+    size = vt_vertex.shape[0] + ee_first.shape[0]
+    close_threads = max((size + CLOSE_SHARE - 1) // CLOSE_SHARE, min(size, CLOSE_THREADS), 1)
+    threads = max(min(size, CLOSE_THREADS), 1)
+    near = [vt_lists.near, ee_lists.near, vt_lists.near_normal, vt_lists.near_point, ee_lists.near_normal,
+            ee_lists.near_point]
+    close = [vt_lists.close, ee_lists.close, vt_lists.normal, vt_lists.point, ee_lists.normal, ee_lists.point]
+    wp.launch(slide_begin, n, inputs=[displacement],
+              outputs=[b.proposal, b.changed, b.push, b.worst, vt_lists.near, ee_lists.near, vt_lists.close,
+                       ee_lists.close], device=device)
+    shared = [origin, b.proposal, displacement, faces, edges, vt_vertex, vt_face, ee_first, ee_second]
+    wp.launch(slide_gather, size,
+              inputs=[origin, b.proposal, faces, edges, vt_vertex, vt_face, ee_first, ee_second, pair_counts, gamma],
+              outputs=near + close[:2] + [b.push, b.worst], device=device)
+    wp.launch(slide_close, close_threads, inputs=shared + [gamma, close_threads, b.changed],
+              outputs=close + [b.push, b.worst, fractions], device=device)
+    for mode in [SLIDE_AGAIN] * (passes - 1) + [SLIDE_CUT]:
+        wp.launch(slide_move, n, inputs=[b.proposal, b.push, b.worst], outputs=[displacement, b.changed],
+                  device=device)
+        if mode == SLIDE_CUT and before_cut is not None:
+            before_cut(b.proposal, b.changed)
+        wp.launch(slide_again, threads, inputs=shared + [gamma, int(mode), threads, b.changed],
+                  outputs=near + close + [b.push, b.worst, fractions], device=device)
+
+
 class DAT:
     """Divide and Truncate for one cloth model: the per-vertex buffers of a projection and its launches.
 
@@ -967,8 +1612,10 @@ class DAT:
         applied: vec3 [N], default output of the applied displacement.
     """
 
-    def __init__(self, model, *, query_radius: float = 0.02, gamma: float = 0.85):
-        """``model``: a ``ClothModel`` (uses ``vertex_count``, ``faces_wp``, ``edges_wp`` and ``device``)."""
+    def __init__(self, model, *, query_radius: float = 0.02, gamma: float = 0.85, slide: bool = False):
+        """``model``: a ``ClothModel`` (uses ``vertex_count``, ``faces_wp``, ``edges_wp`` and ``device``).
+        ``slide``: truncate with `launch_slide` (steps keep their part along the planes) instead of the release's
+        fractions alone."""
         self.device = model.device
         self.vertex_count = model.vertex_count
         self.faces = model.faces_wp
@@ -982,6 +1629,7 @@ class DAT:
         self.applied = wp.zeros(n, dtype=wp.vec3, device=d)
         self._close = {}
         self._retired = []
+        self.slide = SlideBuffers(n, d) if slide else None
 
     def _close_list(self, name, size):
         """The list of the pairs left to the float64 pass, for a pair list of ``size`` entries (kept, empty).
@@ -1000,6 +1648,19 @@ class DAT:
             pairs = self._close[name] = close_list(size, self.device)
         return pairs
 
+    def _slide_lists(self, name, size):
+        """The `SlideLists` for a pair list of ``size`` entries, made as `_close_list` makes its lists."""
+        lists = self._close.get("slide " + name)
+        if lists is None or lists.capacity < size:
+            if wp.get_device(self.device).is_capturing:
+                raise RuntimeError("the first truncation with a pair list (or with a longer one) makes a "
+                                   "buffer: call truncate or project once with it before recording a graph")
+            if lists is not None:
+                self._retired.append(lists)
+                size = max(size, 2 * lists.capacity)
+            lists = self._close["slide " + name] = SlideLists(size, self.device)
+        return lists
+
     @property
     def ball_radius(self) -> float:
         """Radius of the ball around the anchor, ``gamma * query_radius / 2``."""
@@ -1016,7 +1677,13 @@ class DAT:
                   outputs=[self.displacement, self.fractions, self.refresh], device=self.device)
 
     def truncate(self, origin, vt_vertex, vt_face, ee_first, ee_second, pair_counts):
-        """Lower ``fractions`` with every listed VT and EE pair. Launch sizes are the list capacities."""
+        """Lower ``fractions`` with every listed VT and EE pair (and, with ``slide``, change ``displacement``).
+        Launch sizes are the list capacities."""
+        if self.slide is not None:
+            launch_slide(origin, self.displacement, self.faces, self.edges, vt_vertex, vt_face, ee_first, ee_second,
+                         pair_counts, self.gamma, self.fractions, self._slide_lists("vt", vt_vertex.shape[0]),
+                         self._slide_lists("ee", ee_first.shape[0]), self.slide, device=self.device)
+            return
         if vt_vertex.shape[0] > 0:
             launch_truncate_vt(vt_vertex.shape[0], origin, self.displacement, self.faces, vt_vertex, vt_face,
                                pair_counts, self.gamma, self.fractions,

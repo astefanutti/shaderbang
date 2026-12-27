@@ -35,7 +35,7 @@ if EXAMPLES not in sys.path:
 
 import warp as wp  # noqa: E402
 
-from nedo_warp import dat  # noqa: E402
+from nedo_warp import dat, diagnostics  # noqa: E402
 from nedo_warp.geometry import coordinate_scale4, separation_eps  # noqa: E402
 from nedo_warp.model import ClothModel, grid_mesh, merge_meshes  # noqa: E402
 
@@ -1432,7 +1432,7 @@ def test_continuous_check_itself():
 
 
 def _safety_run(name, positions, faces, rng, *, query_radius, listed, iterations, step, press=False, rest=None,
-                ties=None):
+                ties=None, slide=False, glide=0.0):
     """Run DAT projections of random large steps and check every non-incident pair continuously.
 
     ``listed``: "all" lists every non-incident pair and disables the ball (huge radius); "near" lists the
@@ -1442,12 +1442,16 @@ def _safety_run(name, positions, faces, rng, *, query_radius, listed, iterations
     ``rest``: rest positions of the model when ``positions`` (the start state) has degenerate triangles.
     ``ties``: int [K, 2] vertex pairs ``(a, b)`` whose proposed steps are equal (``b`` takes ``a``'s), so that
     coincident vertices stay coincident when their fractions agree.
+    ``slide``: the projection is `dat.launch_slide` (``DAT(slide=True)``); the line then ends with the exact count
+    of crossing (edge, triangle) pairs of the last state (`diagnostics.count_intersections`), which must be 0.
+    ``glide``: the pressing steps also move each layer along itself by this many times ``step`` (each vertex by
+    its own random amount, up to twice that): steps that lean only a little into the layer under them.
     """
     model = ClothModel(positions if rest is None else rest, faces)
     vt_v, vt_f, ee_a, ee_b = all_pairs(model.faces, model.edges, model.vertex_count)
     vt_q, ee_q = pair_quads(model.faces, model.edges, (vt_v, vt_f), (ee_a, ee_b))
     radius = query_radius if listed == "near" else 1.0e3
-    solver = dat.DAT(model, query_radius=radius, gamma=GAMMA)
+    solver = dat.DAT(model, query_radius=radius, gamma=GAMMA, slide=slide)
     x = positions.astype(np.float32).copy()
     x_wp = vec3_array(x)
     anchor_wp = vec3_array(x)
@@ -1481,6 +1485,9 @@ def _safety_run(name, positions, faces, rng, *, query_radius, listed, iterations
             d = -rng.uniform(0.8, 2.0) * (x - centre) * np.array([0.1, 1.0, 0.1])
             d += np.where(x[:, 1:2] > centre[1], 1.0, -1.0) * rng.normal(0.0, step, 3) * np.array([1.0, 0.0, 1.0])
             d += rng.normal(0.0, 0.02 * step, x.shape)
+            if glide:
+                d += glide * step * rng.uniform(0.0, 2.0, (len(x), 1)) * _unit(rng.normal(size=(len(x), 3))
+                                                                              * np.array([1.0, 0.0, 1.0]))
         if ties is not None:
             d[ties[:, 1]] = d[ties[:, 0]]
         wp.copy(proposed_wp, vec3_array(x + d))
@@ -1513,9 +1520,14 @@ def _safety_run(name, positions, faces, rng, *, query_radius, listed, iterations
                 pairs = detect(x_new)
         x = x_new
     assert listed_min > 0.0
-    return (f"{name}/{listed}: start {min(start_vt, start_ee) * 1e3:.3f} mm, closest seen during the moves "
+    line = (f"{name}/{listed}: start {min(start_vt, start_ee) * 1e3:.3f} mm, closest seen during the moves "
             f"{worst * 1e6:.2f} um, listed pairs at the ends >= {listed_min * 1e6:.2f} um, {refreshes} refreshes, "
             f"{truncated} truncated vertex-steps, mean travel {travelled * 1e3:.0f} mm")
+    if slide:
+        crossings = diagnostics.count_intersections(x, model)
+        assert crossings == 0, f"{name}: {crossings} crossing (edge, triangle) pairs at the end"
+        line += ", 0 crossings at the end"
+    return line
 
 
 def test_safety_random_steps():
@@ -2557,6 +2569,329 @@ def test_close_pass_strides():
     _note(f"{checked} close pairs over 16 threads, all cut")
 
 
+# ==============================================================================================================
+# The slide (dat.launch_slide): a step keeps its part along the division planes
+# ==============================================================================================================
+
+
+def slide_pairs(origin, displacement, faces, edges, pairs, fractions, passes=None):
+    """`dat.launch_slide` of a pair list (``pairs`` as `pairs_on_device` makes it) with lists made to measure."""
+    dat.launch_slide(origin, displacement, faces, edges, pairs.vt_vertex, pairs.vt_face, pairs.ee_first,
+                     pairs.ee_second, pairs.pair_counts, GAMMA, fractions, dat.SlideLists(pairs.vt_vertex.shape[0]),
+                     dat.SlideLists(pairs.ee_first.shape[0]), dat.SlideBuffers(origin.shape[0]), passes=passes)
+
+
+def isolated_step(kind, quads, disps, slide):
+    """One projection of isolated pairs, each on its own four vertices, by the real kernels (the release's
+    truncation, or the slide), the ball out of reach. Returns the fractions ``[k, 4]``, the steps after the slide
+    ``[k, 4, 3]`` and the new positions ``[k, 4, 3]``."""
+    quads = np.asarray(quads, np.float32)
+    k = len(quads)
+    ids = np.arange(4 * k, dtype=np.int32).reshape(k, 4)
+    x = vec3_array(quads.reshape(-1, 3))
+    displacement = vec3_array(np.asarray(disps, np.float32).reshape(-1, 3))
+    fractions = wp.ones(4 * k, dtype=wp.float32)
+    refresh = wp.zeros(1, dtype=wp.int32)
+    out = wp.zeros(4 * k, dtype=wp.vec3)
+    wp.launch(dat.begin_projection, 4 * k, outputs=[displacement, fractions, refresh])
+    if kind == "vt":
+        faces, edges = wp.array(np.ascontiguousarray(ids[:, 1:]), dtype=wp.int32), wp.zeros((1, 2), dtype=wp.int32)
+        pairs = pairs_on_device(ids[:, 0], np.arange(k, dtype=np.int32), [], [])
+        first, second = pairs.vt_vertex, pairs.vt_face
+    else:
+        faces, edges = wp.zeros((1, 3), dtype=wp.int32), wp.array(ids.reshape(-1, 2), dtype=wp.int32)
+        pairs = pairs_on_device([], [], np.arange(0, 2 * k, 2, dtype=np.int32), np.arange(1, 2 * k, 2, dtype=np.int32))
+        first, second = pairs.ee_first, pairs.ee_second
+    if slide:
+        slide_pairs(x, displacement, faces, edges, pairs, fractions)
+    else:
+        launch_pairs(kind, k, x, displacement, faces if kind == "vt" else edges, first, second, pairs.pair_counts,
+                     fractions)
+    wp.launch(dat.apply_truncation, 4 * k, inputs=[x, displacement, fractions, x, 1.0e3],
+              outputs=[out, wp.zeros(4 * k, dtype=wp.vec3), refresh])
+    return fractions.numpy().reshape(k, 4), displacement.numpy().reshape(k, 4, 3), out.numpy().reshape(k, 4, 3)
+
+
+def _pair_frame(kind, q):
+    """Unit normal of each pair, pointing from its second primitive to its first (float64)."""
+    if kind == "vt":
+        n = _unit(np.cross(q[:, 2] - q[:, 1], q[:, 3] - q[:, 1]))
+        return n * np.sign((n * (q[:, 0] - q[:, 1])).sum(1))[:, None]
+    n = _unit(np.cross(q[:, 1] - q[:, 0], q[:, 3] - q[:, 2]))
+    return n * np.sign((n * (q[:, 0] - q[:, 2])).sum(1))[:, None]
+
+
+def test_slide_keeps_the_part_along():
+    """What the slide is for. A vertex at the separation tolerance of a large triangle, pulled along it with a step
+    that leans the least bit into it: the release gives it the fraction 0 (it does not move), the slide keeps
+    its whole part along the triangle and moves it most of the way out of the tolerance band. Two edges that cross at that
+    distance, the same. A vertex farther out keeps its part along the triangle and goes ``gamma`` of the way
+    to the band, where the release scales its whole step by that fraction. Steps that do not come too close
+    are left as they are, bit for bit, and so are their fractions."""
+    rng = np.random.default_rng(31)
+    lines = []
+    for kind in ("vt", "ee"):
+        k = 2000
+        if kind == "vt":
+            size = 10 ** rng.uniform(-1.5, 0.0, (k, 1))
+            corner = rng.uniform(-2.0, 2.0, (k, 3))
+            along, across = _unit(rng.normal(size=(k, 3))), None
+            across = _unit(np.cross(along, rng.normal(size=(k, 3))))
+            up = np.cross(along, across)
+            tri = np.stack((corner, corner + size * along, corner + size * across), 1)
+            centre = corner + 0.25 * size * (along + across)
+            first = centre[:, None]
+        else:
+            size = 10 ** rng.uniform(-1.5, 0.0, (k, 1))
+            centre = rng.uniform(-2.0, 2.0, (k, 3))
+            along = _unit(rng.normal(size=(k, 3)))
+            across = _unit(np.cross(along, rng.normal(size=(k, 3))))
+            up = np.cross(along, across)
+            tri = np.stack((centre - 0.5 * size * across, centre + 0.5 * size * across), 1)
+            first = np.stack((centre - 0.5 * size * along, centre + 0.5 * size * along), 1)
+        eps = np.array([r_sep_eps(list(map(tuple, np.vstack((a, b))))) for a, b in zip(first, tri)])[:, None]
+        for where, height in (("in the band", 0.6), ("3 eps out", 3.0)):
+            lifted = first + (height * eps * up)[:, None]
+            quads = np.concatenate((lifted, tri), 1).astype(np.float32)
+            q = quads.astype(np.float64)
+            n = _pair_frame(kind, q)
+            gap = quad_distance(kind, q[None])[0]
+            slide_len = 10 ** rng.uniform(-6.0, -3.0, (k, 1))
+            sink = np.where(height < 1.0, 0.01, 4.0) * eps
+            step = slide_len * _unit(np.cross(n, rng.normal(size=(k, 3)))) - sink * n
+            disps = np.zeros((k, 4, 3))
+            disps[:, 0] = step
+            if kind == "ee":
+                disps[:, 1] = step
+            f_rel, _d, x_rel = isolated_step(kind, quads, disps, slide=False)
+            f_sl, d_sl, x_sl = isolated_step(kind, quads, disps, slide=True)
+            ids = np.arange(4 * k).reshape(k, 4)
+            for x_new in (x_rel, x_sl):
+                d = ccd_min_distance(kind, q.reshape(-1, 3), x_new.reshape(-1, 3).astype(np.float64), ids)
+                assert d.min() > 0.0, f"{kind} {where}: a pair touched"
+            moved = d_sl[:, 0].astype(np.float64) * f_sl[:, :1]  # the step taken (positions round it off)
+            tangent = step - (step * n).sum(1, keepdims=True) * n
+            kept_along = (moved * tangent).sum(1) / (tangent * tangent).sum(1)
+            gap_after = quad_distance(kind, x_sl.astype(np.float64)[None])[0]
+            kept_rel = f_rel[:, 0]
+            if height < 1.0:
+                assert (kept_rel == 0.0).mean() > 0.9, f"{kind}: the release let {(kept_rel > 0).sum()} move"
+            assert np.median(kept_along) > 0.9999 and kept_along.min() > 0.999, \
+                f"{kind} {where}: part along kept {kept_along.min():.5f} at the least"
+            assert (gap_after >= 0.5 * np.minimum(gap, 2.0 * eps[:, 0])).all(), \
+                f"{kind} {where}: the slide brought {(gap_after < 0.5 * np.minimum(gap, 2.0 * eps[:, 0])).sum()} " \
+                f"pairs closer than half the band"
+            lines.append(f"{kind} {where}: the release kept {np.median(kept_rel):.3f} of the step (median), the "
+                         f"slide {kept_along.min():.5f} of its part along at the least, gap {np.median(gap / eps[:, 0]):.2f}"
+                         f" -> {np.median(gap_after / eps[:, 0]):.2f} eps (median)")
+    # Steps that do not come too close: the slide changes nothing.
+    positions, faces = stacked_sheets(rng, count=2, size=6, gap=0.01)
+    model = ClothModel(positions, faces)
+    vt_v, vt_f, ee_a, ee_b = all_pairs(model.faces, model.edges, model.vertex_count)
+    pairs = pairs_on_device(vt_v, vt_f, ee_a, ee_b)
+    step = rng.normal(0.0, 0.001, positions.shape).astype(np.float32)
+    results = []
+    for slide in (False, True):
+        solver = dat.DAT(model, query_radius=0.02, gamma=GAMMA, slide=slide)
+        out = wp.zeros(model.vertex_count, dtype=wp.vec3)
+        solver.project(vec3_array(positions + step), vec3_array(positions), vec3_array(positions), pairs, out)
+        results.append((out.numpy(), solver.fractions.numpy(), solver.displacement.numpy()))
+    assert all(np.array_equal(a, b) for a, b in zip(*results)), "the slide changed steps that keep their distance"
+    assert (results[0][1] == 1.0).all()
+    _note("; ".join(lines) + "; steps that keep their distance: identical to the release")
+
+
+def test_slide_safety_isolated_pairs():
+    """Safety of the slide pair by pair: thousands of separate VT and EE pairs, near the origin and 3 m away, 24
+    steps from the truncated state. Most steps drive the pair into itself and along itself, many only leaning
+    into it (the steps the slide keeps), some of them 10 to 1000 times longer than the gap; the first steps
+    press the pairs into the tolerance band. The pair's own plane is its only protection: every step is checked
+    with the float64 continuous test of that pair. Also on Warp's CPU device, with fewer pairs."""
+    rng = np.random.default_rng(37)
+    lines = []
+    for device, count in (("cuda", 3000), ("cpu", 400)):
+        if device == "cuda" and not wp.is_cuda_available():
+            continue
+        with wp.ScopedDevice(device):
+            for kind in ("vt", "ee"):
+                for far in (False, True):
+                    quads = isolated_pairs(rng, kind, count, far)
+                    k = len(quads)
+                    x = quads.astype(np.float32)
+                    sides = np.array([1.0, -1.0, -1.0, -1.0]) if kind == "vt" else np.array([1.0, 1.0, -1.0, -1.0])
+                    worst, cut, kept = np.inf, 0, []
+                    ids = np.arange(4 * k).reshape(k, 4)
+                    for it in range(24):
+                        q = x.astype(np.float64)
+                        n = _pair_frame(kind, q)
+                        gap = quad_distance(kind, q[None])[0]
+                        mag = 10 ** rng.uniform(-6.0, -2.0, (k, 1, 1))
+                        d = rng.normal(size=(k, 4, 3)) * mag * 0.1
+                        along = _unit(np.cross(n, rng.normal(size=(k, 3))))[:, None, :]
+                        d += along * mag * rng.uniform(0.0, 2.0, (k, 4, 1))
+                        lean = np.where(rng.random((k, 1, 1)) < 0.5, 1e-3, 1.0) * mag
+                        if it < 4:
+                            lean = np.maximum(lean, 3.0 * gap[:, None, None])
+                        d += -sides[None, :, None] * n[:, None, :] * lean * rng.uniform(0.0, 1.0, (k, 4, 1))
+                        f, _d, x_new = isolated_step(kind, x, d, slide=True)
+                        g = ccd_min_distance(kind, q.reshape(-1, 3), x_new.reshape(-1, 3).astype(np.float64), ids)
+                        worst = min(worst, g.min())
+                        assert g.min() > 0.0, (f"{device} {kind} {'far' if far else 'near'}: {(g <= 0.0).sum()} "
+                                               f"pairs touched, e.g. pair {np.argmin(g)}")
+                        cut += int((f < 1.0).sum())
+                        kept.append(np.linalg.norm(x_new.astype(np.float64) - q, axis=2).sum()
+                                    / max(np.linalg.norm(d, axis=2).sum(), 1e-300))
+                        x = x_new
+                    lines.append(f"{device} {kind} {'3 m' if far else 'near 0'}: {k} pairs x 24 steps, closest "
+                                 f"{worst * 1e6:.3f} um, {cut} vertex cuts, {np.mean(kept):.3f} of the length kept")
+    _note("; ".join(lines))
+
+
+def test_slide_safety_meshes():
+    """Safety of the slide on meshes (`_safety_run` with ``slide``): stacked sheets, folds, a crumpled sheet and a
+    triangle soup, every pair listed or only the near ones with the ball; and pressed toward each other
+    while each layer is dragged along itself (``glide``), the case of cloth pulled over cloth (they come within
+    tens of micrometres, not into the tolerance band: the pair tests cover the band). Every step is
+    checked continuously on every non-incident pair, and the last state by the exact count of crossings. The
+    pressed meshes also run on Warp's CPU device."""
+    rng = np.random.default_rng(41)
+    configs = [("stacked", stacked_sheets(rng)), ("folded", accordion(rng, layers=2)),
+               ("folded4", accordion(rng, layers=4, columns=5, rows=4)), ("crumpled", crumpled_sheet(rng)),
+               ("soup", triangle_soup(rng))]
+    lines = []
+    for name, (positions, faces) in configs:
+        lines.append(_safety_run(name, positions, faces, rng, query_radius=0.02, listed="all", iterations=30,
+                                 step=0.006, slide=True))
+        lines.append(_safety_run(name, positions, faces, rng, query_radius=0.02, listed="near", iterations=40,
+                                 step=0.006, slide=True))
+        if name in ("stacked", "folded4", "soup"):
+            for glide in (0.0, 3.0):
+                lines.append(_safety_run(name, positions, faces, rng, query_radius=0.02, listed="near",
+                                         iterations=40, step=0.003, press=True, slide=True, glide=glide)
+                             + f" (pressed, glide {glide:g})")
+    with wp.ScopedDevice("cpu"):
+        for name, (positions, faces) in configs[::2]:
+            lines.append(_safety_run(name, positions, faces, rng, query_radius=0.02, listed="near", iterations=20,
+                                     step=0.003, press=True, slide=True, glide=3.0) + " (pressed, glide 3, cpu)")
+    _note("\n    " + "\n    ".join(lines))
+
+
+def test_slide_float64_pairs():
+    """The slide on the pairs that only float64 separates: a vertex a nanometre or less over a triangle 0.3 to 3 m
+    wide and edges along needles 1e-11 to 1e-6 of their length apart (`needle_pairs`), driven along and into
+    each other. Every step is checked with the float64 continuous test of the pair."""
+    rng = np.random.default_rng(43)
+    lines = []
+    for kind in ("vt", "ee"):
+        quads, _exact = needle_pairs(rng, kind, 3000)
+        k = len(quads)
+        x = quads.astype(np.float32)
+        ids = np.arange(4 * k).reshape(k, 4)
+        worst, cut = np.inf, 0
+        for _ in range(12):
+            q = x.astype(np.float64)
+            first = (1, 2) if kind == "vt" else (2, 3)
+            seg = _unit(q[:, first[1]] - q[:, first[0]])
+            point = q[:, 0]
+            closest = q[:, first[0]] + ((point - q[:, first[0]]) * seg).sum(1, keepdims=True) * seg
+            toward = _unit(closest - point)
+            mag = 10 ** rng.uniform(-4.0, -2.0, (k, 1))
+            d = np.zeros((k, 4, 3))
+            d[:, 0] = seg * mag * rng.uniform(-1.0, 1.0, (k, 1)) + toward * mag * rng.uniform(0.0, 1e-3, (k, 1))
+            if kind == "ee":
+                d[:, 1] = d[:, 0]
+            f, _d, x_new = isolated_step(kind, x, d, slide=True)
+            g = ccd_min_distance(kind, q.reshape(-1, 3), x_new.reshape(-1, 3).astype(np.float64), ids)
+            worst = min(worst, g.min())
+            assert g.min() > 0.0, f"{kind}: {(g <= 0.0).sum()} pairs touched"
+            cut += int((f < 1.0).sum())
+            x = x_new
+        lines.append(f"{kind}: {k} pairs x 12 steps, closest {worst:.3g} m, {cut} vertex cuts")
+    _note("; ".join(lines))
+
+
+def test_slide_sandwich():
+    """A vertex between two layers less than ``eps`` apart, almost on the one under it, its step leading toward
+    the one above by less than its gap to it: the plane under it pushes it up, by more than that gap, and only
+    float64 can place the plane above it. Neither the slide nor the release may take it through either
+    layer."""
+    lines = []
+    for device in (["cuda"] if wp.is_cuda_available() else []) + ["cpu"]:
+        with wp.ScopedDevice(device):
+            rng = np.random.default_rng(53)
+            k = 500
+            eps = 1.0e-6
+            centre = rng.uniform(-0.05, 0.05, (k, 3))
+            below = rng.uniform(0.05, 0.15, k) * eps
+            above = rng.uniform(0.55, 0.7, k) * eps
+            step = rng.uniform(0.42, 0.48, k) * eps
+            size = 0.02
+            x = np.zeros((k, 7, 3))
+            x[:, 0] = centre
+            for j, h in ((1, -below), (4, above)):
+                zero = np.zeros(k)
+                x[:, j] = centre + np.stack((zero - size, h, zero - size), 1)
+                x[:, j + 1] = centre + np.stack((zero + size, h, zero - size), 1)
+                x[:, j + 2] = centre + np.stack((zero, h, zero + size), 1)
+            x = x.astype(np.float32)
+            exact = x.astype(np.float64)
+            d = np.zeros((k, 7, 3))
+            d[:, 0, 1] = step
+            ids = np.arange(7 * k).reshape(k, 7)
+            faces = np.concatenate((ids[:, 1:4], ids[:, 4:7]))
+            model = ClothModel(x.reshape(-1, 3), faces)
+            pairs = pairs_on_device(np.concatenate((ids[:, 0], ids[:, 0])), np.arange(2 * k, dtype=np.int32), [], [])
+            got = {}
+            for slide in (False, True):
+                solver = dat.DAT(model, query_radius=0.02, gamma=GAMMA, slide=slide)
+                out = wp.zeros(7 * k, dtype=wp.vec3)
+                origin = vec3_array(x.reshape(-1, 3))
+                solver.project(vec3_array((exact + d).reshape(-1, 3)), origin, origin, pairs, out)
+                got[slide] = out.numpy().reshape(k, 7, 3).astype(np.float64)
+            for slide, new in got.items():
+                through = (new[:, 0, 1] >= new[:, 4, 1]).sum()
+                assert through == 0, f"{device} slide={slide}: {through} vertices went through the layer above"
+                assert (new[:, 0, 1] > new[:, 1, 1]).all()
+            moved = {slide: int((new[:, 0, 1] != exact[:, 0, 1]).sum()) for slide, new in got.items()}
+            lines.append(f"{device}: {k} sandwiches, none through either layer (moved: release {moved[False]}, "
+                         f"slide {moved[True]})")
+    _note("; ".join(lines))
+
+def test_slide_graph_capture():
+    """A captured slide replayed with new inputs equals the eager launches, bit for bit (on each device)."""
+    lines = []
+    for device in (["cuda"] if wp.is_cuda_available() else []) + ["cpu"]:
+        with wp.ScopedDevice(device):
+            rng = np.random.default_rng(47)
+            positions, faces = stacked_sheets(rng, count=2, size=6, gap=0.002)
+            model = ClothModel(positions, faces)
+            vt_v, vt_f, ee_a, ee_b = all_pairs(model.faces, model.edges, model.vertex_count)
+            pairs = pairs_on_device(vt_v, vt_f, ee_a, ee_b, capacity=(len(vt_v) + 7, len(ee_a) + 5))
+            solver = dat.DAT(model, query_radius=0.02, gamma=GAMMA, slide=True)
+            origin, anchor = vec3_array(positions), vec3_array(positions)
+            proposed = wp.zeros(model.vertex_count, dtype=wp.vec3)
+            out = wp.zeros(model.vertex_count, dtype=wp.vec3)
+            solver.project(proposed, origin, anchor, pairs, out)  # load the modules and make the lists
+            with wp.ScopedCapture() as capture:
+                solver.project(proposed, origin, anchor, pairs, out)
+            slid = 0
+            for k in range(4):
+                step = rng.normal(0.0, 0.0005, positions.shape)
+                step[model.vertex_count // 2:, 1] -= 0.004 * (k + 1)
+                wp.copy(proposed, vec3_array(positions + step))
+                wp.capture_launch(capture.graph)
+                replay = (out.numpy().copy(), solver.fractions.numpy().copy(), solver.displacement.numpy().copy())
+                eager_out = wp.zeros_like(out)
+                solver.project(proposed, origin, anchor, pairs, eager_out)
+                eager = (eager_out.numpy(), solver.fractions.numpy(), solver.displacement.numpy())
+                assert all(np.array_equal(a, b) for a, b in zip(replay, eager)), f"{device}: replay {k} differs"
+                asked = (positions + step).astype(np.float32) - positions  # as `dat.init_projection` takes it
+                slid += int((np.abs(eager[2] - asked).max(1) > 0).sum())
+            assert slid > 0
+            lines.append(f"{device}: 4 replays equal the eager launches ({slid} slid vertex-steps)")
+    _note("; ".join(lines))
+
+
 TESTS = [
     test_separators_hand_built,
     test_differential_vt,
@@ -2583,6 +2918,12 @@ TESTS = [
     test_extreme_displacements,
     test_bad_indices_and_empty_lists,
     test_timing_stacked_sheets,
+    test_slide_keeps_the_part_along,
+    test_slide_safety_isolated_pairs,
+    test_slide_safety_meshes,
+    test_slide_float64_pairs,
+    test_slide_sandwich,
+    test_slide_graph_capture,
 ]
 
 

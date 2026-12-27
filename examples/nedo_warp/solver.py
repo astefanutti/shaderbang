@@ -80,6 +80,10 @@ class SolverConfig:
     """Distance below which a vertex-triangle or edge-edge pair is a candidate [m]."""
     dat_gamma: float = 0.85
     """Relaxation of DAT: a vertex goes at most this fraction of the way to a division plane."""
+    dat_slide: bool = False
+    """Keep the part of a step along the division planes (``dat.launch_slide``): only the part that comes too
+    close to a plane is taken off. The release scales the whole step of a vertex by one fraction, so that a
+    vertex held against another layer cannot slide along it either."""
     filter_rings: int = 1
     """Pairs whose primitives are closer than this many rings on the mesh are not candidates: 1 drops only the
     pairs that share a vertex. The release uses 2, which also leaves a vertex and the faces one edge away
@@ -355,6 +359,34 @@ def _clip_to_colliders(candidate: wp.array[wp.vec3], colliders: wp.array[_energy
 
 
 @wp.kernel(enable_backward=False)
+def _slid_back(candidate: wp.array[wp.vec3], colliders: wp.array[_energy.Collider], gamma: float,
+               asked: wp.array[wp.vec3], changed: wp.array[wp.int32], displacement: wp.array[wp.vec3]):
+    """A step that DAT's slide moved (``changed``), taken back toward the step asked for until every collider
+    accepts it again, with `_clip`'s room. The slide keeps the part of a step along a division plane, and on a
+    plane that leans over cloth lying on the ground or on the sphere that part leads into it. The asked step
+    passed `_clip_to_colliders`; a step between the two is no farther from it than the slid one, as the slide
+    needs (`dat.launch_slide`)."""
+    i = wp.tid()
+    if changed[i] == 0:
+        return
+    x = candidate[i]
+    a = asked[i]
+    d = displacement[i]
+    eps = separation_eps(wp.max(1.0, wp.max(wp.abs(x))))
+    share = float(1.0)
+    for c in range(colliders.shape[0]):
+        if _solid(colliders[c]):
+            distance, normal, motion = _energy.collider_surface(colliders[c], x)
+            room = gamma * wp.max(distance - eps, 0.0)
+            inward_asked = -wp.dot(normal, a)
+            inward = -wp.dot(normal, d)
+            if inward > room and inward > inward_asked:
+                share = wp.min(share, wp.max(room - inward_asked, 0.0) / (inward - inward_asked))
+    if share < 1.0:
+        displacement[i] = a + share * (d - a)
+
+
+@wp.kernel(enable_backward=False)
 def _keep_outside(colliders: wp.array[_energy.Collider], points: wp.array[wp.vec3]):
     """Move the points that lie inside a collider to its surface (round bodies first, half-spaces last: under a
     round body close to a half-space, a point can end on the half-space and inside the body). These points
@@ -506,6 +538,7 @@ class NedoSolver:
         self.incomplete = self.broadphase.incomplete if self.broadphase else wp.zeros(1, dtype=wp.int32, device=d)
         """1 while the pair lists in use miss pairs (a capacity overflowed in the last detection): nothing moves."""
         self._allocate_close_lists()
+        self._slide = _dat.SlideBuffers(n, d) if c.dat_slide and self.broadphase else None
         self.starved = wp.zeros(1, dtype=wp.int32, device=d)
         """Set when a detection was incomplete; `grow_pairs` makes room and clears it."""
         self._graphs = {}
@@ -536,6 +569,9 @@ class NedoSolver:
         b = self.broadphase
         self._close_vt = _dat.close_list(b.vt_capacity, self.device) if b else None
         self._close_ee = _dat.close_list(b.ee_capacity, self.device) if b else None
+        if b and self.config.dat_slide:
+            self._slide_vt = _dat.SlideLists(b.vt_capacity, self.device)
+            self._slide_ee = _dat.SlideLists(b.ee_capacity, self.device)
 
     def invalidate(self):
         """Ask for a detection at the next step. Call it after changing ``positions`` from outside."""
@@ -674,13 +710,24 @@ class NedoSolver:
         if b is None:
             wp.launch(_apply_free, dim=n, inputs=[self.candidate, self.displacement, applied], device=d)
             return
-        _dat.launch_truncate_vt(b.vt_capacity, self.candidate, self.displacement, m.faces_wp, b.vt_vertex,
-                                b.vt_face, b.pair_counts, c.dat_gamma, self.fractions, self._close_vt, d)
-        _dat.launch_truncate_ee(b.ee_capacity, self.candidate, self.displacement, m.edges_wp, b.ee_first,
-                                b.ee_second, b.pair_counts, c.dat_gamma, self.fractions, self._close_ee, d)
+        if self._slide is not None:
+            _dat.launch_slide(self.candidate, self.displacement, m.faces_wp, m.edges_wp, b.vt_vertex, b.vt_face,
+                              b.ee_first, b.ee_second, b.pair_counts, c.dat_gamma, self.fractions, self._slide_vt,
+                              self._slide_ee, self._slide,
+                              before_cut=self._slid_back if c.collider_truncation else None, device=d)
+        else:
+            _dat.launch_truncate_vt(b.vt_capacity, self.candidate, self.displacement, m.faces_wp, b.vt_vertex,
+                                    b.vt_face, b.pair_counts, c.dat_gamma, self.fractions, self._close_vt, d)
+            _dat.launch_truncate_ee(b.ee_capacity, self.candidate, self.displacement, m.edges_wp, b.ee_first,
+                                    b.ee_second, b.pair_counts, c.dat_gamma, self.fractions, self._close_ee, d)
         wp.launch(_dat.apply_truncation, dim=n,
                   inputs=[self.candidate, self.displacement, self.fractions, self.anchor, c.ball_radius,
                           self.candidate, applied, self.refresh], device=d)
+
+    def _slid_back(self, asked, changed):
+        wp.launch(_slid_back, dim=self.vertex_count,
+                  inputs=[self.candidate, self._step_colliders, self.config.dat_gamma, asked, changed,
+                          self.displacement], device=self.device)
 
     def _clip_displacement(self):
         if self.config.collider_truncation:

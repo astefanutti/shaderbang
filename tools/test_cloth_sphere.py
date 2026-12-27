@@ -51,8 +51,9 @@ def _stand_in(steps, points):
         _write_colliders=lambda count: None,
         hostPos=wp.array(np.asarray(points, dtype=np.float32), dtype=wp.vec3, device="cpu"),
         hostInvMass=wp.zeros(4, dtype=float), activeGrabs=[], _stalled=False)
-    cloth._sphere_room = lambda share: C.Cloth._sphere_room(cloth, share)
-    cloth._sphere_slide = lambda share: C.Cloth._sphere_slide(cloth, share)
+    cloth._sphere_room = lambda share, under=None: C.Cloth._sphere_room(cloth, share, under)
+    cloth._sphere_slide = lambda share, under=None: C.Cloth._sphere_slide(cloth, share, under)
+    cloth._cloth_under = lambda: None  # no cloth under any vertex: the ground alone
     cloth.slidePlanes, cloth.slideSlack = C.Cloth.slidePlanes, C.Cloth.slideSlack
     return cloth
 

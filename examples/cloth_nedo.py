@@ -24,16 +24,24 @@ Cloth Simulation
 A square cloth falls on a sphere and on the ground; the mouse and fingers grab it and pull it and lock it in
 place, and multi-finger gestures move, turn and resize the sphere. The cloth is simulated on the GPU with NVIDIA
 Warp by NeDO, a neural optimiser of the implicit Euler time step whose steps are truncated so that cloth never
-passes through cloth, the sphere or the ground (its Warp port is the package nedo_warp, next to this file), and
-drawn with OpenGL straight to the display by Shaderbang, without a windowing system.
+passes through cloth, the sphere or the ground (a step held back by other cloth keeps the part of it that runs
+along that cloth, so that layers slide on each other; its Warp port is the package nedo_warp, next to this file),
+and drawn with OpenGL straight to the display by Shaderbang, without a windowing system.
 
 Pressed down onto the ground, the sphere flattens there: its flat face presses the cloth under it onto the ground
-and grips it, so that moving the sphere drags that cloth and turning it twists that cloth into spiral folds (the
-cloth under the face turns with it for a third to half a turn, then the face slips on it). It does not press
-cloth that lies higher than 4 mm, in a heap, a fold or wrinkles: it stops on that cloth and goes over it, so that a
-drag along the ground can end after a few tens of centimetres, on the fold that the face pushes ahead of it (a slow
-drag always does), and the sphere, left up on that fold, then twists the cloth less (an eighth to a third of a
-turn).
+and grips it, so that moving the sphere drags that cloth and turning it twists that cloth into spiral folds (under a
+sphere of 0.5 m, the cloth under the face turns with it for about half of its first turn and 0.6 to 0.7 of a turn in
+two, the face slipping on it more and more). It presses flat the cloth that lies on the ground alone, wrinkles too,
+so that it comes down onto the fallen sheet at every size, but not every time when it is large: at 1.25 m, pressed
+at 6 cm a frame, it gets there in one or two seconds in about three presses of four and stops part way in the
+others, on a fold that its press made of the wrinkles, and the wrinkles that its rim squeezes stretch a few edges up
+to 3.3 times their length for a moment; pressed at a centimetre a frame it gets there every time, in five seconds.
+Grown while it is down from 0.5 m, it stops growing at about 0.75 m, on the ring of cloth that its rim pushes into a
+fold. It does not press cloth that lies on other cloth, in a heap or a fold: it stops on that cloth and goes over
+it, so that a drag along the ground can end after a few tens of centimetres, on the fold that it pushes ahead of it
+(a slow drag does: a sphere of 0.5 m stops after about 0.4 m). A large sphere down at the ground grips a large face:
+turning it tears at the cloth around the face, and at 1.25 m two turns leave thousands of edges more than twice
+their length, 550 to 1350 of them still 5 s after the lift.
 
 It is also an example of an application on Shaderbang: every part of the scene is an Input whose init,
 pre_render, render and post_render Shaderbang calls (the cloth runs a frame of the solver in pre_render), and
@@ -114,6 +122,12 @@ The solver reads these environment variables:
                       nedo_warp/weights)
     NEDO_NETWORK      tiles or native: the network's kernels on CUDA (default: tiles). native runs a pass about
                       twice as fast (nedo_warp/native.py); its results differ in the last bits
+    NEDO_SLIDE        1 (default): a vertex held against another layer keeps the part of its step along it, and
+                      only the part toward it is cut (nedo_warp/dat.py, launch_slide); 0: its whole step is
+                      scaled down, as the release does, which can leave cloth stretched in a heap and cloth
+                      inside the sphere for seconds. The slide costs 0.2 to 0.5 ms a frame at rest, 2 to 4 ms
+                      while a sphere of 0.5 m turns at the ground and 3 to 17 ms while one of 1.25 m does (one
+                      frame in ten then takes about 65 ms, against 30 to 37), and about 100 MB of GPU memory
 
 When cloth has lain still on the ground for a second or more, the network's vertical step scale, one for the whole
 cloth, has sunk to its floor, and a fingertip's patch cannot raise it: left alone, the cloth would stay there under
@@ -141,8 +155,9 @@ the drawing):
         against 2.7; moving at it, frames take 31 to 34 ms, and one in five takes longer than 1/30 s). Cloth at
         rest trembles (lying flat, a mean speed of 1.2 to 1.3 mm/s against 0.03 to 0.05), cloth dropped flat
         lands in wrinkles (3 to 4.5 cm high a second after the drop and up to 3.8 cm after 30 s, against at
-        most 1.5 and 1.1 cm), and the sphere pressed down onto them stops on them: its centre stays 0.3 to
-        0.5 m up, and it slides over the cloth instead of gripping it (16 of 21 presses, at 5 or 10 steps).
+        most 1.5 and 1.1 cm), and the sphere pressed down onto them presses them flat and grips them, but a
+        drag along the ground then ends after 0.15 to 0.3 m of 0.5, on the folds that it pushes up (15 of 15
+        presses and 9 of 9 drags, at 5 or 10 steps).
         With NEDO_NETWORK=native, frames take 9.7 to 10.5 ms at rest and 24 to 25 ms while the sphere moves at
         its limit, and the wrinkles last longer (3 to 4.3 cm high after 30 s in every run).
         NEDO_START=gravity alone, at 5 steps, frees the cloth too, but its pulls end 5 to 7 cm under the
@@ -292,28 +307,55 @@ if nedoSphereRoom not in ("0", "1", "slide"):
 # does not push it ahead: a layer under it is pressed by 0.5 N a vertex on each side. That layer goes with the side
 # that has more friction, the ground's 0.65 or the face's sphereFaceFriction, whatever the press; with 2.0 the face
 # carries it with 0.67 N a vertex: pressed on the cloth lying flat, the cloth under the face follows 83 % of a quick
-# move and 67 % of the first quarter of a turn, and the sheet winds up for about 0.4 turn before the face slips; with
-# 3.0 it winds no further and the sphere stops at half its move (measured). Its round part has the friction of the
-# sphere (0.4) as before, so that a drape slides off it.
-# The flat sphere's moves are fitted to the cloth (Cloth._sphere_room, _sphere_slide) as the round sphere's are, but
-# at the ground (sphere_pressing: its lowest point within one frame's move of sphereLow), where two rules of a ball
-# squashed on the ground hold (sphere_lead). It never comes at the cloth lower than sphereLow: under its face that
-# cloth is at most sphereCut (the contact radius) inside it, where the face presses it back into the gap. And it never
-# runs ahead of the cloth that lies within a frame's move of sphereLow: held by the ground and by the face, that cloth
-# does not get out of its way, and a fold 2 to 40 mm high that the sphere ran into stayed inside it for seconds
-# (measured); the sphere goes over such a fold instead. Its floor keeps that cloth below its centre, where going over
-# it lifts the sphere (with the centre down at sphereCut, that cloth was above the centre: run ahead of, it stayed
-# inside the sphere for 3.6 to 3.9 s in a heap; not run ahead of, it held the sphere at the ground after the turns,
-# measured). Not running ahead of that cloth ends a drag at the ground: the gripped cloth that the face pushes ahead
-# of its rim rises into such a fold, and the sphere rides up onto it (dragged at 2 cm a frame, it stopped after 0.17
-# to 0.34 m of 0.5, 3 to 8 cm up, in 16 of 16 runs; at 6 cm a frame, 5 frames after the press, in 4 of 5 from its
-# floor, after 0.22 to 0.45 m, and in 4 of 12 with its centre at 0.25 m, after 0.22 to 0.25 m, 17 to 20 cm up; 15
-# frames after the press, in 0 of 12 from its floor, measured). It also stops the sphere on cloth that lies in
-# wrinkles higher than sphereLow (NEDO_START=gravity leaves them), its centre 0.3 to 0.5 m up, instead of pressing
-# that cloth. Moved through a heap of cloth near the ground (its centre asked at 0.52 m), it left edges of the heap
-# stretched 3 to 6 times their length 8 s after the lift in 7 of 16 runs, against 1 of 11 with the round sphere
-# (measured): a strip pinched on itself, held where it touches itself by the truncation of the steps, and settling no
-# faster than the cloth at rest around it.
+# move and 67 % of the first quarter of a turn, and the sheet winds up for half a turn in the first turn and 0.6 to
+# 0.7 of a turn in two, the face slipping on it more and more (0.3 to 0.5 with NEDO_SLIDE=0; pressed to 0.25 m after
+# a drag, 5 runs each); with 3.0 it winds no further and the sphere stops at half its move (measured). Its
+# round part has the friction of the sphere (0.4) as before, so that a drape slides off it.
+# The flat sphere's moves are fitted to the cloth (Cloth._sphere_room, _sphere_slide) as the round sphere's are, but at
+# the ground (sphere_pressing: its lowest point within one frame's move of sphereLow), where two rules of a ball
+# squashed on the ground hold (sphere_lead). It never comes at the cloth lower than sphereLow: under its face that cloth
+# is at most sphereCut (the contact radius) inside it, where the face presses it back into the gap. And it never runs
+# ahead of the cloth within a frame's move of sphereLow that lies on other cloth (a ray straight down from each vertex
+# there meets that cloth, Cloth._cloth_under): held between the face and that cloth, it does not get out of its way, and
+# a fold 2 to 40 mm high that the sphere ran into stayed inside it for seconds (measured). Such cloth is crumpled on
+# itself and gets out slowly: run ahead of, under a sphere of 0.5 or 1.25 m pressed onto the drape, 219 to 418 vertices
+# went 27 to 55 mm inside it, 1 to 41 were still there a second later and the last left after 2 to 3.7 s, edges
+# stretched to 6 to 38 times their length (3 runs each; with NEDO_SLIDE=0, 119 to 571 of them went 48 to 53 mm inside
+# and 37 to 150 were still there 5 s later, and neither a stiffer
+# contact, no friction inside it, a push along the normal of the round part nor a woken network freed them, measured).
+# Run ahead of where its lower layer lies lower than sphereLow, cloth stayed 2 to 7 mm inside for 1.4 to 3.3 s in 6 of
+# 12 presses of a sphere of 1.25 m onto the fallen sheet (the 4 vertices looked at: folds pinched at the rim of the
+# face; measured with NEDO_SLIDE=0). The sphere goes over such cloth instead. Cloth with only the ground under it, the
+# wrinkles of a sheet lying there, it runs ahead of as of higher cloth, and its face presses them flat. When it ran
+# ahead of none of the cloth within a frame's move of sphereLow, a sphere of 1.25 m pressed onto the fallen sheet
+# stopped 1.0 to 1.1 m up on its wrinkles (13 to 27 mm high; 10 of 10 runs), 0.9 m up when pressed at a centimetre a
+# frame (6 of 6); now, pressed at 6 cm a frame, it comes down in 28 to 65 frames in 6 of 8 runs (the others stopped 0.27
+# and 0.68 m up), at a centimetre a frame in 144 frames in 3 of 3 (measured), and pressed at 12 cm a frame, at a slant
+# (the camera pitched by 0.5) or after it was dragged through the sheet, it stopped lower than before but often part way
+# (0.09 to 0.37, 0.89 to 1.08 and 0.09 to 0.83 m, 3 runs each; measured with NEDO_SLIDE=0): on folds that the press
+# itself makes of the wrinkles. Pressed at 6 cm a frame, it stretches a few edges under the face, where its rim squeezes
+# the wrinkles into the ground, to 1.7 to 3.3 times their length while it comes down (1.04 to 1.08 when it ran ahead of
+# none of that cloth), and leaves edges up to 1.5 times their length there while it is down, 2.1 times when it stopped
+# part way on a fold (1.02 pressed at a centimetre a frame; 1.01 to 1.09 once it is lifted, measured). Grown while it is
+# down, its face widens until the ring of cloth that its rim pushes out folds onto itself and holds it: spread for 5 s
+# from 0.5 m toward 1.25 m, it reached 0.72 to 0.78 m (0.65 to 0.67 m when it ran ahead of none of the cloth near the
+# ground; 3 runs each, measured). Its floor keeps the cloth that holds it below its centre, where going over it lifts
+# the sphere (with the centre down at sphereCut, that cloth was above the centre: run ahead of, it stayed inside the
+# sphere for 3.6 to 3.9 s in a heap; not run ahead of, it held the sphere at the ground after the turns; measured with
+# NEDO_SLIDE=0). Not running ahead of folds ends a drag at the ground: the round part pushes the sheet ahead of its rim,
+# which rises into a fold lying on itself, and the sphere rides up onto it (dragged at 2 cm a frame, a sphere of 0.5 m
+# stopped after 0.41 to 0.44 m of 0.5, about 1 cm up, in 5 of 5 runs, 0.30 to 0.34 m with all the cloth near the ground
+# in its way; at 6 cm a frame it went the whole way in 5 of 5, measured). Down at the ground, a sphere of 1.25 m grips a
+# face 2.5 m across: two turns of it tear at the ring of cloth at its rim, 5900 to 7100 edges longer than twice their
+# length while it turns (the longest 13 to 59 times), 550 to 1350 of them still 5 s after the lift, when the cloth there
+# still moves at 0.8 to 1.4 m/s; a sphere of 0.5 m leaves 4 to 34 such edges while it turns and none after (measured, 8
+# runs each; with NEDO_SLIDE=0 and all the cloth near the ground holding it, the sphere of 1.25 m left 5800 to 6800 and
+# 1700 to 3400 edges, the longest 8 to 51 times). Moved through a heap of cloth near the ground (its centre asked at
+# 0.52 m), it stretched no edge of the heap more than 2.5 times its length in 9 of 10 runs (9 edges in the tenth) and
+# none 8 s after the lift in 10 of 10, while the cloth it ran into went up to 52 mm inside it, for at most 0.8 s
+# (measured; with NEDO_SLIDE=0, 2 to 192 such edges while it moved in 20 of 20 runs, and still 8 s after the lift in 3
+# of 20, up to 4.7 times their length: a strip pinched on itself, held where it touches itself by the truncation of the
+# steps).
 # Higher cloth, and all the cloth away from the ground, gets out of its way: there the sphere moves as the round one
 # (with the second rule for all the cloth below its centre, a sphere pressed onto a heap moved 1 to 11 cm of 50,
 # and one under the fallen drape could not be moved, measured).
@@ -343,6 +385,9 @@ if nedoStart not in ("adaptive", "gravity"):
 nedoPullWake = os.environ.get("NEDO_PULL_WAKE") or "1"
 if nedoPullWake not in ("0", "1"):
     raise ValueError(f"NEDO_PULL_WAKE={nedoPullWake}: choose 0 or 1")
+nedoSlide = os.environ.get("NEDO_SLIDE") or "1"
+if nedoSlide not in ("0", "1"):
+    raise ValueError(f"NEDO_SLIDE={nedoSlide}: choose 0 or 1")
 
 # Farthest the sphere moves, and most its radius changes, in one frame [m]; faster gestures rubber-band. The cloth
 # sets them when it is attached (Cloth._attach, from prepare, init or init_headless; with several cloths, the last one
@@ -499,6 +544,7 @@ class Cloth(Input):
 
         self.driver = None  # the solver, made by prepare(), init() or init_headless() (see _attach)
         self._stalled = False
+        self._mesh = None  # the cloth's triangles for the rays of _cloth_under, made at their first use
 
         print(f"{self.numParticles} vertices, {self.numTris} triangles")
 
@@ -516,6 +562,7 @@ class Cloth(Input):
             max_members=maxGrabMembers, pull_wake=nedoPullWake == "1",
             gravity=gravity, initialization=nedoStart, dat_gamma=gamma,
             query_radius=query_radius, contact_radius=self.contactRadius, cloth_friction=0.4, network=nedoNetwork,
+            dat_slide=nedoSlide == "1",
             **dict(zip(("damping_rate", "smoothing_rate", "sleep_speed", "sleep_rate"),
                        nedoDampingPresets[nedoDamping])))
         # How fast the sphere may move and grow. A time step moves cloth out of its way in at most
@@ -532,6 +579,7 @@ class Cloth(Input):
         sphereMoveLimit = min(0.5, (config.predictor_passes - 1) * sphereGrowLimit / 3.0)
         # The solver's arrays are the cloth's: picking, normals and drawing read them.
         self.pos = self.driver.positions
+        self._mesh = None
 
     def init(self, **kwargs):
         self._quad = gluNewQuadric()
@@ -872,7 +920,11 @@ class Cloth(Input):
         # that runs at cloth with no room is taken off and dropped (`_sphere_slide`). What it makes of
         # the move is held to the speed limit again (backing off from a growth, or from the ground,
         # can add to it): in the time-step mode the growth that this takes off waits, the move does not.
-        if nedoSphereRoom == "slide" and self._sphere_slide(share) != 0:
+        # At the ground the flat sphere's rules need the height of the cloth under the cloth near it (sphere_lead).
+        under = None
+        if nedoSphereRoom != "0" and sphere_pressing() and (wp.length(sphere.dc) > 0.0 or sphere.dr != 0.0):
+            under = self._cloth_under()
+        if nedoSphereRoom == "slide" and self._sphere_slide(share, under) != 0:
             moved = wp.length(sphere.dc)
             if moved > sphereMoveLimit * share:
                 within = sphereMoveLimit * share / moved
@@ -882,7 +934,7 @@ class Cloth(Input):
                 sphere.dc = sphere.dc * within
         # What is left is cut as a whole (`_sphere_room`), and in the time-step mode that rest waits as well.
         # The turn is not cut: a turn runs at no cloth.
-        keep = self._sphere_room(share)
+        keep = self._sphere_room(share, under)
         if keep < 1.0:
             if count < driver.steps:
                 sphere.rest_dc = sphere.rest_dc + sphere.dc * (1.0 - keep)
@@ -897,7 +949,25 @@ class Cloth(Input):
         # hostPos is pinned: the copy back is asynchronous and host readers do not wait for it.
         wp.synchronize_stream()
 
-    def _sphere_room(self, share):
+    def _cloth_under(self):
+        """Height of the highest cloth straight under each vertex [m], 0 where there is only the ground: a ray
+        cast down from each vertex near the ground (lower than a frame's move above sphereLow) against the
+        cloth's triangles but its own, from the positions of the last frame (sphere_lead). It waits for the
+        device."""
+        if self._mesh is None:
+            self._meshIndices = wp.array(self.hostTriIds.ravel(), dtype=wp.int32)
+            self._mesh = wp.Mesh(points=self.pos, indices=self._meshIndices)
+            self._underDevice = wp.zeros(self.numParticles, dtype=float)
+            self._under = wp.zeros(self.numParticles, dtype=float, device="cpu", pinned=True)
+        self._mesh.refit()
+        wp.launch(kernel=Cloth.cloth_under, dim=self.numParticles,
+                  inputs=[self._mesh.id, self.pos, self.triIds, sphereLow + sphereMoveLimit],
+                  outputs=[self._underDevice])
+        wp.copy(self._under, self._underDevice)
+        wp.synchronize_stream()
+        return self._under.numpy()
+
+    def _sphere_room(self, share, under=None):
         """The part of the sphere's move and growth that the cloth in front of it leaves room for.
 
         The surface may come at a vertex by the gap between them and ``sphereMoveLimit`` more (times ``share``,
@@ -922,7 +992,7 @@ class Cloth(Input):
         if not ahead.any():
             return 1.0
         gap = distance[ahead] - float(sphere.radius)
-        lead = sphere_lead(offset, ahead, pressing)
+        lead = sphere_lead(offset, ahead, pressing, under)
         room = np.maximum(gap, 0.0) + share * np.clip(lead + gap, 0.0, lead)
         return min(1.0, float((room / approach[ahead]).min()))
 
@@ -931,7 +1001,7 @@ class Cloth(Input):
     slidePlanes = 8
     slideSlack = 1.0e-5
 
-    def _sphere_slide(self, share):
+    def _sphere_slide(self, share, under=None):
         """The move nearest to the one asked for that runs at no vertex by more than its room (the room of
         `_sphere_room`) and keeps the sphere above the ground (NEDO_SPHERE_ROOM=slide, the default).
 
@@ -964,7 +1034,7 @@ class Cloth(Input):
             near &= offset[:, 1] >= sphereLow - center[1]
         normal = offset[near] / distance[near, None]
         gap = distance[near] - float(sphere.radius)
-        lead = sphere_lead(offset, near, pressing)
+        lead = sphere_lead(offset, near, pressing, under)
         room = np.maximum(gap, 0.0) + share * np.clip(lead + gap, 0.0, lead)
         # Along each normal the move may be this long; the last one is the ground's.
         floor_y = sphere_floor(float(sphere.radius) + dr)
@@ -1064,6 +1134,32 @@ class Cloth(Input):
 
     @staticmethod
     @wp.kernel
+    def cloth_under(mesh: wp.uint64,
+                    pos: wp.array(dtype=wp.vec3),
+                    tri_ids: wp.array2d(dtype=wp.int32),
+                    top: float,
+                    under: wp.array(dtype=float)):
+        # The height of the first cloth a ray straight down from a vertex lower than `top` meets, not counting the
+        # triangles of the vertex itself (it starts on them, at most six of them: eight tries); 0 for the ground.
+        i = wp.tid()
+        p = pos[i]
+        height = float(0.0)
+        if p[1] < top:
+            down = wp.vec3(0.0, -1.0, 0.0)
+            gone = float(0.0)
+            for k in range(8):
+                query = wp.mesh_query_ray(mesh, p + gone * down, down, p[1] - gone)
+                if not query.result:
+                    break
+                face = query.face
+                if tri_ids[face, 0] != i and tri_ids[face, 1] != i and tri_ids[face, 2] != i:
+                    height = p[1] - gone - query.t
+                    break
+                gone = gone + query.t + 1.0e-6
+        under[i] = height
+
+    @staticmethod
+    @wp.kernel
     def cast_ray(origin: wp.vec3,
                  direction: wp.vec3,
                  pos: wp.array(dtype=wp.vec3),
@@ -1141,14 +1237,16 @@ def sphere_pressing():
     return sphereFlat and float(sphere.center[1]) - float(sphere.radius) < sphereLow + sphereMoveLimit
 
 
-def sphere_lead(offset, which, pressing):
+def sphere_lead(offset, which, pressing, under=None):
     """How far the surface of the sphere may run ahead of the vertices ``which`` (at ``offset`` [n, 3] from its
     centre) that do not get out of its way: what the time steps of a frame move cloth out of it, sphereMoveLimit.
-    At the ground (``pressing``), not at all for those within a frame's move of sphereLow (see sphereFlat)."""
-    if not pressing:
+    At the ground (``pressing``), not at all for those within a frame's move of sphereLow that lie on other cloth
+    (``under``: the height of the cloth under each vertex [N], 0 for the ground, from Cloth._cloth_under; None for
+    none but the ground). See sphereFlat."""
+    if not pressing or under is None:
         return sphereMoveLimit
-    low = offset[which, 1] < sphereLow + sphereMoveLimit - float(sphere.center[1])
-    return sphereMoveLimit * ~low
+    held = (offset[which, 1] < sphereLow + sphereMoveLimit - float(sphere.center[1])) & (under[which] > 0.0)
+    return sphereMoveLimit * ~held
 
 
 def nearest_within(wanted, normals, most):

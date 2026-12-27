@@ -291,6 +291,40 @@ def test_colliders_keep_the_cloth_out():
     return ", ".join(f"{name}: ground {least[0]:+.1e} m, body {least[1]:+.1e} m" for name, least in worst.items())
 
 
+def test_slide_stays_out_of_the_colliders():
+    """DAT's slide (``dat_slide``) keeps the part of a step along a division plane, and under a triangle that leans
+    over cloth lying on the ground that part leads into the ground. One projection by hand: a vertex 3 um over the
+    ground and 3 um under a triangle leaning 30 degrees over it, asked to move 1 mm sideways under the triangle
+    (the collider clip lets that step through). The solver takes the slid step back toward the step asked for
+    until the ground accepts it (`solver._slid_back`): the vertex ends over the ground, and nothing crosses."""
+    eps, h0 = 1.0e-6, 3.0e-6
+    low, lt = grid_mesh(3, 3, SPACING, origin=(-SPACING, h0, -SPACING))
+    centre = 4
+    v = low[centre].astype(np.float64)
+    u = np.array([np.cos(np.radians(30.0)), np.sin(np.radians(30.0)), 0.0])
+    w = np.array([0.0, 0.0, 1.0])
+    p = v - 3.0 * eps * np.cross(u, w)  # the triangle's plane, 3 eps over the vertex along its normal
+    tri = np.array([p - 2.0 * eps * u - 0.01 * w, p - 2.0 * eps * u + 0.01 * w, p + 0.02 * u], np.float32)
+    rest, triangles = merge_meshes([(low, lt), (tri, np.array([[0, 1, 2]], np.int32))])
+    driver = ClothDriver(rest, triangles, material=Material(**MATERIAL), steps=1, dat_slide=True,
+                         query_radius=0.018, contact_radius=0.002)
+    s = driver.solver
+    s.set_colliders([E.half_space((0, 0, 0), (0, 1, 0), friction=0.4)], 0)
+    s._step_colliders = s.colliders[0]
+    wp.copy(s.candidate, s.positions)
+    s._detect()
+    step = np.zeros((len(rest), 3), np.float32)
+    step[centre] = (-1.0e-3, 0.0, 0.0)
+    s.displacement.assign(step)
+    s.fractions.fill_(1.0)
+    s._clip_displacement()
+    s._project(s.scratch)
+    x = s.candidate.numpy()
+    assert x[centre, 1] > 0.0, f"the vertex ended {-x[centre, 1]:.2e} m under the ground"
+    assert diagnostics.count_intersections(s.candidate, driver.model) == 0
+    return f"the vertex ends {x[centre, 1] * 1e6:+.2f} um over the ground (from {h0 * 1e6:.0f} um)"
+
+
 def _cut_sphere_depth(positions, centre, radius, height):
     """How far each position is inside a sphere cut flat at ``height`` (its face facing down), 0 outside."""
     offset = positions.astype(np.float64) - np.asarray(centre, dtype=np.float64)
