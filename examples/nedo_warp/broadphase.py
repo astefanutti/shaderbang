@@ -731,7 +731,10 @@ class Broadphase:
             two of the larger of the face and edge counts.
         entry_capacity: total number of (cell, primitive) entries of faces and edges together. Default
             ``4 * (faces + edges)``; a cloth near its rest shape uses about 2 per primitive.
-        max_span: a primitive whose box spans more cells than this along an axis goes to the oversized list.
+        max_span: a primitive whose box spans more cells than this along an axis goes to the oversized list. One
+            thread bins a box, checking each of its cells against the earlier ones for a shared bucket: its cost
+            grows as the square of the box's cells (27 at most at 3; at 10, a few edges of a 301 x 301 cloth
+            stretched 10 to 19 times made its search 11 times as long as at 3).
         oversized_capacity: length of the oversized list of each kind.
 
     Device outputs (allocated once, overwritten by :meth:`detect`):

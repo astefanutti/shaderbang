@@ -204,7 +204,7 @@ The `Input` class is the main extension point: subclass it to define custom rend
 
 See [`examples/cloth.py`](examples/cloth.py) for a complete example that builds a GPU-accelerated cloth simulation using [NVIDIA Warp](https://github.com/NVIDIA/warp) on top of Shaderbang.
 [`examples/cloth_nedo.py`](examples/cloth_nedo.py) is the same scene with the cloth simulated by [NeDO](https://zhoujingyu.com/nedo/), a neural cloth solver ported to [NVIDIA Warp](https://github.com/NVIDIA/warp) in [`examples/nedo_warp`](examples/nedo_warp).
-It runs from a clone of the repository, as it imports its solver from that package, next to it.
+It runs from a clone of the repository, as it imports its solver from that package, and its drawing from [`examples/cloth_look.py`](examples/cloth_look.py), next to it.
 In both, the scene, the camera, the ground, the sphere, the cloth and the input devices are `Input` subclasses.
 
 ## Compatibility

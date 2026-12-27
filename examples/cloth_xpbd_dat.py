@@ -73,6 +73,18 @@ What differs from examples/cloth.py
   it presses. On cloth draped over the sphere (as it starts) the sphere
   pressed down through it turns mostly under the cloth, as in
   examples/cloth.py.
+- The sphere's round face holds the cloth with Coulomb friction
+  (sphereFriction) on all that presses the cloth on it: its weight and
+  the pull of the cloth that hangs from it. examples/cloth.py applies
+  that friction to a vertex's predicted step only, which does not reach
+  the sphere while the cloth rests on it, and puts a vertex that the
+  constraints drew into the sphere back where it entered, which stops it
+  whatever pulls it. Here a loose piece of cloth holds on the sphere
+  below the friction angle (22 degrees) and slides above it, a strip
+  over the top holds while one side hangs up to about five times as long
+  as the other, the cloth stays on the smallest sphere lifted clear of
+  the ground, and the draped cloth follows a quarter to a half of a turn
+  of the sphere under it (a tenth with --bending).
 - No bending constraints, unless --bending is given. examples/cloth.py
   has a dihedral family: at its stiffness they act as rigid hinges
   within each iteration, and the drape is what the two iterations leave
@@ -82,7 +94,8 @@ What differs from examples/cloth.py
   down through it, which makes that turn slower and leaves some of the
   cloth inside the sphere (below). With --bending, the cloth is the
   stiff tent again, winds a little more and stretches less in the
-  press-and-turn, and stays out of the sphere pressed down through it.
+  press-and-turn, and mostly stays out of the sphere pressed down
+  through it.
 - --resolution N sets the cells along a side of the 6 m cloth: 200 by
   default (examples/cloth.py has 400; so does this file with
   --resolution 400, at two to seven times the frame time, the lift and
@@ -95,13 +108,22 @@ What differs from examples/cloth.py
 - A vertex inside the sphere goes out by the nearest face. Cloth that
   cannot get out of the sphere's way (pinned between it and the ground,
   or heaped) stays inside it until it can: the contact step wins over
-  the sphere. Pressed down through the draped cloth, the sphere holds a
-  few hundred vertices inside it at 200 cells (a few thousand at 400),
-  up to a few centimetres deep, until it is lifted (none with --bending).
+  the sphere. Pressed down through the draped cloth, the sphere carries
+  the cloth down with it and holds four to eight hundred vertices inside
+  it at 200 cells (two to three thousand at 300), up to 3 to 9 cm deep
+  (12 cm at 300), until it is lifted (with --bending, none to a few
+  dozen).
 - The sphere's move, turn and growth of a frame are spread over its
   sub-steps, and every sub-step of a frame is simulated.
 - A grabbed vertex goes toward the pointer over the sub-steps of the
   frame through the contact step: it lags where cloth is in its way.
+- The scene is drawn as examples/cloth_nedo.py draws it, by the same
+  code (cloth_look.py, next to this file), so that only the cloth
+  differs: filled from the start (W shows the wireframe), its two sides
+  in two colours lit per pixel, the sphere grey with its lines painted
+  on it, a checkered ground with the shadows of the cloth and the
+  sphere, a sky. examples/cloth.py starts as a wireframe, lit per
+  vertex, and its F key shows the cloth's two sides in two colours.
 
 Keyboard Controls
 -----------------
@@ -115,7 +137,6 @@ Keyboard Controls
     C               Toggle the particle contacts (the cushion between
                     layers; the cloth never crosses itself either way)
     W               Toggle wireframe rendering
-    F               Toggle back-face culling (shows front/back in different colors)
     Ctrl+A          Select all anchors
     Delete / Bksp   Remove selected anchors
 
@@ -185,6 +206,9 @@ from nedo_warp.broadphase import Broadphase
 from nedo_warp.geometry import separation_eps
 from nedo_warp.model import ClothModel
 
+# The drawing, the same as examples/cloth_nedo.py's: cloth_look.py, next to this file.
+from cloth_look import draw_background, draw_cloth, draw_ground, draw_sphere, init_gl
+
 
 parser = argparse.ArgumentParser(description="Run cloth simulation")
 parser.add_argument("-D", "--device", metavar="DEVICE", type=Path,
@@ -237,6 +261,8 @@ particleFriction = 0.2
 # under it a thickness below the face (sphere_shell), and the ground holds that cloth at y = 0, one thickness below
 # cloth lying free (integrate).
 sphereCut = 2.0 * thickness
+# Coulomb friction of the sphere on the cloth: on its round face, of all that presses the cloth on it (sphere_shell);
+# under its flat face, of the squeeze below
 sphereFriction = 0.4
 # How hard the sphere squeezes the cloth pressed under its flat face [1/s^2]: the sphere's grip of a pressed
 # vertex removes up to sphereFriction x sphereSqueeze dt^2 x (how far the uncut sphere would reach below the flat
@@ -269,13 +295,12 @@ class State(Flag):
     CONTACT_STEP = auto()
     SOLVER_STEP = auto()
     SELF_COLLISION = auto()
-    CULL_FACE = auto()
     WIREFRAME = auto()
 
 
 STEPS = State.FRAME_STEP | State.SMALL_STEP | State.CONTACT_STEP | State.SOLVER_STEP
 
-state = State.RUN | State.FRAME_STEP | State.SELF_COLLISION | State.WIREFRAME
+state = State.RUN | State.FRAME_STEP | State.SELF_COLLISION
 
 
 class AnchorFlag(Flag):
@@ -360,7 +385,6 @@ class Cloth(Input):
         self.spacing = spacing
         self.particleRadius = particleRadiusPerSpacing * spacing
         self.anchors: list[Particle] = []
-        self._quad = None
 
         if num_x % 2 == 1:
             num_x = num_x + 1
@@ -634,7 +658,6 @@ class Cloth(Input):
         radius = ball_radius(ball, k)
         dc = ball_center(ball, k + 1) - center
         dr = ball_radius(ball, k + 1) - radius
-        dq = ball.dq
 
         # The sphere's move over the sub-step carries the vertices it sweeps (the snow plough), but not where its
         # solid is cut away: no vertex in the room under its flat face is swept
@@ -652,43 +675,23 @@ class Cloth(Input):
         center += dc
         radius += dr
 
-        hit, c = Cloth.swept_sphere_ccd(p, vp, center, radius, wp.vec3(), 0.0, dt)
-        on_sphere = False
+        # The round face and its friction are sphere_shell's, after the constraints: only then is all that
+        # presses a vertex on the sphere there, its weight and the pull of the cloth that hangs from it
         floor = thickness
+        mu = groundFriction
         if pressed_depth(q, center, radius) >= 0.0:
             # Under the sphere's flat face: sphere_shell keeps it below the face and grips it, and the ground holds
             # it at the ground itself (y = 0, the shell's ground), so that it settles a thickness below cloth lying
-            # free
-            on_sphere = True
+            # free, without the ground's friction
             floor = 0.0
-
-        elif hit and c[1] >= sphereCut:
-            on_sphere = True
-            r = c - center
-            n = wp.normalize(r)
-            c += thickness * n
-            r += thickness * n
-            lambda_n = wp.dot(n, q - c)
-            delta_n = n * lambda_n
-            vs = (wp.quat_rotate(dq, r) - r) / dt
-            # v = vp - vs
-            v = (c - p) / dt - vs
-            vt = v - wp.dot(n, v) * n
-            mu = sphereFriction
-            lambda_f = wp.max(mu * lambda_n, -wp.length(vt) * dt)
-            delta_f = wp.normalize(vt) * lambda_f
-            q += (delta_f - delta_n) * 1.0
+            mu = 0.0
 
         if q[1] < floor:
-            # The ground holds every vertex up; its friction acts on those the sphere does not touch (in
-            # examples/cloth.py a vertex the sphere hits ignores the ground)
+            # The ground holds every vertex up
             n = Ground.NORMAL
             lambda_n = q[1] - floor
             delta_n = n * lambda_n
             vt = vp - wp.dot(n, vp) * n
-            mu = groundFriction
-            if on_sphere:
-                mu = 0.0
             lambda_f = wp.max(mu * lambda_n, -wp.length(vt) * dt)
             delta_f = wp.normalize(vt) * lambda_f
             q += (delta_f - delta_n) * 1.0
@@ -930,8 +933,8 @@ class Cloth(Input):
             step_index: wp.array(dtype=wp.int32),
             squeeze: float):
         # The sphere's last word on the proposal, after the constraints (in examples/cloth.py, update_velocity
-        # moved the positions after the velocity): a vertex inside its solid goes out by the nearest face, and a
-        # vertex pressed between the flat face and the ground is gripped.
+        # moved the positions after the velocity): a vertex inside its solid goes out by the nearest face, with the
+        # sphere's friction, and a vertex pressed between the flat face and the ground is gripped.
         tid = wp.tid()
         if inv_mass[tid] == 0.0:
             return
@@ -953,7 +956,17 @@ class Cloth(Input):
             r = radius + thickness
             l = wp.length(off)
             if q[1] >= sphereCut and l < r and l > 0.0:
-                q = center + off * (r / l)
+                n = off / l
+                q = center + r * n
+                # Coulomb's friction: the way out, r - l, is the load (all that pressed the vertex into the sphere
+                # over the sub-step: its weight, and the pull of the cloth that hangs from it), and up to
+                # sphereFriction times it of the vertex's slip along the sphere's surface, which moves and turns
+                # with the sphere, is taken away. Cloth holds on the sphere below the friction angle (22 degrees at
+                # 0.4) and slides above it
+                us = center - start + wp.quat_rotate(ball.dq, r * n) - r * n
+                slip = (q - x) - us
+                vt = slip - wp.dot(slip, n) * n
+                q += wp.normalize(vt) * wp.max(-sphereFriction * (r - l), -wp.length(vt))
         else:
             # Under the flat face, or inside the solid nearer to the flat face: the vertex goes below the face
             # grown by the thickness (as the round face, above), down to one thickness above the ground: one layer
@@ -1617,8 +1630,6 @@ class Cloth(Input):
                   inputs=[self.normals])
 
     def init(self, **kwargs):
-        self._quad = gluNewQuadric()
-
         host_pos = self.hostPos.numpy()
         glGenBuffers(1, ctypes.pointer(self.pos_gl_buffer))
         glBindBuffer(GL_ARRAY_BUFFER, self.pos_gl_buffer)
@@ -1673,12 +1684,14 @@ class Cloth(Input):
         self.model = ClothModel(self.restPos.numpy(), self.hostTriIds)
         self.queryRadius = min(0.02, 0.6 * self.spacing)
         self.ballRadius = 0.5 * contactGamma * self.queryRadius
-        # The search's grid: cells one and a half rest diagonals wide (nedo_warp's default is one), and a primitive
-        # that spans up to 10 cells along an axis goes in each of them (nedo_warp's default is 3: cloth stretched
-        # in folds then made a list of hundreds that every query scans). The pairs found are the same.
+        # The search's grid: cells one and a half rest diagonals wide (nedo_warp's default is 1.6). A primitive that
+        # spans more than 3 cells along an axis (nedo_warp's max_span) goes to the list every query scans. Putting a
+        # wide box in each of its cells costs the square of its cells: with up to 10 cells allowed, a search of the
+        # 300-cell cloth took 7 ms instead of 0.7 once a few edges were stretched 10 to 19 times. The pairs found are
+        # the same either way.
         rest = self.model.rest
         diagonal = float(np.linalg.norm(rest[self.model.edges[:, 1]] - rest[self.model.edges[:, 0]], axis=1).max())
-        self.searchGrid = dict(cell_size=1.5 * max(diagonal, 2.0 * self.queryRadius), max_span=10)
+        self.searchGrid = dict(cell_size=1.5 * max(diagonal, 2.0 * self.queryRadius))
         self.broadphase = Broadphase(self.model, self.queryRadius, rings=1, **self.searchGrid)
         self.closeVT = dat.close_list(self.broadphase.vt_capacity)
         self.closeEE = dat.close_list(self.broadphase.ee_capacity)
@@ -1716,58 +1729,15 @@ class Cloth(Input):
                           solve_constraints=State.CONTACT_STEP not in state)
 
         self.update_mesh()
-
-    def render(self, **kwargs):
-        # Make sure all the CUDA operations have completed before calling OpenGL
+        # Make sure all the CUDA operations have completed before calling OpenGL: the ground, drawn before the
+        # cloth, draws the cloth's shadow from its GL buffers.
         wp.synchronize_stream()
 
-        glColor3f(1.0, 0.0, 0.0)
-        glNormal3f(0.0, 0.0, -1.0)
-        glPolygonMode(GL_FRONT_AND_BACK, GL_LINE if State.WIREFRAME in state else GL_FILL)
-        glLineWidth(1.0)
-
-        glEnableClientState(GL_VERTEX_ARRAY)
-        glEnableClientState(GL_NORMAL_ARRAY)
-
-        glBindBuffer(GL_ARRAY_BUFFER, self.pos_gl_buffer)
-        glVertexPointer(3, GL_FLOAT, 0, ctypes.c_void_p(0))
-        glBindBuffer(GL_ARRAY_BUFFER, 0)
-
-        glBindBuffer(GL_ARRAY_BUFFER, self.normals_gl_buffer)
-        glNormalPointer(GL_FLOAT, 0, ctypes.c_void_p(0))
-        glBindBuffer(GL_ARRAY_BUFFER, 0)
-
-        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, self.triIds_gl_buffer)
-        if State.CULL_FACE in state:
-            glCullFace(GL_FRONT)
-            glColor3f(1.0, 0.0, 0.0)
-            glDrawElements(GL_TRIANGLES, 3 * self.numTris, GL_UNSIGNED_INT, None)
-            glCullFace(GL_BACK)
-            glColor3f(1.0, 1.0, 0.0)
-            glDrawElements(GL_TRIANGLES, 3 * self.numTris, GL_UNSIGNED_INT, None)
-        else:
-            glDisable(GL_CULL_FACE)
-            glColor3f(1.0, 0.0, 0.0)
-            glDrawElements(GL_TRIANGLES, 3 * self.numTris, GL_UNSIGNED_INT, None)
-            glEnable(GL_CULL_FACE)
-        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0)
-
-        glDisableClientState(GL_VERTEX_ARRAY)
-        glDisableClientState(GL_NORMAL_ARRAY)
-
-        # kinematic particles / anchors
-        glPolygonMode(GL_FRONT_AND_BACK, GL_FILL)
+    def render(self, **kwargs):
         host_pos = self.hostPos.numpy()
-        for anchor in filter(lambda a: a.flags & (AnchorFlag.ACTIVE | AnchorFlag.LOCKED), self.anchors):
-            if anchor.flags & AnchorFlag.SELECTED:
-                glColor3f(0 / 255, 145 / 255, 255 / 255)
-            else:
-                glColor3f(1.0, 1.0, 1.0)
-            glPushMatrix()
-            pos = host_pos[anchor.id]
-            glTranslatef(pos[0], pos[1], pos[2])
-            gluSphere(self._quad, 0.02, 40, 40)
-            glPopMatrix()
+        draw_cloth(self, State.WIREFRAME in state,
+                   [(host_pos[anchor.id], AnchorFlag.SELECTED in anchor.flags) for anchor in self.anchors
+                    if anchor.flags & (AnchorFlag.ACTIVE | AnchorFlag.LOCKED)])
 
     def reset(self):
         # The flat rest sheet does not cross itself: the contact step starts again from it, with a new pair search
@@ -1791,45 +1761,9 @@ class Ground(Input):
 
     def __init__(self):
         super().__init__("ground")
-        num_tiles = 30
-        tile_size = 0.5
-        vertices = np.zeros(3 * 4 * num_tiles * num_tiles, dtype=float)
-        colors = np.zeros(3 * 4 * num_tiles * num_tiles, dtype=float)
-        square = [[0, 0], [0, 1], [1, 1], [1, 0]]
-        r = num_tiles / 2.0 * tile_size
-        for xi in range(num_tiles):
-            for zi in range(num_tiles):
-                x = (-num_tiles / 2.0 + xi) * tile_size
-                z = (-num_tiles / 2.0 + zi) * tile_size
-                p = xi * num_tiles + zi
-                for i in range(4):
-                    q = 4 * p + i
-                    px = x + square[i][0] * tile_size
-                    pz = z + square[i][1] * tile_size
-                    vertices[3 * q] = px
-                    vertices[3 * q + 2] = pz
-                    col = 0.4
-                    if (xi + zi) % 2 == 1:
-                        col = 0.8
-                    pr = math.sqrt(px * px + pz * pz)
-                    d = max(0.0, 1.0 - pr / r)
-                    col = col * d
-                    for j in range(3):
-                        colors[3 * q + j] = col
-        self.colors = colors
-        self.vertices = vertices
 
     def render(self, frame, time):
-        glColor3f(1.0, 1.0, 1.0)
-        glNormal3f(0.0, 1.0, 0.0)
-        glVertexPointer(3, GL_FLOAT, 0, self.vertices)
-        glColorPointer(3, GL_FLOAT, 0, self.colors)
-        glEnableClientState(GL_VERTEX_ARRAY)
-        glEnableClientState(GL_COLOR_ARRAY)
-        glPolygonMode(GL_FRONT_AND_BACK, GL_FILL)
-        glDrawArrays(GL_QUADS, 0, math.floor(len(self.vertices) / 3))
-        glDisableClientState(GL_VERTEX_ARRAY)
-        glDisableClientState(GL_COLOR_ARRAY)
+        draw_ground(cloth, sphere)
 
 
 class Sphere(Input):
@@ -1843,10 +1777,6 @@ class Sphere(Input):
         self.dc = wp.vec3()
         self.dq = wp.quat_identity()
         self.dr = 0.0
-        self._quad = None
-
-    def init(self, **kwargs):
-        self._quad = gluNewQuadric()
 
     def translate(self, dc: wp.vec3):
         # The centre stays at or above the ground, the moves still pending included
@@ -1865,52 +1795,8 @@ class Sphere(Input):
         self.dr = min(max(self.radius + self.dr + dr, 0.25), 1.25) - self.radius
 
     def render(self, **kwargs):
-        if (not state & (State.RUN | State.STEP)
-                and (wp.length(self.dc) > 0.0 or self.dr != 0.0)):
-            self.draw(self.center, self.radius, self.quat, fill=False)
-        self.draw(self.center + self.dc, self.radius + self.dr, self.dq * self.quat)
-
-    def draw(self, pos: wp.vec3, rad: float, quat: wp.quat, fill=True, line=True):
-        # Where the sphere reaches below sphereCut it is cut flat: the part under that plane is clipped off (the
-        # plane is given in world coordinates, under the camera's view) and the flat face is drawn as a disc
-        cut = pos[1] - rad < sphereCut
-        if cut:
-            glClipPlane(GL_CLIP_PLANE0, (0.0, 1.0, 0.0, -sphereCut))
-            glEnable(GL_CLIP_PLANE0)
-        rot = wp.quat_to_matrix(quat)
-        glPushMatrix()
-        glMultMatrixf(wp.mat44(
-            rot[0, 0], rot[1, 0], rot[2, 0], 0.0,
-            rot[0, 1], rot[1, 1], rot[2, 1], 0.0,
-            rot[0, 2], rot[1, 2], rot[2, 2], 0.0,
-            pos[0],    pos[1],    pos[2],    1.0,
-        ))
-        if fill:
-            glColor3f(0.8, 0.8, 0.8)
-            glPolygonMode(GL_FRONT_AND_BACK, GL_FILL)
-            gluSphere(self._quad, rad, 40, 40)
-        if line:
-            glColor3f(0.75, 0.75, 0.75)
-            glLineWidth(2.0)
-            glPolygonMode(GL_FRONT_AND_BACK, GL_LINE)
-            gluSphere(self._quad, rad, 40, 40)
-        glPopMatrix()
-        if cut:
-            glDisable(GL_CLIP_PLANE0)
-            flat = math.sqrt(max(rad * rad - (sphereCut - pos[1]) ** 2, 0.0))
-            glPushMatrix()
-            glTranslatef(pos[0], sphereCut, pos[2])
-            glRotatef(90.0, 1.0, 0.0, 0.0)  # the disc's normal, +z, turned to face the ground
-            if fill:
-                glColor3f(0.8, 0.8, 0.8)
-                glPolygonMode(GL_FRONT_AND_BACK, GL_FILL)
-                gluDisk(self._quad, 0.0, flat, 40, 1)
-            if line:
-                glColor3f(0.75, 0.75, 0.75)
-                glLineWidth(2.0)
-                glPolygonMode(GL_FRONT_AND_BACK, GL_LINE)
-                gluDisk(self._quad, 0.0, flat, 40, 1)
-            glPopMatrix()
+        # Where it reaches below sphereCut it is cut flat, as its solid is.
+        draw_sphere(self, not state & (State.RUN | State.STEP), sphereCut)
 
     def post_render(self, **kwargs):
         if state & (State.RUN | State.STEP):
@@ -2200,8 +2086,6 @@ class Keyboard(shaderbang.input.Keyboard):
                     step = State.FRAME_STEP
             state &= ~STEPS
             state |= step
-        if self.pressed(EV_KEY.KEY_F):
-            state ^= State.CULL_FACE
         if self.pressed(EV_KEY.KEY_W):
             state ^= State.WIREFRAME
         if self.down(any, EV_KEY.KEY_RIGHT, EV_KEY.KEY_SPACE):
@@ -2226,32 +2110,10 @@ class Scene(Input):
         super().__init__("scene")
 
     def init(self, width, height):
-        glViewport(0, 0, width, height)
-
-        glEnable(GL_DEPTH_TEST)
-        glEnable(GL_COLOR_MATERIAL)
-        glEnable(GL_CULL_FACE)
-        glShadeModel(GL_SMOOTH)
-        glLightModelf(GL_LIGHT_MODEL_TWO_SIDE, GL_TRUE)
-        glLightModelf(GL_LIGHT_MODEL_LOCAL_VIEWER, GL_TRUE)
-
-        glEnable(GL_LIGHTING)
-        glEnable(GL_LIGHT0)
-        glLightfv(GL_LIGHT0, GL_AMBIENT, [0.2, 0.2, 0.2, 1.0])
-        glLightfv(GL_LIGHT0, GL_DIFFUSE, [0.8, 0.8, 0.8, 1.0])
-        glLightfv(GL_LIGHT0, GL_SPECULAR, [1.0, 1.0, 1.0, 1.0])
-        glLightfv(GL_LIGHT0, GL_POSITION, [10.0, 10.0, 10.0, 0.0])
-
-        glMaterialfv(GL_FRONT_AND_BACK, GL_SPECULAR, [1.0, 1.0, 1.0, 1.0])
-        glMaterialf(GL_FRONT_AND_BACK, GL_SHININESS, 50.0)
-
-        glEnable(GL_NORMALIZE)
-        glEnable(GL_POLYGON_OFFSET_FILL)
-        glPolygonOffset(1.0, 1.0)
+        init_gl(width, height)
 
     def render(self, frame, time):
-        glClearColor(0.0, 0.0, 0.0, 1.0)
-        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)
+        draw_background(float(wp.length(camera.target - camera.pos)))
 
 
 DistIndex = Callable[[int, int], tuple[int, int] | list[tuple[int, int]]]
