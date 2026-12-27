@@ -114,8 +114,8 @@ class ClothDriver:
                                 material, device=device)
         self.steps = int(steps)
         self.config = SolverConfig(dt=frame_dt / self.steps, iterations=int(iterations), **config)
-        tensors, _ = load_nedw(weights or DEFAULT_WEIGHTS)
-        self.solver = s = NedoSolver(self.model, tensors, self.config, max_steps=self.steps)
+        self._tensors, _ = load_nedw(weights or DEFAULT_WEIGHTS)
+        self.solver = s = NedoSolver(self.model, self._tensors, self.config, max_steps=self.steps)
         d, n = s.device, s.vertex_count
         self.positions, self.velocity = s.positions, s.velocity
         self.inverse_mass = wp.ones(n, dtype=float, device=d)
@@ -177,6 +177,52 @@ class ClothDriver:
         self._led = {}
         self._still = {}
         self.stalled = False
+
+    def remesh(self, faces, origin, positions=None):
+        """Go on with another mesh of the cloth: vertex ``i`` of the new mesh is vertex ``origin[i]`` of the old one,
+        or a copy of it (int [N']; the rest shape follows ``origin``), and ``faces`` (int [T', 3]) are its triangles.
+
+        The model and the solver are made anew from them, with the state of each vertex taken from its origin:
+        positions, velocities, the optimiser's history, the pins and targets; the step scales, the colliders and
+        the capacities of the pair lists are kept. ``positions`` (float [N', 3]), when given, are where the
+        vertices of the new mesh start instead. The frames are captured again at the next one. The host's arrays of
+        positions and inverse masses must follow ``origin`` (and ``positions``) too. It waits for the device.
+        """
+        old, origin = self.solver, np.asarray(origin, dtype=np.int64)
+        self.model = ClothModel(self.model.rest[origin], np.asarray(faces, dtype=np.int32), self.model.material,
+                                device=self.model.device)
+        s = NedoSolver(self.model, self._tensors, self.config, max_steps=self.steps)
+        d = s.device
+
+        def carried(array):
+            return wp.array(array.numpy()[origin], dtype=array.dtype, device=d)
+
+        for name in ("positions", "velocity", "previous_velocity", "candidate", "last_gradient", "last_update",
+                     "target_start", "target_end", "free"):
+            wp.copy(getattr(s, name), carried(getattr(old, name)))
+        wp.copy(s.log_scale, old.log_scale)
+        wp.copy(s.detections, old.detections)
+        for mine, theirs in zip(s.colliders, old.colliders):
+            wp.copy(mine, theirs)
+        s._warned_fast_collider = old._warned_fast_collider
+        if old.broadphase is not None:
+            b, c = old.broadphase, s.broadphase
+            sizes = {name: max(getattr(b, name), getattr(c, name))
+                     for name in ("vt_capacity", "ee_capacity", "entry_capacity", "oversized_capacity")}
+            if any(sizes[name] != getattr(c, name) for name in sizes):
+                s.broadphase = broadphase.Broadphase(self.model, self.config.query_radius,
+                                                     rings=self.config.filter_rings, **sizes)
+                s.incomplete = s.broadphase.incomplete
+                s._allocate_close_lists()
+        self.solver = s
+        self.positions, self.velocity = s.positions, s.velocity
+        self.inverse_mass = carried(self.inverse_mass)
+        self._host = carried(self._host)
+        self._last = carried(self._last)
+        if positions is not None:
+            for array in (s.positions, s.candidate, self._host, self._last):
+                wp.copy(array, wp.array(np.asarray(positions, dtype=np.float32), dtype=wp.vec3, device=d))
+        self._pulling = False  # the new solver's springs start at zero
 
     def _pull_patches(self, grabs, positions):
         """Springs from each pointer to its patch. Nothing is held: a pull is a force, and it is bounded."""

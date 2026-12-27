@@ -125,13 +125,9 @@ class Rig:
         self.ts.slots = [C.ParticleSlot() for _ in range(10)]
         self.fingers = []  # slots of the hand on the screen
         self.spacing = 6.0 / a.resolution
-        self.tris = np.asarray(self.cloth.hostTriIds, dtype=np.int64).copy()
-        from nedo_warp.model import ClothModel
-        rest = self.cloth.restPos.numpy() if hasattr(self.cloth.restPos, "numpy") else np.asarray(self.cloth.restPos)
-        self.model = ClothModel(np.asarray(rest, dtype=np.float32), self.tris.astype(np.int32))
+        self._mesh()
         self.cut = getattr(C, "sphereCut", None) if getattr(C, "sphereFlat", True) else None
         self.dt = getattr(C, "frameTime", None) or getattr(C, "timeStep", 1.0 / 30.0)
-        self.solver = getattr(getattr(self.cloth, "driver", None), "solver", None)
         self.searches_seen = self.searches_total()
         self.prev = self.x()
         self.angle = 0.0       # the sphere's turn about +y since the turn started (committed frames)
@@ -139,6 +135,36 @@ class Rig:
         self.track = None
         self.move_start = None
         self.landed = []       # (frame, what each finger landed on)
+
+    def _mesh(self):
+        """The cloth's mesh, its model and its solver as they are now (a torn cloth changes them, see
+        examples/cloth_nedo.py's Cloth._remesh): ``True`` when they changed since the last call."""
+        changes = getattr(self.cloth, "meshChanges", 0)
+        if getattr(self, "_changes", None) == changes:
+            return False
+        self._changes = changes
+        self.tris = np.asarray(self.cloth.hostTriIds, dtype=np.int64).copy()
+        from nedo_warp.model import ClothModel
+        rest = self.cloth.restPos.numpy() if hasattr(self.cloth.restPos, "numpy") else np.asarray(self.cloth.restPos)
+        self.model = ClothModel(np.asarray(rest, dtype=np.float32), self.tris.astype(np.int32))
+        self.solver = getattr(getattr(self.cloth, "driver", None), "solver", None)
+        return True
+
+    def _follow_mesh(self):
+        """After a change of the mesh: the per-vertex records taken from the vertex each vertex comes from."""
+        if not self._mesh():
+            return
+        origin = getattr(self.cloth, "lastOrigin", None)
+        if origin is None or len(origin) != len(self.x()):
+            origin = np.arange(len(self.x()))
+        origin = np.minimum(origin, len(self.prev) - 1)  # a reset gives back the first vertices
+        self.prev = self.prev[origin]
+        if self.track is not None:
+            for key in ("x0", "r0", "a", "cum", "r", "under", "touch", "over"):
+                self.track[key] = self.track[key][origin]
+        if self.move_start is not None:
+            for key in ("x", "under", "touch", "over", "rho"):
+                self.move_start[key] = self.move_start[key][origin]
 
     # ---------------------------------------------------------------- views and rays
 
@@ -307,6 +333,7 @@ class Rig:
         self.cloth.pre_render()
         self.wp.synchronize()
         ms = 1e3 * (time.perf_counter() - t)
+        self._follow_mesh()
         turned = twist_y(self.sph.dq)
         c0 = self.center()
         self.sph.post_render()
@@ -531,6 +558,7 @@ def sequence(h, a):
         yield from hold("aside", 5, "out")
         wp.synchronize_stream()  # the demos' R key
         h.cloth.reset()
+        h._follow_mesh()  # a torn cloth is whole again
         h.prev = h.x()
         yield from hold("refall", 61)
         yield from to_x(h, 0.0, a.move_speed, "return", a)

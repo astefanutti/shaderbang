@@ -90,7 +90,10 @@ class SolverConfig:
     pairs that share a vertex. The release uses 2, which also leaves a vertex and the faces one edge away
     unprotected; they then cross where the cloth folds sharply (measured on the web demo's scene)."""
     edge_epsilon: float = 1.0e-5
-    """Squared length below which an edge is treated as a point [m^2]."""
+    """Squared length below which an edge is treated as a point in the contact energy [m^2]. The pair search
+    measures every edge as a segment: a pair within the query radius of a short edge but not of its first
+    vertex would otherwise not be listed, the ball lets it close that gap before the next detection, and with
+    ``dat_slide`` the two then cross (``tests/test_broadphase.py::test_short_edge_pair_holds_under_dat``)."""
     contact_radius: float = 0.002
     """Distance below which two cloth primitives repel each other [m]."""
     contact_stiffness: float = 1000.0
@@ -119,6 +122,15 @@ class SolverConfig:
     pushed into other cloth follows about a third of it without lagging more than a centimetre or two
     inside the collider (measured in ``examples/cloth_nedo.py``, ``Cloth._attach``), and every hop of it costs
     a detection."""
+
+    face_edges: bool = False
+    """Keep the edges of the cloth out of the solid of a cut sphere at the start of the iterations: the end under its
+    flat face of an edge that enters the solid through the face (crosses the plane of the face inside its rim) goes
+    straight away from the axis, by at most ``ball_radius`` a step, until the edge crosses the plane a contact
+    radius outside the rim (`_rim_edges`).
+    The truncation keeps the vertices out of the solid, not the edges between them: the rim of a face that widens
+    over cloth lying on the ground, under cloth that lies on the round part, goes between the two ends of an edge,
+    and the edge then runs through the sphere."""
 
     @property
     def ball_radius(self) -> float:
@@ -455,6 +467,75 @@ def _keep_clear(colliders: wp.array[_energy.Collider], positions: wp.array[wp.ve
     points[i] = x
 
 
+@wp.func
+def _face_offset(collider: _energy.Collider, x: wp.vec3):
+    """Height of ``x`` along the outward normal of a cut sphere's face over its plane, and its offset from the axis
+    across that normal."""
+    offset = x - collider.point
+    level = wp.dot(offset, collider.normal) - collider.cut
+    return level, offset - wp.dot(offset, collider.normal) * collider.normal
+
+
+@wp.kernel(enable_backward=False)
+def _rim_edges(colliders: wp.array[_energy.Collider], edges: wp.array2d[wp.int32], points: wp.array[wp.vec3],
+               ball: float, push: wp.array[float]):
+    """For each edge that crosses the plane of a cut sphere's face inside its rim (one end under the face, the other
+    above its plane and outside the sphere: the edge runs through the solid), how far its end under the face must
+    go straight away from the axis for the edge to cross the plane a contact radius outside the rim; the most over
+    the edges of each vertex, never past that circle (`_rim_apply`), and never more than ``ball`` in a step: one
+    hop of the contact step goes no farther, and a longer push is sure to ask for a new search and another hop of
+    the whole cloth."""
+    e = wp.tid()
+    for c in range(colliders.shape[0]):
+        collider = colliders[c]
+        if collider.kind != _energy.COLLIDER_CUT_SPHERE or collider.cut >= collider.radius:
+            continue
+        rim = wp.sqrt(wp.max(collider.radius * collider.radius - collider.cut * collider.cut, 0.0))
+        low = edges[e, 0]
+        high = edges[e, 1]
+        level_low, across_low = _face_offset(collider, points[low])
+        level_high, across_high = _face_offset(collider, points[high])
+        if level_low <= 0.0:
+            low = edges[e, 1]
+            high = edges[e, 0]
+            level_low, across_low = _face_offset(collider, points[low])
+            level_high, across_high = _face_offset(collider, points[high])
+        if level_low <= 0.0 or level_high >= 0.0:
+            continue  # both on one side of the plane, or one on it
+        if wp.length(points[high] - collider.point) <= collider.radius:
+            continue  # the end above the plane is on the face (within rounding): the edge lies along it
+        s = level_low / (level_low - level_high)  # of the way from the end under the face to the plane
+        across = across_low + s * (across_high - across_low)
+        reach = rim + collider.contact_radius
+        spread = wp.length(across_low)
+        if wp.length_sq(across) >= rim * rim or spread == 0.0 or spread >= reach:
+            continue
+        out = across_low / spread
+        # the crossing goes along `out` by (1 - s) times the move of the end under the face: onto the circle `reach`;
+        # with the other end outside the sphere, farther from the axis than the rim, that is no farther than the
+        # end's own way to that circle
+        along = wp.dot(across, out)
+        moved = -along + wp.sqrt(wp.max(along * along - wp.length_sq(across) + reach * reach, 0.0))
+        wp.atomic_max(push, low, wp.min(wp.min(moved / wp.max(1.0 - s, 1.0e-6), reach - spread), ball))
+
+
+@wp.kernel(enable_backward=False)
+def _rim_apply(colliders: wp.array[_energy.Collider], push: wp.array[float], points: wp.array[wp.vec3]):
+    """Move each point by its `_rim_edges` push, straight away from the axis of the cut sphere."""
+    i = wp.tid()
+    distance = push[i]
+    if distance <= 0.0:
+        return
+    push[i] = 0.0
+    for c in range(colliders.shape[0]):
+        collider = colliders[c]
+        if collider.kind == _energy.COLLIDER_CUT_SPHERE and collider.cut < collider.radius:
+            level, across = _face_offset(collider, points[i])
+            if wp.length_sq(across) > 0.0:
+                points[i] = points[i] + distance * wp.normalize(across)
+            return
+
+
 @wp.kernel(enable_backward=False)
 def _hop_again(candidate: wp.array[wp.vec3], applied: wp.array[wp.vec3], colliders: wp.array[_energy.Collider],
                again: wp.array[wp.int32]):
@@ -589,6 +670,7 @@ class NedoSolver:
         self.displacement, self.anchor, self.target, self.scratch = vectors(), vectors(), vectors(), vectors()
         self.target_start, self.target_end = wp.clone(model.rest_wp), wp.clone(model.rest_wp)
         self.fractions = wp.ones(n, dtype=float, device=d)
+        self._push = wp.zeros(n, dtype=float, device=d)
         self.free = wp.ones(n, dtype=wp.int32, device=d)
         self.attach_stiffness = wp.zeros(n, dtype=float, device=d)
         self.log_scale = wp.full(3, math.log(c.initial_scale), dtype=float, device=d)
@@ -607,7 +689,7 @@ class NedoSolver:
         self.broadphase = None
         if c.self_contact:
             from .broadphase import Broadphase
-            self.broadphase = Broadphase(model, c.query_radius, rings=c.filter_rings, edge_epsilon=c.edge_epsilon,
+            self.broadphase = Broadphase(model, c.query_radius, rings=c.filter_rings,
                                          vt_capacity=c.vt_capacity or None, ee_capacity=c.ee_capacity or None)
         self.incomplete = self.broadphase.incomplete if self.broadphase else wp.zeros(1, dtype=wp.int32, device=d)
         """1 while the pair lists in use miss pairs (a capacity overflowed in the last detection): nothing moves."""
@@ -679,8 +761,7 @@ class NedoSolver:
                      oversized_capacity=grown(b.oversized_capacity, int(oversized.max())))
         if all(sizes[name] == getattr(b, name) for name in sizes):
             return False
-        self.broadphase = Broadphase(self.model, c.query_radius, rings=c.filter_rings, edge_epsilon=c.edge_epsilon,
-                                     **sizes)
+        self.broadphase = Broadphase(self.model, c.query_radius, rings=c.filter_rings, **sizes)
         self.incomplete = self.broadphase.incomplete
         self._allocate_close_lists()
         self._graphs = {}
@@ -835,6 +916,10 @@ class NedoSolver:
                           _INIT_MODES[c.initialization], self.inertial, self.guess, self.candidate], device=d)
         if c.collider_truncation:  # the iterations start outside the colliders, even one that moved over the cloth
             wp.launch(_keep_clear, dim=n, inputs=[colliders, self.positions, self.guess, c.contact_radius], device=d)
+            if c.face_edges:
+                wp.launch(_rim_edges, dim=self.model.edge_count,
+                          inputs=[colliders, self.model.edges_wp, self.guess, c.ball_radius, self._push], device=d)
+                wp.launch(_rim_apply, dim=n, inputs=[colliders, self._push, self.guess], device=d)
         if contact:
             wp.capture_if(self.refresh, on_true=self._detect)
             # The way to the start of the iterations, in hops that each stay inside the ball of the last

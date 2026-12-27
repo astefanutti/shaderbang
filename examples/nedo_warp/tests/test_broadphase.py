@@ -181,6 +181,9 @@ def check_against_reference(broadphase, positions, *, label, tolerance=TOLERANCE
         positions, model.faces, model.edges, radius, broadphase.rings, broadphase.edge_epsilon)
     summary = broadphase.summary()
     assert not summary["incomplete"], f"{label}: incomplete detection {summary}"
+    coarse = int(broadphase.coarse_start.numpy()[-1])
+    assert coarse <= broadphase.coarse_capacity, \
+        f"{label}: {coarse} coarse entries, room for {broadphase.coarse_capacity}"
     got_vt, got_ee = broadphase.pairs()
     assert summary["vt"] == len(got_vt) and summary["ee"] == len(got_ee)
 
@@ -432,6 +435,57 @@ def test_degenerate_primitives():
         found.append(set(map(tuple, broadphase.pairs()[1].tolist())))
     assert found[0] != found[1], "the short edges should change the EE set"
     return len(found[0]), len(found[1]), len(found[0] ^ found[1])
+
+
+def test_short_edge_within_the_radius():
+    """A short edge is measured as a segment by default: an edge of 3.1 mm and one 15.2 mm from it (18.0 mm from its
+    first vertex) are a pair at a radius of 18 mm, which DAT's ball (15.3 mm of approach) needs. With the release's
+    edge_epsilon (1e-5: edges up to 3.16 mm are their first vertex) the pair is missing."""
+    mm = 1.0e-3
+    bx, by = 16.5 * mm, 7.25 * mm
+    rest = np.array([[0.0, 0.0, 0.0], [3.1 * mm, 0.0, 0.0], [1.55 * mm, -30 * mm, 0.0],
+                     [bx, by, -30 * mm], [bx, by, 30 * mm], [bx + 30 * mm, by, 0.0]])
+    faces = np.array([[0, 1, 2], [3, 4, 5]], dtype=np.int32)
+    model = ClothModel(rest, faces)
+    short = int(np.flatnonzero((model.edges[:, 0] == 0) & (model.edges[:, 1] == 1))[0])
+    other = int(np.flatnonzero((model.edges[:, 0] == 3) & (model.edges[:, 1] == 4))[0])
+    listed = []
+    for kwargs in ({}, {"edge_epsilon": 1.0e-5}):
+        broadphase = Broadphase(model, 0.018, rings=1, **kwargs)
+        broadphase.detect(wp.array(rest, dtype=wp.vec3))
+        check_against_reference(broadphase, rest, label=f"short edge {kwargs}")
+        listed.append((min(short, other), max(short, other)) in set(map(tuple, broadphase.pairs()[1].tolist())))
+    assert listed == [True, False], listed
+    return listed
+
+
+def test_short_edge_pair_holds_under_dat():
+    """What the missing pair costs: two triangles, an edge of 3.1 mm of one 15.26 mm from an edge of the other (18.2
+    mm from its first vertex), each triangle sent 7.633 mm at the other, inside DAT's ball of 7.65 mm (no vertex
+    reaches it, so no new search). Eight projections with the slide, as the predictor's hops make them: with the
+    default search the two stay apart; with the release's edge_epsilon (1e-5) the short edge goes through the other
+    triangle (the vertex-triangle pairs of its far vertex alone do not hold it)."""
+    from nedo_warp import dat, diagnostics
+    mm = 1.0e-3
+    start = np.array([[18.2, 1.1, 0.1], [15.26, 0.0, 0.0], [18.7, -13.0, -13.1],
+                      [0.0, 0.0, -0.4], [0.0, 0.0, 14.8], [14.7, 27.8, 5.3]]) * mm
+    step = np.zeros_like(start)
+    step[:3, 0], step[3:, 0] = -7.633 * mm, 7.633 * mm
+    model = ClothModel(start, np.array([[0, 1, 2], [3, 4, 5]], dtype=np.int32))
+    origin = wp.array(start, dtype=wp.vec3)
+    proposed = wp.array(start + step, dtype=wp.vec3)
+    crossed = []
+    for kwargs in ({}, {"edge_epsilon": 1.0e-5}):
+        broadphase = Broadphase(model, 0.018, rings=1, **kwargs)
+        broadphase.detect(origin)
+        projection = dat.DAT(model, query_radius=0.018, gamma=0.85, slide=True)
+        positions = wp.clone(origin)
+        for _ in range(8):
+            projection.project(proposed, positions, origin, broadphase, positions)
+            assert int(projection.refresh.numpy()[0]) == 0
+        crossed.append(len(diagnostics.find_intersections(positions.numpy(), model)) > 0)
+    assert crossed == [False, True], crossed
+    return crossed
 
 
 def test_overflow_is_counted():
@@ -845,6 +899,78 @@ def test_all_primitives_oversized():
     assert counts[0] > 0 and counts[1] > 0, counts
     return counts
 
+
+def test_oversized_levels():
+    """Oversized primitives of every size from a few cells to tens of metres among grid primitives: a crumpled sheet
+    with 4, 40 or 120 of its vertices pulled out along random directions by 0.1 to 60 m. Each state is detected with
+    the lists read whole while they are short (the default) and, with that limit at 0, through the coarse levels,
+    many at once (few primitives on a level: read from the level's list; many: through its cells). Exact both ways,
+    with no pair twice although a primitive is in several cells of its level and the levels share buckets."""
+    import nedo_warp.broadphase as module
+
+    rest, _ = grid_mesh(14, 14, SPACING)
+    results = []
+    default = module._SHORT_LIST
+    try:
+        for short_list in (default, 0):
+            module._SHORT_LIST = short_list
+            for pulled_count in (4, 40, 120):
+                positions, faces = crumpled(14, 7)
+                rng = np.random.default_rng(3)
+                x = positions.astype(np.float64)
+                pulled = rng.choice(len(x), pulled_count, replace=False)
+                directions = rng.normal(size=(pulled_count, 3))
+                directions /= np.linalg.norm(directions, axis=1, keepdims=True)
+                x[pulled] += directions * np.exp(rng.uniform(np.log(0.1), np.log(60.0), size=pulled_count))[:, None]
+                x = x.astype(np.float32)
+                model, broadphase = make(rest, faces, 0.02)
+                broadphase.detect(wp.array(x, dtype=wp.vec3))
+                counts = check_against_reference(broadphase, x,
+                                                 label=f"oversized, {pulled_count} pulled, short list {short_list}")
+                listed = [int(v) for v in broadphase.oversized_counts.numpy()]
+                per_level = broadphase.level_counts.numpy().reshape(2, -1)
+                used = [int((row > 0).sum()) for row in per_level]
+                if max(listed) > short_list:
+                    assert [int(row.sum()) for row in per_level] == listed, (per_level, listed)
+                    assert min(used) >= (2 if pulled_count < 10 else 5), per_level  # each kind on several levels
+                else:
+                    assert max(used) == 0, per_level  # read whole: no level
+                assert counts[0] > 0 and counts[1] > 0, counts
+                results.append((short_list, pulled_count, listed, counts, used))
+    finally:
+        module._SHORT_LIST = default
+    return results
+
+
+
+def test_left_out_edges_on_the_levels():
+    """Oversized lists past their capacity with the coarse levels on: the oversized edges the full list leaves out
+    were not binned, so their query starts on the first level, where a box of 70 m covers about 1.6e8 cells of
+    12.8 cm. On CUDA (16 lanes a query) that count times the lanes is past int32; counted in floating point, the query
+    reads the level's own list instead of walking the cells, and the (incomplete) search ends at once (about 1 ms on
+    an RTX 5090). With an int32 count the query walks the cells instead: a regression shows as a hang."""
+    rest, faces = grid_mesh(30, 30, SPACING)
+    model, broadphase = make(rest, faces, 0.02, oversized_capacity=300)
+    x = rest.astype(np.float64)
+    rng = np.random.default_rng(5)
+    chosen = rng.choice(len(x), 100, replace=False)
+    short, long = chosen[:60], chosen[60:]
+    directions = rng.normal(size=(len(short), 3))
+    directions /= np.linalg.norm(directions, axis=1, keepdims=True)
+    x[short] += directions * rng.uniform(0.25, 0.35, size=len(short))[:, None]  # edges on the first levels
+    x[long] += 70.0 * rng.choice([-1.0, 1.0], size=(len(long), 3))  # boxes of about 70 m along every axis
+    broadphase.detect(wp.array(rest.astype(np.float32), dtype=wp.vec3))  # load the kernels
+    wp.synchronize()
+    positions = wp.array(x.astype(np.float32), dtype=wp.vec3)
+    start = time.perf_counter()
+    broadphase.detect(positions)
+    wp.synchronize()
+    seconds = time.perf_counter() - start
+    listed = [int(v) for v in broadphase.oversized_counts.numpy()]
+    assert broadphase.summary()["incomplete"], listed  # the lists overflowed: the search says so
+    assert int(broadphase.level_top.numpy()[1]) > 0, "the coarse levels were not used"
+    assert seconds < 0.5, f"{seconds:.2f} s for one search ({listed} oversized, room for 300)"
+    return round(1e3 * seconds, 2), listed
 
 def test_aliased_wide_boxes():
     """Wide boxes (max_span 8, 12 mm cells) in a 2-bucket table: every primitive meets the same bucket many times."""

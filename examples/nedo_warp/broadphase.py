@@ -13,10 +13,13 @@
 # as the largest primitive, in a 64^3 periodic hash; here every primitive is
 # inserted in each cell its box overlaps (cells sized from the rest mesh, a
 # hashed table without periodic aliasing), queries report each pair once by a
-# reference-cell rule, unusually large primitives go to a separate list that
-# every query scans, and the pair lists are flat arrays with a device count
+# reference-cell rule, unusually large primitives go to a separate list (read
+# whole while it is short, else through coarser levels of cells), and the pair
+# lists are flat arrays with a device count
 # that saturates instead of wrapping. segment_distance also takes the minimum
-# with the four endpoint-to-segment distances (nearly parallel edges).
+# with the four endpoint-to-segment distances (nearly parallel edges), and by
+# default measures every edge as a segment (the release replaces an edge of
+# squared length at most 1e-5 by its first vertex).
 
 """Vertex-triangle (VT) and edge-edge (EE) pair detection within a query radius.
 
@@ -25,9 +28,12 @@ The pair set is exactly:
 - VT ``(v, f)``: ``v`` is not a vertex of face ``f``, the distance from ``v`` to the triangle is below the query
   radius, and no vertex of ``f`` lies within ``rings - 1`` edge hops of ``v``.
 - EE ``(e1, e2)`` with ``e1 < e2``, each unordered couple once: the edges share no vertex, the segment distance is
-  below the query radius (an edge whose squared length is at most ``edge_epsilon`` is replaced by its first
-  vertex, as ``segment_distance`` of the release does), and no endpoint of ``e1`` lies within ``rings - 1`` hops of
-  an endpoint of ``e2``.
+  below the query radius, and no endpoint of ``e1`` lies within ``rings - 1`` hops of an endpoint of ``e2``. With
+  ``edge_epsilon > 0`` an edge whose squared length is at most that is replaced by its first vertex, as
+  ``segment_distance`` of the release does with 1e-5: the pair of such an edge with another that is within the
+  radius of it but not of that vertex is then missing (an edge of 3.1 mm and one 15.2 mm from it, 18.0 mm from
+  its first vertex, at a radius of 18 mm: ``tests/test_broadphase.py::test_short_edge_within_the_radius``), and
+  DAT can then let the two cross (``test_short_edge_pair_holds_under_dat``).
 - A primitive with a non-finite coordinate, or one above ``1e4`` in magnitude, takes no part.
 
 The distances are float32 values compared with the radius. A pair within a few float32 roundings of the radius
@@ -42,12 +48,18 @@ CUDA graph):
 1. Each face and each edge gets its axis-aligned box. A primitive whose box spans at most ``max_span`` cells along
    every axis is inserted in every cell its box overlaps (a counting sort into a hashed table of buckets); a larger
    one goes to an "oversized" list. The cell size comes from the rest mesh and the query radius, so a stretched
-   primitive never enlarges the cells of the others.
+   primitive never enlarges the cells of the others. When an oversized list holds more than ``_SHORT_LIST``
+   primitives, the listed primitives are also inserted, the same way, in a second hashed table of coarse levels:
+   level ``l`` has cells ``2^l`` times as wide, and a primitive goes to the first level on which its box spans at
+   most ``max(max_span, 2)`` cells along every axis.
 2. A query (a vertex for VT, an edge for EE) visits the cells overlapped by its own box inflated by the radius.
    A candidate primitive is examined only in the cell that contains the lowest corner of the intersection of the
    two boxes: that cell is overlapped by both boxes, so the candidate is examined exactly once. Two cells that share
-   a bucket only cost extra reads. Each query also scans the oversized list. On a CUDA device a query is shared by
-   ``QUERY_LANES`` threads, each taking every ``QUERY_LANES``-th candidate of each cell and of the oversized list.
+   a bucket only cost extra reads. Each query also reads the short oversized lists whole, or else visits, by the
+   same rule, its cells on each coarse level that holds any primitive (an oversized edge: on its own level, the
+   oversized edges of larger id; on the levels above, all of them), and reads a level that holds few primitives
+   from that level's own list. On a CUDA device a query is shared by ``QUERY_LANES`` threads, each taking every
+   ``QUERY_LANES``-th candidate of each cell and list.
 3. Candidates pass the box gap test, the incidence test, the topological filter and the exact distance test, in
    this order. Survivors are appended to flat pair lists through a device counter.
 
@@ -89,6 +101,13 @@ roundings of the radius is listed: the solver needs nothing material of those pa
 
 COORDINATE_LIMIT = wp.constant(1.0e4)
 """Primitives with a coordinate above this magnitude (or not finite) take no part in the detection."""
+
+_COARSE_BUCKETS = 8
+"""Buckets of the coarse levels' table per primitive the oversized lists can hold, of each kind."""
+
+_SHORT_LIST = 256
+"""Oversized lists of at most this many primitives of each kind are read whole by every query, and not binned into
+the coarse levels: binning has a fixed cost that a short list does not repay."""
 
 _ROUNDING = wp.constant(4.8e-7)
 """Relative widening of the query boxes, four float32 ulps: the box tests must never reject a pair that the exact
@@ -392,6 +411,153 @@ def _scatter(prim_lo: wp.array(dtype=wp.vec3), prim_hi: wp.array(dtype=wp.vec3),
                    bucket_count, entries, entry_capacity, overflow)
 
 
+@wp.func
+def _coarse_bucket(ix: int, iy: int, iz: int, level: int, mask: wp.uint32):
+    """Bucket of a cell of a coarse level: `_bucket`'s hash with the level mixed in."""
+    h = (wp.uint32(ix) * wp.uint32(0x8DA6B343) + wp.uint32(iy) * wp.uint32(0xD8163841)
+         + wp.uint32(iz) * wp.uint32(0xCB1AB31F) + wp.uint32(level) * wp.uint32(0x9E3779B1))
+    h = h ^ (h >> wp.uint32(16))
+    h = h * wp.uint32(0x85EBCA6B)
+    h = h ^ (h >> wp.uint32(13))
+    return int(h & mask)
+
+
+@wp.func
+def _first_in_coarse_box(c0: wp.vec3i, span: wp.vec3i, n: int, level: int, bucket: int, mask: wp.uint32):
+    """`_first_in_box` for the cells of a coarse level, walked in the same order without its divisions: a box there
+    spans up to ``coarse_span`` cells along each axis, and this runs for every one of them."""
+    m = int(0)
+    for mz in range(span[2]):
+        for my in range(span[1]):
+            for mx in range(span[0]):
+                if m >= n:
+                    return True
+                if _coarse_bucket(c0[0] + mx, c0[1] + my, c0[2] + mz, level, mask) == bucket:
+                    return False
+                m += 1
+    return True
+
+
+@wp.func
+def _coarse_level(lo: wp.vec3, hi: wp.vec3, coarse_inv: wp.array(dtype=float), levels: int, max_span: int):
+    """The first coarse level whose cells a box spans at most ``max_span`` of along every axis (the last one if
+    none: a box within the coordinate limit spans at most two of its cells)."""
+    level = int(1)
+    while level < levels:
+        inv = coarse_inv[level]
+        span = _cell(hi, inv) - _cell(lo, inv) + wp.vec3i(1)
+        if span[0] <= max_span and span[1] <= max_span and span[2] <= max_span:
+            return level
+        level += 1
+    return levels
+
+
+@wp.kernel
+def _coarse_reset(over_count: wp.array(dtype=wp.int32), over_capacity: int, short_list: int,
+                  level_counts: wp.array(dtype=wp.int32), level_top: wp.array(dtype=wp.int32),
+                  listed: wp.array(dtype=wp.int32)):
+    """Empty coarse levels, and ``listed`` set when an oversized list holds more than ``short_list`` primitives:
+    both kinds are then binned into them (else the queries read the lists whole)."""
+    i = wp.tid()
+    level_counts[i] = 0
+    if i < 2:
+        level_top[i] = 0
+    if i == 0:
+        longest = wp.max(wp.min(over_count[0], over_capacity), wp.min(over_count[1], over_capacity))
+        listed[0] = wp.where(longest > short_list, 1, 0)
+
+
+@wp.kernel
+def _bin_coarse(face_lo: wp.array(dtype=wp.vec3), face_hi: wp.array(dtype=wp.vec3), edge_lo: wp.array(dtype=wp.vec3),
+                edge_hi: wp.array(dtype=wp.vec3), over_list: wp.array(dtype=wp.int32),
+                over_count: wp.array(dtype=wp.int32), over_capacity: int, coarse_inv: wp.array(dtype=float),
+                levels: int, max_span: int, mask: wp.uint32, table_size: int, face_level: wp.array(dtype=wp.int32),
+                edge_level: wp.array(dtype=wp.int32), level_counts: wp.array(dtype=wp.int32),
+                level_top: wp.array(dtype=wp.int32), coarse_count: wp.array(dtype=wp.int32)):
+    """The level of each listed oversized primitive (faces, then edges), and its cells' counts in the coarse table."""
+    t = wp.tid()
+    kind = t // over_capacity
+    k = t - kind * over_capacity
+    if k >= wp.min(over_count[kind], over_capacity):
+        return
+    prim = over_list[t]
+    lo = face_lo[prim]
+    hi = face_hi[prim]
+    if kind == 1:
+        lo = edge_lo[prim]
+        hi = edge_hi[prim]
+    level = _coarse_level(lo, hi, coarse_inv, levels, max_span)
+    if kind == 0:
+        face_level[prim] = level
+    else:
+        edge_level[prim] = level
+    wp.atomic_add(level_counts, kind * (levels + 1) + level, 1)
+    wp.atomic_max(level_top, kind, level)
+    inv = coarse_inv[level]
+    c0 = _cell(lo, inv)
+    span = _cell(hi, inv) - c0 + wp.vec3i(1)
+    n = int(0)
+    for iz in range(span[2]):
+        for iy in range(span[1]):
+            for ix in range(span[0]):
+                b = _coarse_bucket(c0[0] + ix, c0[1] + iy, c0[2] + iz, level, mask)
+                if _first_in_coarse_box(c0, span, n, level, b, mask):
+                    wp.atomic_add(coarse_count, kind * table_size + b, 1)
+                n += 1
+
+
+@wp.kernel
+def _level_starts(level_counts: wp.array(dtype=wp.int32), level_start: wp.array(dtype=wp.int32),
+                  level_fill: wp.array(dtype=wp.int32)):
+    """Where each level's own list starts (faces' levels, then edges'), one thread."""
+    total = int(0)
+    for j in range(level_counts.shape[0]):
+        level_start[j] = total
+        level_fill[j] = 0
+        total += level_counts[j]
+
+
+@wp.kernel
+def _scatter_coarse(face_lo: wp.array(dtype=wp.vec3), face_hi: wp.array(dtype=wp.vec3),
+                    edge_lo: wp.array(dtype=wp.vec3), edge_hi: wp.array(dtype=wp.vec3),
+                    over_list: wp.array(dtype=wp.int32), over_count: wp.array(dtype=wp.int32), over_capacity: int,
+                    coarse_inv: wp.array(dtype=float), mask: wp.uint32, table_size: int,
+                    face_level: wp.array(dtype=wp.int32), edge_level: wp.array(dtype=wp.int32),
+                    coarse_start: wp.array(dtype=wp.int32), coarse_count: wp.array(dtype=wp.int32),
+                    coarse_entries: wp.array(dtype=wp.int32), coarse_capacity: int, levels: int,
+                    level_start: wp.array(dtype=wp.int32), level_fill: wp.array(dtype=wp.int32),
+                    level_list: wp.array(dtype=wp.int32)):
+    t = wp.tid()
+    kind = t // over_capacity
+    k = t - kind * over_capacity
+    if k >= wp.min(over_count[kind], over_capacity):
+        return
+    prim = over_list[t]
+    lo = face_lo[prim]
+    hi = face_hi[prim]
+    level = face_level[prim]
+    if kind == 1:
+        lo = edge_lo[prim]
+        hi = edge_hi[prim]
+        level = edge_level[prim]
+    j = kind * (levels + 1) + level
+    level_list[level_start[j] + wp.atomic_add(level_fill, j, 1)] = prim
+    inv = coarse_inv[level]
+    c0 = _cell(lo, inv)
+    span = _cell(hi, inv) - c0 + wp.vec3i(1)
+    n = int(0)
+    for iz in range(span[2]):
+        for iy in range(span[1]):
+            for ix in range(span[0]):
+                b = _coarse_bucket(c0[0] + ix, c0[1] + iy, c0[2] + iz, level, mask)
+                if _first_in_coarse_box(c0, span, n, level, b, mask):
+                    slot = (coarse_start[kind * table_size + b]
+                            + wp.atomic_sub(coarse_count, kind * table_size + b, 1) - 1)
+                    if slot < coarse_capacity:  # never false: the capacity holds coarse_span^3 cells a primitive
+                        coarse_entries[slot] = prim
+                n += 1
+
+
 # ---------------------------------------------------------------------------------------------------------------------
 # Prefix sum (block scans, a scan of the block sums in one block, then a per-element fix-up)
 # ---------------------------------------------------------------------------------------------------------------------
@@ -514,12 +680,18 @@ def _query_kernels(lanes: int):
                   bucket_start: wp.array(dtype=wp.int32), entries: wp.array(dtype=wp.int32), entry_capacity: int,
                   inv_cell: float, mask: wp.uint32, radius: float, pad: float,
                   over_list: wp.array(dtype=wp.int32), over_count: wp.array(dtype=wp.int32), over_capacity: int,
+                  face_level: wp.array(dtype=wp.int32), coarse_start: wp.array(dtype=wp.int32),
+                  coarse_entries: wp.array(dtype=wp.int32), coarse_capacity: int, coarse_mask: wp.uint32,
+                  coarse_inv: wp.array(dtype=float), levels: int, level_counts: wp.array(dtype=wp.int32),
+                  level_top: wp.array(dtype=wp.int32), level_start: wp.array(dtype=wp.int32),
+                  level_list: wp.array(dtype=wp.int32),
                   use_filter: int, near_offsets: wp.array(dtype=wp.int32), near: wp.array(dtype=wp.int32),
                   vt_vertex: wp.array(dtype=wp.int32), vt_face: wp.array(dtype=wp.int32),
                   pair_counts: wp.array(dtype=wp.int32), vt_capacity: int):
         """``LANES`` threads per vertex: thread ``t`` takes the candidates ``t % LANES``, ``t % LANES + LANES``, ...
-        of every cell and of the oversized list of vertex ``t // LANES``. The tests are those of one thread per vertex,
-        so the pair set is the same; the filter reads the CSR lists (a copy in registers would cost the registers)."""
+        of every cell (of the grid and of the coarse levels) of vertex ``t // LANES``. The tests are those of one
+        thread per vertex, so the pair set is the same; the filter reads the CSR lists (a copy in registers would cost
+        the registers)."""
         t = wp.tid()
         v = t // LANES
         lane = t - v * LANES
@@ -562,16 +734,69 @@ def _query_kernels(lanes: int):
                             if n == _PAIR_BUFFER:
                                 _flush_vt(v, buffer, n, vt_vertex, vt_face, pair_counts, vt_capacity)
                                 n = 0
-        for k in range(lane, wp.min(over_count[0], over_capacity), LANES):
-            f = over_list[k]
-            if _box_gap_sq(p, p, face_lo[f], face_hi[f]) >= reach_sq:
+        # Oversized faces: read from the list while it is short (no level then); else the cells of their own coarse
+        # level, by the same rule, and a level that holds no more faces than the lanes can take in one pass over the
+        # cells the query covers from its own list.
+        if level_top[0] == 0:
+            for k in range(lane, wp.min(over_count[0], over_capacity), LANES):
+                f = over_list[k]
+                if _box_gap_sq(p, p, face_lo[f], face_hi[f]) >= reach_sq:
+                    continue
+                if _accept_vt(v, p, f, positions, faces, use_filter, near_offsets, near, radius_sq):
+                    buffer[n] = f
+                    n += 1
+                    if n == _PAIR_BUFFER:
+                        _flush_vt(v, buffer, n, vt_vertex, vt_face, pair_counts, vt_capacity)
+                        n = 0
+        for level in range(1, level_top[0] + 1):
+            count = level_counts[level]
+            if count == 0:
                 continue
-            if _accept_vt(v, p, f, positions, faces, use_filter, near_offsets, near, radius_sq):
-                buffer[n] = f
-                n += 1
-                if n == _PAIR_BUFFER:
-                    _flush_vt(v, buffer, n, vt_vertex, vt_face, pair_counts, vt_capacity)
-                    n = 0
+            inv = coarse_inv[level]
+            d0 = _cell(qlo, inv)
+            d1 = _cell(qhi, inv)
+            # The cells counted in floating point, as in the edges' query (an int32 product can wrap).
+            cells = float(d1[0] - d0[0] + 1) * float(d1[1] - d0[1] + 1) * float(d1[2] - d0[2] + 1)
+            if float(count) <= float(LANES) * cells:
+                first = level_start[level]
+                for k in range(first + lane, first + count, LANES):
+                    f = level_list[k]
+                    if _box_gap_sq(p, p, face_lo[f], face_hi[f]) >= reach_sq:
+                        continue
+                    if _accept_vt(v, p, f, positions, faces, use_filter, near_offsets, near, radius_sq):
+                        buffer[n] = f
+                        n += 1
+                        if n == _PAIR_BUFFER:
+                            _flush_vt(v, buffer, n, vt_vertex, vt_face, pair_counts, vt_capacity)
+                            n = 0
+                continue
+            for iz in range(d0[2], d1[2] + 1):
+                for iy in range(d0[1], d1[1] + 1):
+                    for ix in range(d0[0], d1[0] + 1):
+                        b = _coarse_bucket(ix, iy, iz, level, coarse_mask)
+                        begin = wp.min(coarse_start[b], coarse_capacity)
+                        end = wp.min(coarse_start[b + 1], coarse_capacity)
+                        for k in range(begin + lane, end, LANES):
+                            f = coarse_entries[k]
+                            if face_level[f] != level:
+                                continue
+                            flo = face_lo[f]
+                            fhi = face_hi[f]
+                            corner = wp.max(qlo, flo)
+                            upper = wp.min(qhi, fhi)
+                            if corner[0] > upper[0] or corner[1] > upper[1] or corner[2] > upper[2]:
+                                continue
+                            rc = _cell(corner, inv)
+                            if rc[0] != ix or rc[1] != iy or rc[2] != iz:
+                                continue
+                            if _box_gap_sq(p, p, flo, fhi) >= reach_sq:
+                                continue
+                            if _accept_vt(v, p, f, positions, faces, use_filter, near_offsets, near, radius_sq):
+                                buffer[n] = f
+                                n += 1
+                                if n == _PAIR_BUFFER:
+                                    _flush_vt(v, buffer, n, vt_vertex, vt_face, pair_counts, vt_capacity)
+                                    n = 0
         if n > 0:
             _flush_vt(v, buffer, n, vt_vertex, vt_face, pair_counts, vt_capacity)
 
@@ -582,6 +807,11 @@ def _query_kernels(lanes: int):
                   entries: wp.array(dtype=wp.int32), entry_capacity: int, table_offset: int, inv_cell: float,
                   mask: wp.uint32, radius: float, pad: float, epsilon: float,
                   over_list: wp.array(dtype=wp.int32), over_count: wp.array(dtype=wp.int32), over_capacity: int,
+                  edge_level: wp.array(dtype=wp.int32), coarse_start: wp.array(dtype=wp.int32),
+                  coarse_entries: wp.array(dtype=wp.int32), coarse_capacity: int, coarse_mask: wp.uint32,
+                  coarse_offset: int, coarse_inv: wp.array(dtype=float), levels: int,
+                  level_counts: wp.array(dtype=wp.int32), level_top: wp.array(dtype=wp.int32),
+                  level_start: wp.array(dtype=wp.int32), level_list: wp.array(dtype=wp.int32),
                   use_filter: int, near_offsets: wp.array(dtype=wp.int32), near: wp.array(dtype=wp.int32),
                   ee_first: wp.array(dtype=wp.int32), ee_second: wp.array(dtype=wp.int32),
                   pair_counts: wp.array(dtype=wp.int32), ee_capacity: int):
@@ -637,20 +867,80 @@ def _query_kernels(lanes: int):
                                 if n == _PAIR_BUFFER:
                                     _flush_ee(e, buffer, n, ee_first, ee_second, pair_counts, ee_capacity)
                                     n = 0
-        # Oversized edges: every one for a grid edge; only those with a larger id for an oversized edge.
-        for k in range(lane, wp.min(over_count[1], over_capacity), LANES):
-            e2 = over_list[over_capacity + k]
-            if state == 2 and e2 <= e:
+        # Oversized edges, from the list while it is short, else through the cells of their own coarse level: every
+        # one for a grid edge; for an oversized edge, those with a larger id (on the levels: of its own level, and
+        # every one of the levels above, a pair of two levels being the lower one's to find).
+        if level_top[1] == 0:
+            for k in range(lane, wp.min(over_count[1], over_capacity), LANES):
+                e2 = over_list[over_capacity + k]
+                if state == 2 and e2 <= e:
+                    continue
+                if _box_gap_sq(lo, hi, edge_lo[e2], edge_hi[e2]) >= reach_sq:
+                    continue
+                if _accept_ee(a, b, p, q, e2, positions, edges, use_filter, near_offsets, near,
+                              radius, radius_sq, epsilon):
+                    buffer[n] = e2
+                    n += 1
+                    if n == _PAIR_BUFFER:
+                        _flush_ee(e, buffer, n, ee_first, ee_second, pair_counts, ee_capacity)
+                        n = 0
+        own = int(0)
+        if state == 2:
+            own = edge_level[e]
+        for level in range(wp.max(own, 1), level_top[1] + 1):
+            count = level_counts[levels + 1 + level]
+            if count == 0:
                 continue
-            if _box_gap_sq(lo, hi, edge_lo[e2], edge_hi[e2]) >= reach_sq:
+            inv = coarse_inv[level]
+            d0 = _cell(qlo, inv)
+            d1 = _cell(qhi, inv)
+            # The cells counted in floating point: an oversized edge that the full list left out (a search
+            # flagged incomplete) starts from a level its box spans billions of cells of, which wraps an int32.
+            cells = float(d1[0] - d0[0] + 1) * float(d1[1] - d0[1] + 1) * float(d1[2] - d0[2] + 1)
+            if float(count) <= float(LANES) * cells:
+                first = level_start[levels + 1 + level]
+                for k in range(first + lane, first + count, LANES):
+                    e2 = level_list[k]
+                    if level == own and e2 <= e:
+                        continue
+                    if _box_gap_sq(lo, hi, edge_lo[e2], edge_hi[e2]) >= reach_sq:
+                        continue
+                    if _accept_ee(a, b, p, q, e2, positions, edges, use_filter, near_offsets, near,
+                                  radius, radius_sq, epsilon):
+                        buffer[n] = e2
+                        n += 1
+                        if n == _PAIR_BUFFER:
+                            _flush_ee(e, buffer, n, ee_first, ee_second, pair_counts, ee_capacity)
+                            n = 0
                 continue
-            if _accept_ee(a, b, p, q, e2, positions, edges, use_filter, near_offsets, near,
-                          radius, radius_sq, epsilon):
-                buffer[n] = e2
-                n += 1
-                if n == _PAIR_BUFFER:
-                    _flush_ee(e, buffer, n, ee_first, ee_second, pair_counts, ee_capacity)
-                    n = 0
+            for iz in range(d0[2], d1[2] + 1):
+                for iy in range(d0[1], d1[1] + 1):
+                    for ix in range(d0[0], d1[0] + 1):
+                        bucket = coarse_offset + _coarse_bucket(ix, iy, iz, level, coarse_mask)
+                        begin = wp.min(coarse_start[bucket], coarse_capacity)
+                        end = wp.min(coarse_start[bucket + 1], coarse_capacity)
+                        for k in range(begin + lane, end, LANES):
+                            e2 = coarse_entries[k]
+                            if edge_level[e2] != level or (level == own and e2 <= e):
+                                continue
+                            lo2 = edge_lo[e2]
+                            hi2 = edge_hi[e2]
+                            corner = wp.max(qlo, lo2)
+                            upper = wp.min(qhi, hi2)
+                            if corner[0] > upper[0] or corner[1] > upper[1] or corner[2] > upper[2]:
+                                continue
+                            rc = _cell(corner, inv)
+                            if rc[0] != ix or rc[1] != iy or rc[2] != iz:
+                                continue
+                            if _box_gap_sq(lo, hi, lo2, hi2) >= reach_sq:
+                                continue
+                            if _accept_ee(a, b, p, q, e2, positions, edges, use_filter, near_offsets, near,
+                                          radius, radius_sq, epsilon):
+                                buffer[n] = e2
+                                n += 1
+                                if n == _PAIR_BUFFER:
+                                    _flush_ee(e, buffer, n, ee_first, ee_second, pair_counts, ee_capacity)
+                                    n = 0
         if n > 0:
             _flush_ee(e, buffer, n, ee_first, ee_second, pair_counts, ee_capacity)
 
@@ -720,6 +1010,8 @@ class Broadphase:
             hops of a vertex of the other (``rings = 1``: only incident pairs are dropped; ``rings = 2``: the 1-ring
             as well, the release's default). Any ``rings >= 1`` works.
         edge_epsilon: squared length [m^2] at or below which an edge counts as its first vertex in the EE distance.
+            Default 0: every edge by its segment, so that the pair set holds every pair within the radius (DAT's
+            ball relies on that); the release uses 1e-5.
         vt_capacity, ee_capacity: lengths of the pair lists, below ``COUNT_LIMIT``. Default: ``pair_layers`` times the
             pairs of one extra layer of cloth lying on the whole mesh (:meth:`pair_estimate`, from the rest mesh and
             the radius).
@@ -735,7 +1027,7 @@ class Broadphase:
             thread bins a box, checking each of its cells against the earlier ones for a shared bucket: its cost
             grows as the square of the box's cells (27 at most at 3; at 10, a few edges of a 301 x 301 cloth
             stretched 10 to 19 times made its search 11 times as long as at 3).
-        oversized_capacity: length of the oversized list of each kind.
+        oversized_capacity: length of the oversized list of each kind; the coarse levels hold the listed ones.
 
     Device outputs (allocated once, overwritten by :meth:`detect`):
         vt_vertex, vt_face: int32 [vt_capacity]; pair ``k`` is vertex ``vt_vertex[k]`` against face ``vt_face[k]``.
@@ -754,7 +1046,7 @@ class Broadphase:
     The pair order within the lists is not deterministic.
     """
 
-    def __init__(self, model, query_radius: float, *, rings: int = 2, edge_epsilon: float = 1.0e-5,
+    def __init__(self, model, query_radius: float, *, rings: int = 2, edge_epsilon: float = 0.0,
                  vt_capacity: int | None = None, ee_capacity: int | None = None, pair_layers: float = 1.25,
                  cell_size: float | None = None, table_size: int | None = None, entry_capacity: int | None = None,
                  max_span: int = 3, oversized_capacity: int = 4096):
@@ -829,6 +1121,34 @@ class Broadphase:
         self.edge_status = wp.zeros(edge_count, dtype=wp.int32, device=d)
         self.oversized = wp.zeros(2 * self.oversized_capacity, dtype=wp.int32, device=d)
 
+        # The coarse levels of the oversized primitives: level l has cells 2^l times the grid's, enough of them
+        # that a box within the coordinate limit spans at most two cells of the last one. A primitive goes to the
+        # first level on which it spans at most `coarse_span` cells along every axis: there is one, since a box
+        # spans at most two cells of any level whose cells are at least as large as the box.
+        self.coarse_span = max(self.max_span, 2)
+        self.levels = max(1, int(math.ceil(math.log2(4.0 * COORDINATE_LIMIT / self.cell_size))))
+        self.coarse_inv = wp.array([1.0 / (self.cell_size * 2.0 ** level) for level in range(self.levels + 1)],
+                                   dtype=float, device=d)
+        listed = min(self.oversized_capacity, max(face_count, edge_count))
+        self.coarse_table_size = min(_next_pow2(max(1024, _COARSE_BUCKETS * listed)), _SCAN_TILE * _SCAN_TILE // 4)
+        self.coarse_capacity = ((min(self.oversized_capacity, face_count) + min(self.oversized_capacity, edge_count))
+                                * self.coarse_span ** 3)
+        coarse_length = 2 * self.coarse_table_size + 1
+        self._coarse_blocks = (coarse_length + _SCAN_TILE - 1) // _SCAN_TILE
+        self.coarse_count = wp.zeros(coarse_length, dtype=wp.int32, device=d)
+        self.coarse_start = wp.zeros(coarse_length, dtype=wp.int32, device=d)
+        self._coarse_sums = wp.zeros(self._coarse_blocks, dtype=wp.int32, device=d)
+        self._coarse_offsets = wp.zeros(self._coarse_blocks, dtype=wp.int32, device=d)
+        self.coarse_entries = wp.zeros(max(1, self.coarse_capacity), dtype=wp.int32, device=d)
+        self.face_level = wp.zeros(face_count, dtype=wp.int32, device=d)
+        self.edge_level = wp.zeros(edge_count, dtype=wp.int32, device=d)
+        self.level_counts = wp.zeros(2 * (self.levels + 1), dtype=wp.int32, device=d)
+        self.level_top = wp.zeros(2, dtype=wp.int32, device=d)
+        self._listed = wp.zeros(1, dtype=wp.int32, device=d)
+        self.level_start = wp.zeros(2 * (self.levels + 1), dtype=wp.int32, device=d)
+        self._level_fill = wp.zeros(2 * (self.levels + 1), dtype=wp.int32, device=d)
+        self.level_list = wp.zeros(max(1, 2 * self.oversized_capacity), dtype=wp.int32, device=d)
+
         table_length = 2 * self.table_size + 1
         self._scan_blocks = (table_length + _SCAN_TILE - 1) // _SCAN_TILE
         self.bucket_count = wp.zeros(table_length, dtype=wp.int32, device=d)
@@ -860,6 +1180,27 @@ class Broadphase:
             length * length * 2.0 / math.pi + 4.0 * r * length + math.pi * r * r)
         return vt, ee
 
+    def _bin_coarse_levels(self):
+        d, cap = self.device, self.oversized_capacity
+        mask = wp.uint32(self.coarse_table_size - 1)
+        self.coarse_count.zero_()
+        wp.launch(_bin_coarse, dim=2 * cap, block_dim=BLOCK_DIM, device=d,
+                  inputs=[self.face_lo, self.face_hi, self.edge_lo, self.edge_hi, self.oversized, self.oversized_counts,
+                          cap, self.coarse_inv, self.levels, self.coarse_span, mask, self.coarse_table_size,
+                          self.face_level, self.edge_level, self.level_counts, self.level_top, self.coarse_count])
+        wp.launch(_level_starts, dim=1, device=d, inputs=[self.level_counts, self.level_start, self._level_fill])
+        wp.launch_tiled(_scan_blocks, dim=[self._coarse_blocks], block_dim=BLOCK_DIM, device=d,
+                        inputs=[self.coarse_count, self.coarse_start, self._coarse_sums])
+        wp.launch_tiled(_scan_sums, dim=[1], block_dim=BLOCK_DIM, device=d,
+                        inputs=[self._coarse_sums, self._coarse_offsets])
+        wp.launch(_scan_add, dim=self.coarse_start.shape[0], block_dim=BLOCK_DIM, device=d,
+                  inputs=[self.coarse_start, self._coarse_offsets])
+        wp.launch(_scatter_coarse, dim=2 * cap, block_dim=BLOCK_DIM, device=d,
+                  inputs=[self.face_lo, self.face_hi, self.edge_lo, self.edge_hi, self.oversized, self.oversized_counts,
+                          cap, self.coarse_inv, mask, self.coarse_table_size, self.face_level, self.edge_level,
+                          self.coarse_start, self.coarse_count, self.coarse_entries, self.coarse_capacity,
+                          self.levels, self.level_start, self._level_fill, self.level_list])
+
     def detect(self, positions: wp.array):
         """Fill the pair lists for ``positions`` (wp.array of vec3, length N). Capturable in a CUDA graph."""
         if positions.shape[0] != self.model.vertex_count:
@@ -885,6 +1226,11 @@ class Broadphase:
                           self.edge_hi, self.edge_status, self.oversized, self.oversized_counts, cap, self.overflow,
                           self.bucket_count])
 
+        # The listed oversized primitives into the coarse levels, unless the lists are short enough to read whole.
+        wp.launch(_coarse_reset, dim=self.level_counts.shape[0], block_dim=BLOCK_DIM, device=d,
+                  inputs=[self.oversized_counts, cap, _SHORT_LIST, self.level_counts, self.level_top, self._listed])
+        wp.capture_if(self._listed, on_true=self._bin_coarse_levels)
+
         wp.launch_tiled(_scan_blocks, dim=[self._scan_blocks], block_dim=BLOCK_DIM, device=d,
                         inputs=[self.bucket_count, self.bucket_start, self._block_sums])
         wp.launch_tiled(_scan_sums, dim=[1], block_dim=BLOCK_DIM, device=d,
@@ -901,15 +1247,22 @@ class Broadphase:
 
         lanes = self.query_lanes
         query_vt, query_ee = self.query_kernels
+        coarse_mask = wp.uint32(self.coarse_table_size - 1)
         wp.launch(query_vt, dim=self.model.vertex_count * lanes, block_dim=BLOCK_DIM, device=d,
                   inputs=[positions, faces, self.face_lo, self.face_hi, self.bucket_start, self.entries,
                           self.entry_capacity, inv_cell, mask, self.query_radius, self.pad, self.oversized,
-                          self.oversized_counts, cap, use_filter, self.near_offsets_wp, self.near_wp,
-                          self.vt_vertex, self.vt_face, self.pair_counts, self.vt_capacity])
+                          self.oversized_counts, cap, self.face_level,
+                          self.coarse_start, self.coarse_entries, self.coarse_capacity, coarse_mask, self.coarse_inv,
+                          self.levels, self.level_counts, self.level_top, self.level_start, self.level_list,
+                          use_filter, self.near_offsets_wp,
+                          self.near_wp, self.vt_vertex, self.vt_face, self.pair_counts, self.vt_capacity])
         wp.launch(query_ee, dim=self.model.edge_count * lanes, block_dim=BLOCK_DIM, device=d,
                   inputs=[positions, edges, self.edge_lo, self.edge_hi, self.edge_status, self.bucket_start,
                           self.entries, self.entry_capacity, self.table_size, inv_cell, mask, self.query_radius,
-                          self.pad, self.edge_epsilon, self.oversized, self.oversized_counts, cap, use_filter,
+                          self.pad, self.edge_epsilon, self.oversized, self.oversized_counts, cap, self.edge_level,
+                          self.coarse_start, self.coarse_entries,
+                          self.coarse_capacity, coarse_mask, self.coarse_table_size, self.coarse_inv, self.levels,
+                          self.level_counts, self.level_top, self.level_start, self.level_list, use_filter,
                           self.near_offsets_wp, self.near_wp, self.ee_first, self.ee_second, self.pair_counts,
                           self.ee_capacity])
         wp.launch(_finish, dim=1, block_dim=BLOCK_DIM, device=d,

@@ -287,12 +287,216 @@ def test_cloth_under():
     NOTES["test_cloth_under"] = f"{len(inside)} of 25 upper vertices over the lower sheet"
 
 
+BESIDE = (-0.45, LOW, 0.06)  # the sphere of 0.5 m pressed onto the ground just beside the sheets of `_sheets_stand_in`
+TOWARD = (0.05, 0.0, 0.0)  # a move into them
+
+
+def _sheets_stand_in(tearing=False):
+    """A stand-in for the cloth (tools/test_cloth_sphere.py's, its solver doing nothing but take the positions of a
+    new mesh) that is two sheets on the ground, as in `test_cloth_under`: 5 by 5 vertices 3 cm apart 2 mm up, and as
+    many 6 mm up over most of it; with the cloth's own `_cloth_under`, `_face_height`, `_tear` and `_remesh` (and with
+    ``tearing``, a `Tearing` of the sheets, so that `Cloth._remesh` and `Cloth.reset` can run on it)."""
+    n, step = 5, 0.03
+    points, tris = [], []
+    for k, (corner, height) in enumerate((((0.0, 0.0), 0.002), ((0.015, 0.015), 0.006))):
+        points += [[corner[0] + i * step, height, corner[1] + j * step] for j in range(n) for i in range(n)]
+        for j in range(n - 1):
+            for i in range(n - 1):
+                a = k * n * n + j * n + i
+                tris += [[a, a + 1, a + n + 1], [a, a + n + 1, a + n]]
+    points, tris = np.array(points, dtype=np.float32), np.array(tris, dtype=np.int32)
+    cloth = T._stand_in(5, points)
+    driver = cloth.driver
+
+    def remesh(faces, origin, positions=None):
+        driver.positions = wp.array(np.asarray(positions, dtype=np.float32), dtype=wp.vec3)
+
+    driver.remesh, driver.reset, driver.positions = remesh, lambda positions=None: None, wp.array(points, dtype=wp.vec3)
+    cloth.pos, cloth.restPos = driver.positions, wp.array(points, dtype=wp.vec3)
+    cloth.numParticles, cloth.numTris, cloth.hostTriIds = len(points), len(tris), tris
+    cloth.triIds, cloth.root = wp.array(tris, dtype=wp.int32), np.arange(len(points))
+    cloth.hostInvMass = wp.ones(len(points), dtype=float, device="cpu")
+    cloth.contactRadius, cloth._mesh, cloth.anchors, cloth.meshChanges, cloth._pos_gl = 0.002, None, [], 0, None
+    cloth._cloth_under = lambda: C.Cloth._cloth_under(cloth)
+    cloth._face_height = lambda: C.Cloth._face_height(cloth)
+    cloth._tear = lambda: C.Cloth._tear(cloth)
+    cloth._remesh = lambda faces, origin, positions: C.Cloth._remesh(cloth, faces, origin, positions)
+    if tearing:
+        cloth.tearing = C.tear.Tearing(points, tris, C.tearStretch)
+    return cloth
+
+
+def _ground_frame(cloth, dc):
+    """A frame of `Cloth.simulate` on the stand-in, the room rules sliding and the face resting on the cloth
+    (NEDO_SPHERE_THICK=1), with the sphere at `BESIDE` asked to move by ``dc``: the move it makes."""
+    C.sphere = C.Sphere(center=wp.vec3(*BESIDE), radius=0.5)
+    C.sphere.translate(wp.vec3(*[float(x) for x in dc]))
+    C.Cloth.simulate(cloth)
+    return np.array([C.sphere.dc[0], C.sphere.dc[1], C.sphere.dc[2]])
+
+
+def _cut_upper(cloth):
+    """The upper sheet of the stand-in cut in two along its middle column of edges, as `Cloth._tear` cuts: the five
+    vertices of that column are doubled."""
+    tearing, count = cloth.tearing, cloth.numParticles
+    ends = np.sort(tearing.sides[:, 0, :2], axis=1)
+    column = [25 + 5 * j + 2 for j in range(5)]
+    line = [int(np.nonzero((ends[:, 0] == a) & (ends[:, 1] == b))[0][0]) for a, b in zip(column, column[1:])]
+    torn = tearing.cut(line, cloth.hostPos.numpy())
+    assert torn is not None
+    cloth._remesh(tearing.faces, *torn)
+    assert cloth.numParticles == count + 5, cloth.numParticles
+
+
+def _check_under(cloth):
+    """`Cloth._cloth_under` of the stand-in: a height for each vertex of its mesh as it is, the lower sheet (2 mm)
+    under the upper sheet's vertices over it, copies included, and the ground alone under the others."""
+    under = C.Cloth._cloth_under(cloth)
+    x = cloth.hostPos.numpy()
+    over = (cloth.root >= 25) & (x[:, 0] > 0.0) & (x[:, 0] < 0.12) & (x[:, 2] > 0.0) & (x[:, 2] < 0.12)
+    assert len(under) == cloth.numParticles, (len(under), cloth.numParticles)
+    assert np.abs(under[over] - 0.002).max() < 1e-6 and np.all(under[~over] == 0.0), under
+    return int(over.sum())
+
+
+def _thick_slide():
+    """Set the room rules to slide and the face on the cloth (NEDO_SPHERE_THICK=1); returns what to restore."""
+    saved = (C.sphereThick, C.state, T._rule("slide"))
+    C.sphereThick, C.state = True, C.State.RUN
+    return saved
+
+
+def test_cloth_under_after_the_face():
+    """With the face resting on the cloth (NEDO_SPHERE_THICK=1) and the room rules on, a still frame at the ground
+    makes the rays' mesh in `Cloth._face_height` before `Cloth._cloth_under` ever ran: the next frame that moves the
+    sphere still has a height for every vertex, and the sphere makes the move it makes when its first frame moves."""
+    saved = _thick_slide()
+    try:
+        first = _ground_frame(_sheets_stand_in(), TOWARD)
+        cloth = _sheets_stand_in()
+        _ground_frame(cloth, (0.0, 0.0, 0.0))
+        assert cloth._mesh is not None
+        made = _ground_frame(cloth, TOWARD)
+        over = _check_under(cloth)
+    finally:
+        C.sphereThick, C.state, C.nedoSphereRoom = saved
+    assert np.abs(made - first).max() < 1e-6, (made, first)
+    NOTES["test_cloth_under_after_the_face"] = (f"moved {np.round(made * 1e3, 2)} mm (asked "
+                                                f"{np.array(TOWARD) * 1e3} mm); {over} vertices over the lower sheet")
+
+
+def test_cloth_under_after_a_tear():
+    """With the face resting on the cloth and the room rules on, a cut that doubles vertices (`Cloth._remesh`) while
+    the sphere stands still at the ground: the still frames make the rays' mesh of the torn cloth in
+    `Cloth._face_height`, and the next frame that moves the sphere has the heights of every vertex of it, copies
+    included; the sphere makes the move it made before the cut."""
+    saved = _thick_slide()
+    try:
+        cloth = _sheets_stand_in(tearing=True)
+        whole = _ground_frame(cloth, TOWARD)
+        _cut_upper(cloth)
+        _ground_frame(cloth, (0.0, 0.0, 0.0))
+        torn = _ground_frame(cloth, TOWARD)
+        over = _check_under(cloth)
+    finally:
+        C.sphereThick, C.state, C.nedoSphereRoom = saved
+    assert np.abs(torn - whole).max() < 1e-6, (torn, whole)
+    NOTES["test_cloth_under_after_a_tear"] = f"{cloth.numParticles} vertices after the cut, {over} over the lower sheet"
+
+
+def test_cloth_under_after_a_reset():
+    """The same after the reset of a torn cloth (`Cloth.reset`, the R key): the cloth whole again, a still frame at the
+    ground, then a frame that moves the sphere."""
+    saved = _thick_slide()
+    try:
+        cloth = _sheets_stand_in(tearing=True)
+        whole = _ground_frame(cloth, TOWARD)
+        _cut_upper(cloth)
+        _ground_frame(cloth, TOWARD)
+        C.Cloth.reset(cloth)
+        assert cloth.numParticles == 50, cloth.numParticles
+        _ground_frame(cloth, (0.0, 0.0, 0.0))
+        again = _ground_frame(cloth, TOWARD)
+        _check_under(cloth)
+    finally:
+        C.sphereThick, C.state, C.nedoSphereRoom = saved
+    assert np.abs(again - whole).max() < 1e-6, (again, whole)
+
+
+def _locked(cloth, vertex, group):
+    """A locked anchor (Ctrl at a pointer's release) of the stand-in at ``vertex``, holding its patch ``group``."""
+    anchor = C.Particle(id=vertex, screen=wp.vec2(0.0, 0.0), depth=1.0)
+    anchor.flags, anchor.pulling = C.AnchorFlag.LOCKED, False
+    anchor.group = [(mid, wp.vec3f(0.0, 0.0, 0.0)) for mid in group]
+    cloth.anchors.append(anchor.drag())
+    C.Cloth.update_anchors(cloth)
+    return anchor
+
+
+def _anchored_stand_in():
+    """The tearing stand-in with what `Cloth._remesh` needs for the anchors: the model of each new mesh (the 1-ring of
+    its vertices, `Cloth._joined`) and the cloth's own `update_anchors`."""
+    from nedo_warp.model import ClothModel
+    cloth = _sheets_stand_in(tearing=True)
+    remesh = cloth.driver.remesh
+
+    def remesh_model(faces, origin, positions=None):
+        remesh(faces, origin, positions)
+        cloth.driver.model = ClothModel(cloth.tearing.rest.astype(np.float32), np.asarray(faces, dtype=np.int32))
+
+    cloth.driver.remesh = remesh_model
+    cloth._joined = lambda vertex, among: C.Cloth._joined(cloth, vertex, among)
+    return cloth
+
+
+def _held(cloth):
+    """The vertices held (inverse mass 0), and those of them that no anchor lists."""
+    held = set(np.nonzero(cloth.hostInvMass.numpy() == 0.0)[0].tolist())
+    listed = {a.id for a in cloth.anchors} | {mid for a in cloth.anchors for mid, _ in a.group}
+    return held, held - listed
+
+
+def test_locked_patch_cut_in_two():
+    """A cut through the patch of a locked anchor (`Cloth._remesh`): the part of the patch that the cut parts from the
+    anchor's vertex is free, so that unlocking it (Delete) frees the whole patch."""
+    cloth = _anchored_stand_in()
+    upper = [25 + 5 * j + i for j in range(1, 4) for i in range(4)]  # rows 1-3, columns 0-3: across the cut
+    anchor = _locked(cloth, 25 + 5 * 2 + 1, [v for v in upper if v != 25 + 5 * 2 + 1])
+    assert _held(cloth) == (set(upper), set()), _held(cloth)
+    _cut_upper(cloth)
+    held, lone = _held(cloth)
+    assert not lone and anchor.id in held, (held, lone)
+    anchor.flags &= ~C.AnchorFlag.LOCKED  # Delete
+    C.Cloth.update_anchors(cloth)
+    assert not cloth.anchors and (cloth.hostInvMass.numpy() == 1.0).all(), _held(cloth)
+    NOTES["test_locked_patch_cut_in_two"] = f"{len(held)} of 12 held after the cut, none after Delete"
+
+
+def test_locked_copy_at_a_reset():
+    """A locked anchor on a copy that a cut made, its patch on both sides of the copy's vertex: the reset of the torn
+    cloth (`Cloth.reset`, the R key) takes the copy away; the next frame's anchors raise nothing and hold nothing."""
+    cloth = _anchored_stand_in()
+    _cut_upper(cloth)
+    copy = 50 + 2  # a copy of the middle of the cut column (`_cut_upper` doubles its 5 vertices)
+    _locked(cloth, copy, [v for v in (51, 53, 25 + 5 * 2 + 1, 25 + 5 * 2 + 3) if v != copy])
+    assert len(_held(cloth)[0]) == 5, _held(cloth)
+    C.Cloth.reset(cloth)
+    C.Cloth.update_anchors(cloth)
+    assert cloth.numParticles == 50 and not cloth.anchors, (cloth.numParticles, cloth.anchors)
+    assert (cloth.hostInvMass.numpy() == 1.0).all(), _held(cloth)
+
+
 TESTS = [
     test_flat_sphere_goes_down_to_the_ground,
     test_flat_sphere_collider,
     test_flat_rules_hold_at_the_ground_only,
     test_flat_slide_at_the_ground,
     test_cloth_under,
+    test_cloth_under_after_the_face,
+    test_cloth_under_after_a_tear,
+    test_cloth_under_after_a_reset,
+    test_locked_patch_cut_in_two,
+    test_locked_copy_at_a_reset,
 ]
 
 

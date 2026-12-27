@@ -6,6 +6,7 @@ Run from the ``examples`` directory: ``python nedo_warp/tests/test_driver.py``.
 """
 
 import itertools
+import math
 import os
 import sys
 import warnings
@@ -360,6 +361,52 @@ def test_cut_sphere_presses_the_cloth():
     assert moved > 0.05, f"the pressed cloth went {moved:.3f} m of the 0.1 m the face went"
     assert diagnostics.count_intersections(driver.positions, driver.model) == 0
     return f"deepest inside {deepest:.1e} m, lowest {lowest:+.1e} m, pressed cloth carried {moved:.3f} of 0.1 m"
+
+
+def test_cut_sphere_keeps_edges_out():
+    """With ``face_edges``, the end under a cut sphere's flat face of an edge that runs into the solid through the
+    face (its other end on the round part) starts the iterations where the edge crosses the plane of the face a
+    contact radius outside the rim, the end going at most one ball in the step; an edge that lies along the face
+    (its upper end on the face within rounding), one that crosses the plane outside the rim and one under the face
+    are left as they are."""
+    radius, face, contact = 0.3, 0.002, 0.002
+    centre = np.array([0.0, 0.093, 0.0])
+    cut = centre[1] - face
+    rim = math.sqrt(radius * radius - cut * cut)
+    down = (0.02 - centre[1]) / radius
+    on_round = centre + (radius + 0.001) * np.array([math.sqrt(1.0 - down * down), down, 0.0])
+    points = np.array([[rim - 0.05, 0.001, 0.0],  # 0: under the face, its edge to 1 runs through the solid
+                       on_round,  # 1: on the round part, 20 mm up
+                       [rim + 0.05, 0.001, 0.0],  # 2: on the ground outside the rim (edge 1-2 crosses outside it)
+                       [0.0, 0.001, rim - 0.1],  # 3: under the face, its edge to 4 lies along the face
+                       [0.0, face + 1.0e-7, rim - 0.11],  # 4: on the face, inside the sphere by rounding
+                       [rim - 0.12, 0.001, 0.01]], dtype=np.float32)  # 5: under the face, edge 5-0 under it too
+    edges = np.array([[0, 1], [1, 2], [3, 4], [5, 0]], dtype=np.int32)
+    colliders = wp.array([E.half_space((0, 0, 0), (0, 1, 0), contact_radius=contact),
+                          E.cut_sphere(tuple(centre), radius, (0, -1, 0), cut, contact_radius=contact)],
+                         dtype=E.Collider, device="cpu")
+    guess = wp.array(points, dtype=wp.vec3, device="cpu")
+    push = wp.zeros(len(points), dtype=float, device="cpu")
+    wp.launch(S._rim_edges, dim=len(edges), inputs=[colliders, wp.array(edges, dtype=wp.int32, device="cpu"), guess,
+                                                     1.0, push], device="cpu")
+    wp.launch(S._rim_apply, dim=len(points), inputs=[colliders, push, guess], device="cpu")
+    got = guess.numpy().astype(np.float64)
+    moved = np.linalg.norm(got - points, axis=1)
+    assert (moved[1:] == 0.0).all(), f"vertices that are no lower end of an edge through the solid moved {moved}"
+    low, high = got[0], got[1]
+    s = (face - low[1]) / (high[1] - low[1])
+    crossing = math.hypot(*(low + s * (high - low))[[0, 2]])
+    assert abs(crossing - (rim + contact)) < 1.0e-5, f"the edge crosses the plane {crossing - rim:+.2e} m from the rim"
+    assert abs(got[0, 1] - points[0, 1]) < 1.0e-7 and abs(got[0, 2]) < 1.0e-7, "the end did not go straight out"
+    ball = 0.01
+    guess = wp.array(points, dtype=wp.vec3, device="cpu")
+    push.zero_()
+    wp.launch(S._rim_edges, dim=len(edges), inputs=[colliders, wp.array(edges, dtype=wp.int32, device="cpu"), guess,
+                                                     ball, push], device="cpu")
+    wp.launch(S._rim_apply, dim=len(points), inputs=[colliders, push, guess], device="cpu")
+    held = np.linalg.norm(guess.numpy().astype(np.float64) - points, axis=1)
+    assert abs(held[0] - ball) < 1.0e-6 and (held[1:] == 0.0).all(), f"held to {ball} m, the ends moved {held}"
+    return f"the end under the face went {moved[0]:.4f} m out (it was {rim - points[0, 0]:.3f} m inside the rim)"
 
 
 def test_pair_lists_grow():
