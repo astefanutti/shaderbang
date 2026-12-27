@@ -44,6 +44,12 @@ it, so that a drag along the ground can end after a few tens of centimetres, on 
 turning it tears at the cloth around the face, and at 1.25 m two turns leave thousands of edges more than twice
 their length, 550 to 1350 of them still 5 s after the lift.
 
+The numbers of the paragraph above were measured at 5 network iterations a time step (NEDO_ITERATIONS=5). At 10,
+the default (headless at 200 cells, 3 runs of each): pressed onto the fallen sheet, a sphere of 0.5 m turns the
+cloth under its face for 0.88 to 0.93 of its first turn (6 runs); dragged there by 0.9 m at 12 mm a frame, it stops
+after 0.27 to 0.32 m; spread there by 1.5 % a frame, it stops growing at 0.59 to 0.67 m, and by 12 % a frame, at
+0.72 to 0.74 m.
+
 It is also an example of an application on Shaderbang: every part of the scene is an Input whose init,
 pre_render, render and post_render Shaderbang calls (the cloth runs a frame of the solver in pre_render), and
 the input devices are read with evdev and hot-plugged.
@@ -98,8 +104,9 @@ Trackpad Controls
 Settings
 --------
 --help lists the display options and the environment variables below; --resolution N sets the cells along a side
-of the 6 m cloth (default: 200). The first run compiles the solver's Warp kernels, a minute or more before the
-first frame; later runs load them from Warp's kernel cache.
+of the 6 m cloth (default: 200). The first run compiles the solver's Warp kernels before the first frame (10 to
+11 s with the network's native kernels, 86 to 133 s with its tile kernels: 3 runs of each with empty kernel
+caches on an RTX 5090); later runs load them from Warp's kernel cache.
 The solver reads these environment variables:
 
     NEDO_STEPS        time steps per frame (default: 5, of 1/150 s at 30 frames a second)
@@ -108,7 +115,16 @@ The solver reads these environment variables:
                       step; gravity, the NeDO web demo's, the inertial position moved down by g dt^2
     NEDO_PULL_WAKE    1 (default): a pull wakes the network's step scales when its pointer first moves; 0: it does
                       not, and cloth at rest on the ground stays there under a grab
-    NEDO_ITERATIONS   network iterations per time step (default: 5)
+    NEDO_ITERATIONS   network iterations per time step (default: 10). With fewer, each step ends further from
+                      its minimum: at 5, cloth hanging from the raised sphere never comes to rest (it keeps
+                      moving at about 0.1 m/s) and hangs 15 to 24 cm lower, and cloth that a finger drags along
+                      the ground falls 0.2 to 1.6 m behind it in 11 drags of 12 (at 10 it stays within 0.15 m
+                      in 20 drags of 30, and falls 0.4 to 1.5 m behind in the others). 10 costs more: frame
+                      medians at 200 cells, 10 with the native kernels against 5 with the tile kernels, 9.3 to
+                      11.1 ms against 8.3 to 11.1 while the cloth hangs or lies still and 12 to 26 ms against 10
+                      to 20 in finger drags; at 300 cells, 33 to 43 ms against 20 to 30 in a drag that keeps the
+                      cloth, past 1/30 s (headless on an RTX 5090, 2 to 16 runs of each). At 300 cells hanging
+                      cloth does not rest at 10 either, and at 200 it does not at 7
     NEDO_DENSITY      mass of the cloth per area [kg/m^2] (default: 0.2)
     NEDO_STRETCH      membrane shear modulus mu [N/m] (default: 200); the first Lame parameter is twice it
     NEDO_BEND         bending stiffness per length of hinge [N] (default: 0.003)
@@ -121,20 +137,24 @@ The solver reads these environment variables:
                       slide, it goes along it or over it; 1, it stands still; 0, it goes through it
     NEDO_WEIGHTS      weight file (NEDW) of the network (default: the converted release checkpoint in
                       nedo_warp/weights)
-    NEDO_NETWORK      tiles or native: the network's kernels on CUDA (default: tiles). native runs a pass about
-                      twice as fast (nedo_warp/native.py); its results differ in the last bits
+    NEDO_NETWORK      native or tiles: the network's kernels on CUDA (default: native on a GPU of compute
+                      capability 8.0 or newer, tiles on an older one). native runs a pass about twice as fast
+                      (nedo_warp/native.py); its results differ in the last bits. At 10 iterations a frame
+                      takes 16 to 17 ms with tiles while the cloth lies still or hangs, against 9 to 11 with
+                      native (headless on an RTX 5090, 3 to 13 runs of each)
     NEDO_SLIDE        1 (default): a vertex held against another layer keeps the part of its step along it, and
                       only the part toward it is cut (nedo_warp/dat.py, launch_slide); 0: its whole step is
                       scaled down, as the release does, which can leave cloth stretched in a heap and cloth
-                      inside the sphere for seconds. The slide costs 0.2 to 0.5 ms a frame at rest, 2 to 4 ms
-                      while a sphere of 0.5 m turns at the ground and 3 to 17 ms while one of 1.25 m does (one
-                      frame in ten then takes about 65 ms, against 30 to 37), and about 100 MB of GPU memory
+                      inside the sphere for seconds. At NEDO_ITERATIONS=5 NEDO_NETWORK=tiles the slide costs 0.2 to
+                      0.5 ms a frame at rest, 2 to 4 ms while a sphere of 0.5 m turns at the ground and 3 to 17 ms
+                      while one of 1.25 m does (one frame in ten then takes about 65 ms, against 30 to 37), and about
+                      100 MB of GPU memory
 
 When cloth has lain still on the ground for a second or more, the network's vertical step scale, one for the whole
 cloth, has sunk to its floor, and a fingertip's patch cannot raise it: left alone, the cloth would stay there under
 a grab (0 of 108 grabs lift it with NEDO_PULL_WAKE=0). Two settings free it, the first one by default (measured
-headless at 200 cells on an RTX 5090, 3 to 6 runs of each; grabs after 1, 10 and 30 s of rest; frame times without
-the drawing):
+headless at 200 cells on an RTX 5090 with NEDO_ITERATIONS=5 NEDO_NETWORK=tiles unless said, 3 to 6 runs of each;
+grabs after 1, 10 and 30 s of rest; frame times without the drawing):
 
     NEDO_PULL_WAKE=1 (the default)
         A rule of the pointers: a pull lifts the network's step scales back to their initial size when its
@@ -146,13 +166,15 @@ the drawing):
         stay raised and the cloth that was lifted keeps settling, slowly and one way, for 15 s or more. A press,
         a tap or a finger that trembles within an edge wakes nothing; a pointer that stops after its first move,
         on cloth that falls asleep again under it, can be lifted late and with a jerk (by the reach); and the
-        first move wakes the whole cloth, far parts included, as cloth that has just landed is.
+        first move wakes the whole cloth, far parts included, as cloth that has just landed is. At the default
+        10 iterations and native kernels, rested cloth lifts too (24 of 24 grabs after 1 and 10 s of rest, ending
+        1.5 to 3.0 cm under the pointer; 3 runs of tools/test_cloth_rested_lift.py).
     NEDO_START=gravity NEDO_STEPS=10
         The NeDO web demo's configuration: its start and its time step, 1/300 s, which is also the network's
         training time step. Rested cloth lifts (108 of 108 grabs; they end 2 to 4 cm under the pointer),
         with NEDO_PULL_WAKE=0 too. Frames take twice as long (16 to 18 ms at rest, against 8.2 to 8.5): on a
         60 Hz display a frame then takes two refreshes, and the cloth, which advances 1/30 s a frame, moves at
-        half the pace it has with the defaults. The sphere's speed limit doubles with the steps (5.3 m/s
+        half the pace it has at 5 steps. The sphere's speed limit doubles with the steps (5.3 m/s
         against 2.7; moving at it, frames take 31 to 34 ms, and one in five takes longer than 1/30 s). Cloth at
         rest trembles (lying flat, a mean speed of 1.2 to 1.3 mm/s against 0.03 to 0.05), cloth dropped flat
         lands in wrinkles (3 to 4.5 cm high a second after the drop and up to 3.8 cm after 30 s, against at
@@ -266,7 +288,7 @@ nearPlane = 0.1
 # The NeDO solver (examples/nedo_warp). It costs one network pass per vertex and iteration, hence the cloth's
 # 200 cells (--resolution).
 nedoSteps = int(os.environ.get("NEDO_STEPS", "5"))            # time steps per frame: 1/150 s at 30 frames per second
-nedoIterations = int(os.environ.get("NEDO_ITERATIONS", "5"))  # network iterations per time step
+nedoIterations = int(os.environ.get("NEDO_ITERATIONS", "10"))  # network iterations per time step
 nedoDensity = float(os.environ.get("NEDO_DENSITY", "0.2"))    # cloth mass per area [kg/m^2]
 nedoStretch = float(os.environ.get("NEDO_STRETCH", "200.0"))  # membrane shear modulus mu [N/m]; the first Lame parameter is twice it
 nedoBend = float(os.environ.get("NEDO_BEND", "0.003"))        # bending stiffness per length of hinge [N]
@@ -276,17 +298,17 @@ nedoPullReach = float(os.environ.get("NEDO_PULL_REACH", "0.22"))  # farthest the
 # the patch stretches by about that force over (nedoStretch x the rim's length, 100 N): edges at 1.6 to 2.4
 # times their length in ordinary drags, 3 to 4 times for a moment under a flick, and 4 to 4.5 times for as
 # long as a pull is held against a locked anchor or against another pointer, back to the drape's 1.5 on
-# release (measured). A reach of 0.083 (100 N) halves the stretch under a flick and triples the lag of a lift;
-# 100 times the stiffness with a reach of 1 m leaves edges stretched 40 to 60 times.
+# release (measured at 5 iterations a time step). A reach of 0.083 (100 N) halves the stretch under a flick and
+# triples the lag of a lift; 100 times the stiffness with a reach of 1 m leaves edges stretched 40 to 60 times.
 nedoWeights = os.environ.get("NEDO_WEIGHTS") or None          # NEDW weight file (default: the converted release checkpoint)
-nedoNetwork = (os.environ.get("NEDO_NETWORK") or "tiles").lower()  # the network's kernels on CUDA: tiles or native
+nedoNetwork = (os.environ.get("NEDO_NETWORK") or "native").lower()  # the network's kernels on CUDA: native or tiles
 if nedoNetwork not in ("tiles", "native"):
     raise ValueError(f"NEDO_NETWORK={nedoNetwork}: choose tiles or native")
 # Damping. The optimiser stops after a few iterations, so each step ends a little off its minimum, a
 # different way every step: without damping the settled cloth keeps moving (about 1 mm a frame over
-# most of it). The NeDO release has none for cloth; its web demo does, and these are its presets for cloth,
-# as rates so that they do not depend on the time step: air drag [1/s], blend of a vertex's velocity
-# toward its neighbours' [1/s], and a further decay [1/s] of the speeds under a sleep speed [m/s].
+# most of it, at 5 iterations a time step). The NeDO release has none for cloth; its web demo does, and these are its
+# presets for cloth, as rates so that they do not depend on the time step: air drag [1/s], blend of a vertex's
+# velocity toward its neighbours' [1/s], and a further decay [1/s] of the speeds under a sleep speed [m/s].
 nedoDampingPresets = {
     "off": (0.0, 0.0, 0.0, 0.0),
     "minimal": (0.4, -300.0 * math.log(1.0 - 0.025), 0.045, -300.0 * math.log(0.84)),
@@ -304,6 +326,7 @@ if nedoDamping not in nedoDampingPresets:
 nedoSphereRoom = (os.environ.get("NEDO_SPHERE_ROOM") or "slide").lower()
 if nedoSphereRoom not in ("0", "1", "slide"):
     raise ValueError(f"NEDO_SPHERE_ROOM={nedoSphereRoom}: choose one of 0, 1, slide")
+# Every number measured in this comment was measured at 5 network iterations a time step (NEDO_ITERATIONS=5).
 # The sphere at the ground (NEDO_SPHERE_FLAT): 1, it goes down into the ground, its centre down to a frame's move
 # above sphereLow (sphere_floor: 93 mm at 200 cells and 5 steps, a face of 0.49 m radius on the sphere of 0.5 m; 183
 # mm and 0.47 m at 10 steps), and is cut flat sphereCut above it: its face presses the cloth under it onto the ground
@@ -335,9 +358,9 @@ if nedoSphereRoom not in ("0", "1", "slide"):
 # ahead of none of the cloth within a frame's move of sphereLow, a sphere of 1.25 m pressed onto the fallen sheet
 # stopped 1.0 to 1.1 m up on its wrinkles (13 to 27 mm high; 10 of 10 runs), 0.9 m up when pressed at a centimetre a
 # frame (6 of 6); now, pressed at 6 cm a frame, it comes down in 28 to 65 frames in 6 of 8 runs (the others stopped 0.27
-# and 0.68 m up), at a centimetre a frame in 144 frames in 3 of 3 (measured), and pressed at 12 cm a frame, at a slant
-# (the camera pitched by 0.5) or after it was dragged through the sheet, it stopped lower than before but often part way
-# (0.09 to 0.37, 0.89 to 1.08 and 0.09 to 0.83 m, 3 runs each; measured with NEDO_SLIDE=0): on folds that the press
+# and 0.68 m up), at a centimetre a frame in 144 frames in 3 of 3 (measured), and pressed level at 12 cm a frame
+# it comes down too (3 of 3; measured); pressed at 12 cm a frame at a slant (the camera pitched by 0.5), it stops
+# 0.28 to 0.34 m up (3 of 3; measured): on folds that the press
 # itself makes of the wrinkles. Pressed at 6 cm a frame, it stretches a few edges under the face, where its rim squeezes
 # the wrinkles into the ground, to 1.7 to 3.3 times their length while it comes down (1.04 to 1.08 when it ran ahead of
 # none of that cloth), and leaves edges up to 1.5 times their length there while it is down, 2.1 times when it stopped
@@ -376,8 +399,8 @@ sphereFaceFriction = 2.0
 # NeDO release's start of each time step's iterations ("adaptive": the inertial position moved down by what the
 # vertex fell in the last step, nothing for cloth that lies still), every step starts at the cloth's own minimum,
 # the gradient repeats, and the network takes its vertical scale down to its floor (e^-20 m) within 1 to 3 s of
-# the landing; the pull of a fingertip's patch, some 20 of the 40,401 vertices, does not raise it again. Two
-# switches free it (what each costs is in the docstring, under Settings):
+# the landing (at 5 iterations a time step); the pull of a fingertip's patch, some 20 of the 40,401 vertices, does
+# not raise it again. Two switches free it (what each costs is in the docstring, under Settings):
 #   NEDO_START=gravity  each step starts from the inertial position moved down by g dt^2, the NeDO web demo's
 #                       only start (the release's "gravity"): every step has a fall to undo, and the scale stays
 #                       up. The web demo runs it at 1/300 s, NEDO_STEPS=10.
@@ -394,16 +417,20 @@ nedoSlide = os.environ.get("NEDO_SLIDE") or "1"
 if nedoSlide not in ("0", "1"):
     raise ValueError(f"NEDO_SLIDE={nedoSlide}: choose 0 or 1")
 
-# Farthest the sphere moves, and most its radius changes, in one frame [m]; faster gestures rubber-band. The cloth
-# sets them when it is attached (Cloth._attach, from prepare, init or init_headless; with several cloths, the last one
-# attached) to what its time steps move cloth out of the way. Until then they are 0: the sphere turns, but neither
-# moves (but for a lift off the ground) nor grows. The cloth applies them again to each frame, and holds the
-# sphere back from cloth that did not get away (Cloth.simulate).
+# Farthest the sphere moves, and most its radius changes, in one frame [m]; the rest of a faster gesture waits for the
+# next frames. The cloth sets them when it is attached (Cloth._attach, from prepare, init or init_headless; with
+# several cloths, the last one attached) to what its time steps move cloth out of the way. Until then they are 0:
+# the sphere turns, but neither moves (but for a lift off the ground) nor grows. The cloth applies them to each
+# frame, and holds the sphere back from cloth that did not get away (Cloth.simulate).
 sphereMoveLimit = 0.0
 sphereGrowLimit = 0.0
 
 wp.init()
 wp.set_device("cuda")
+# The native kernels of the network need compute capability 8.0 or newer (nedo_warp/native.py): an older GPU runs
+# the tile kernels, unless NEDO_NETWORK asks for native.
+if not os.environ.get("NEDO_NETWORK") and wp.get_device().arch < 80:
+    nedoNetwork = "tiles"
 
 
 # The cloth
@@ -486,11 +513,12 @@ class Cloth(Input):
       starts from the gap that the cloth had from it, and a vertex still inside it gets more hops
       (nedo_warp/solver.py). Cloth folded onto itself in front of it, as when it comes down onto the cloth
       hanging under it, gets away more slowly: the sphere slows down, with cloth in it by up to that frame's
-      move (89 mm at 200 cells), and the extra hops take two to three times the pair searches of those frames.
+      move (89 mm at 200 cells), and the extra hops take a fifth to a quarter more pair searches in those frames.
       Cloth that does not get away at all (a heap in front of the sphere, at any height) takes off the
       sphere's move the part that runs at it (`_sphere_slide`): the sphere goes along that cloth or over it,
       turned aside or lifted, and stays where that took it (it has no weight). Cloth caught between the sphere
-      and the ground stays in the sphere by what it is thicker than the room left there (up to 9 cm seen).
+      and the ground stays in the sphere by what it is thicker than the room left there (up to 9 cm seen). The
+      numbers of this item were measured at 5 network iterations a time step.
     """
 
     def __init__(self, y_offset, num_x, num_y, spacing):
@@ -575,11 +603,12 @@ class Cloth(Input):
         # How fast the sphere may move and grow. A time step moves cloth out of its way in at most
         # `predictor_passes` hops of one ball radius, each with a search for pairs. One hop goes to the growth;
         # of the others, cloth pushed into other cloth covers about a third without lagging more than a
-        # centimetre or two inside the sphere (measured at 200 cells: with all of them, 8 to 34 cm inside and
-        # frames of up to 190 ms; with a third, 12 to 15 mm and 40 ms). A third it is, 2.7 m/s at 30 frames a
-        # second, and never more than 0.5 m a frame (for NEDO_STEPS far above the default); faster gestures
-        # rubber-band. Cloth that gets away more slowly still, in front of a large sphere or in a heap, is
-        # handled frame by frame by `_sphere_room` and `_sphere_slide` (NEDO_SPHERE_ROOM).
+        # centimetre or two inside the sphere (measured at 200 cells and 5 iterations a time step: with all of them,
+        # 8 to 34 cm inside and frames of up to 190 ms; with a third, 12 to 15 mm and 40 ms). A third it is, 2.7 m/s
+        # at 30 frames a second, and never more than 0.5 m a frame (for NEDO_STEPS far above the default); the
+        # rest of a faster gesture waits for the next frames. Cloth that gets away more slowly still, in front of
+        # a large sphere or in a heap, is handled frame by frame by `_sphere_room` and `_sphere_slide`
+        # (NEDO_SPHERE_ROOM).
         global sphereMoveLimit, sphereGrowLimit
         config = self.driver.config
         sphereGrowLimit = nedoSteps * config.ball_radius
@@ -622,7 +651,8 @@ class Cloth(Input):
 
     def prepare(self):
         """Make the solver and compile its kernels, before run() takes the display: on an empty kernel cache that
-        takes a minute or more, and inside the first frame it held the screen on a buffer that was never drawn."""
+        takes seconds with the network's native kernels and minutes with its tile kernels (see Settings in the
+        docstring), and inside the first frame it held the screen on a buffer that was never drawn."""
         if self.driver is None:
             self._attach()
         self.driver.load_kernels(Cloth.add_normals.module)
@@ -861,9 +891,9 @@ class Cloth(Input):
         # sphere is clear before the frame (every pose the app commits is; `_sphere_slide`, which
         # changes the move alone, keeps what it makes of it clear of the ground for this growth).
         # First, no farther than the cloth can follow in these steps (the limits are for a whole frame;
-        # the time-step mode runs fewer steps). In the time-step mode the rest of an edit waits for the
-        # next steps, its turn with it (while paused, the edits of several frames add up); in a running
-        # frame the rest is dropped: the sphere rubber-bands.
+        # the time-step mode runs fewer steps). The rest of the move and of the growth waits for the next
+        # frames or steps (while paused, the edits of several frames add up): a faster gesture gets where it
+        # asked, later. In the time-step mode the turn waits with them; a running frame makes the whole turn.
         share = count / driver.steps
         keep = 1.0
         moved = wp.length(sphere.dc)
@@ -872,9 +902,9 @@ class Cloth(Input):
         if abs(sphere.dr) > sphereGrowLimit * share:
             keep = min(keep, sphereGrowLimit * share / abs(sphere.dr))
         if keep < 1.0:
+            sphere.rest_dc = sphere.dc * (1.0 - keep)
+            sphere.rest_dr = sphere.dr * (1.0 - keep)
             if count < driver.steps:
-                sphere.rest_dc = sphere.dc * (1.0 - keep)
-                sphere.rest_dr = sphere.dr * (1.0 - keep)
                 turn = quat_fraction(sphere.dq, keep)
                 sphere.rest_dq = sphere.dq * wp.quat_inverse(turn)
                 sphere.dq = turn
@@ -1360,27 +1390,23 @@ class Sphere(Input):
         self.rest_dr = 0.0
 
     def translate(self, dc: wp.vec3):
+        # Added to what the frames before left of the moves asked for (Cloth.simulate takes at most
+        # sphereMoveLimit a frame), never lower than sphere_floor (sphereFloorGap above the ground, or the flat
+        # sphere's floor). Before a cloth is attached (a limit of 0), nothing but the lift off the ground.
         self.dc += dc
-        # At most sphereMoveLimit a frame (Cloth._attach); faster gestures rubber-band, and Cloth.simulate
-        # applies the limit again to the frame. Never lower than sphere_floor (sphereFloorGap above the ground, or
-        # the flat sphere's floor). That test is on the whole move of the frame (while paused, the
-        # moves of several frames add up), before the limit, so that the part of a move that goes into the ground
-        # does not use the limit up, and again after it: the limit scales down a lift that `resize` gave a sphere
-        # growing at the ground, and the move can then be longer than the limit by that lift.
         floor_y = sphere_floor(self.radius + self.dr)
         if self.center[1] + self.dc[1] < floor_y:
             self.dc = wp.vec3(self.dc[0], floor_y - self.center[1], self.dc[2])
-        l = wp.length(self.dc)
-        if l > sphereMoveLimit:
-            self.dc = self.dc * (sphereMoveLimit / l)
-        if self.center[1] + self.dc[1] < floor_y:
-            self.dc = wp.vec3(self.dc[0], floor_y - self.center[1], self.dc[2])
+        if sphereMoveLimit == 0.0:
+            self.dc = wp.vec3(0.0, max(floor_y - self.center[1], 0.0), 0.0)
 
     def rotate(self, dq: wp.quat):
         self.dq = dq * self.dq
 
     def resize(self, dr: float):
-        self.dr = max(-sphereGrowLimit, min(sphereGrowLimit, self.dr + dr))
+        # Added to what the frames before left of the growth asked for (Cloth.simulate takes at most
+        # sphereGrowLimit a frame); none before a cloth is attached.
+        self.dr = self.dr + dr if sphereGrowLimit > 0.0 else 0.0
         # A sphere that grows near the ground is lifted with it (the gap of translate); a flat one widens its face.
         floor_y = sphere_floor(self.radius + self.dr)
         if self.center[1] + self.dc[1] < floor_y:

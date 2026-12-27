@@ -17,8 +17,8 @@ A step does::
     inertial = x + dt * v                      (no gravity: gravity is a term of the potential)
     guess    = inertial, moved down by the part of g dt^2 that the vertex really fell last step
     candidate = x, then moved toward the guess by DAT projections (up to 8, with a new detection whenever a
-                vertex reached the ball around its position at the last detection, or one that the last
-                projection moved is still inside a round collider)
+                vertex reached the ball around its position at the last detection; one more projection, without
+                a detection, while a vertex that the last one moved is still inside a round collider)
     repeat `iterations` times:
         gradient of the potential at the candidate
         update, step scales = network(gradient, previous gradient, previous applied update, step scales)
@@ -457,11 +457,13 @@ def _keep_clear(colliders: wp.array[_energy.Collider], positions: wp.array[wp.ve
 
 @wp.kernel(enable_backward=False)
 def _hop_again(candidate: wp.array[wp.vec3], applied: wp.array[wp.vec3], colliders: wp.array[_energy.Collider],
-               refresh: wp.array[wp.int32]):
-    """Ask for another hop toward the start of the iterations, with a detection before it, when a vertex that the
-    last hop moved is still inside a round body. Only a vertex that reached its ball asks otherwise; one held back
-    by other cloth, behind a layer that the body pushed out, gets another share of its way at each detection (the
-    truncation lets it go part of the way to the plane between them)."""
+               again: wp.array[wp.int32]):
+    """Ask for another hop toward the start of the iterations when a vertex that the last hop moved is still inside a
+    round body. Only a vertex that reached its ball asks otherwise; one held back by other cloth, behind a layer that
+    the body pushed out, gets another share of its way at each hop (the truncation lets it go part of the way to the
+    plane between them, placed anew at each projection). The hop needs no detection of its own: while every vertex
+    is inside its ball, the lists of the last detection hold every pair that can meet (a vertex that reaches its
+    ball asks for a detection, as always)."""
     i = wp.tid()
     x = candidate[i]
     eps = separation_eps(wp.max(1.0, wp.max(wp.abs(x))))
@@ -471,13 +473,15 @@ def _hop_again(candidate: wp.array[wp.vec3], applied: wp.array[wp.vec3], collide
         if _round(colliders[c]):
             distance, normal, motion = _energy.collider_surface(colliders[c], x)
             if distance < -eps:
-                wp.atomic_max(refresh, 0, 1)
+                wp.atomic_max(again, 0, 1)
                 return
 
 
 @wp.kernel(enable_backward=False)
-def _copy_flag(source: wp.array[wp.int32], target: wp.array[wp.int32]):
-    target[0] = source[0]
+def _next_hop(refresh: wp.array[wp.int32], again: wp.array[wp.int32], active: wp.array[wp.int32]):
+    """Another hop when a vertex reached its ball (``refresh``: a detection comes first) or `_hop_again` asked."""
+    active[0] = wp.max(refresh[0], again[0])
+    again[0] = 0
 
 
 @wp.kernel(enable_backward=False)
@@ -592,6 +596,7 @@ class NedoSolver:
         self.refresh = wp.ones(1, dtype=wp.int32, device=d)
         """Set when a new detection is needed: at the start, after `invalidate`, and by DAT."""
         self.active = wp.zeros(1, dtype=wp.int32, device=d)
+        self.again = wp.zeros(1, dtype=wp.int32, device=d)
         self.detections = wp.zeros(1, dtype=wp.int32, device=d)
         """Number of detections since the solver was created (a diagnostic)."""
         self.colliders = [wp.zeros(c.max_colliders, dtype=_energy.Collider, device=d) for _ in range(max_steps)]
@@ -812,7 +817,7 @@ class NedoSolver:
         self._project(self.scratch)  # not the history: the network must only see its own updates
         if self.config.collider_truncation and self.broadphase is not None:
             wp.launch(_hop_again, dim=self.vertex_count,
-                      inputs=[self.candidate, self.scratch, self._step_colliders, self.refresh], device=self.device)
+                      inputs=[self.candidate, self.scratch, self._step_colliders, self.again], device=self.device)
 
     def step(self, index: int = 0, count: int = 1):
         """Advance by one time step: step ``index`` of the ``count`` steps of a frame."""
@@ -834,11 +839,11 @@ class NedoSolver:
             wp.capture_if(self.refresh, on_true=self._detect)
             # The way to the start of the iterations, in hops that each stay inside the ball of the last
             # detection. A hop that did not reach the ball arrived: the next hops are skipped, unless a vertex that
-            # it moved is still inside a round body (`_hop_again`).
+            # it moved is still inside a round body (`_hop_again`: another hop, with no detection of its own).
             wp.launch(_set_flag, dim=1, inputs=[self.active, 1], device=d)
             for _ in range(c.predictor_passes):
                 wp.capture_if(self.active, on_true=self._predictor_pass)
-                wp.launch(_copy_flag, dim=1, inputs=[self.refresh, self.active], device=d)
+                wp.launch(_next_hop, dim=1, inputs=[self.refresh, self.again, self.active], device=d)
                 wp.capture_if(self.refresh, on_true=self._detect)
         else:
             self._predictor_pass()

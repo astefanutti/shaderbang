@@ -4,9 +4,9 @@
 # reference implementation's fused Triton pass (https://github.com/zhojyu/nedo, Apache-2.0, nedo/nn/fused.py),
 # written as CUDA snippets (wp.func_native) with inline PTX tensor-core instructions.
 
-"""A faster forward pass of the NeDO network, for CUDA only (``SolverConfig.network = "native"``, or
-``NEDO_NETWORK=native`` in examples/cloth_nedo.py). Same network, same interface as `network.NedoNetwork`; its
-results differ from it in the last bits (float32 sums instead of float16, see below).
+"""A faster forward pass of the NeDO network, for CUDA only (``SolverConfig.network = "native"``, the default of
+examples/cloth_nedo.py on a GPU of compute capability 8.0 or newer: NEDO_NETWORK). Same network, same interface as
+`network.NedoNetwork`; its results differ from it in the last bits (float32 sums instead of float16, see below).
 
 The pass is four kernels (`network.NedoNetwork` makes 14 graph nodes on CUDA: 12 kernels and 2 memsets):
 
@@ -61,8 +61,10 @@ What a reader must know to change it:
     (``module_options``): in Warp 1.17 a module loaded with two block sizes can fail on a fresh compile.
   * ``mma.sync.m16n8k16`` with float16 inputs needs compute capability 8.0 or newer: ptxas (CUDA 12.9) refuses
     the PTX for sm_75 ("Feature '.m16n8k16' requires .target sm_80 or higher") and assembles it for sm_80 to
-    sm_120; the class refuses older devices. Only 12.0 was run. Warp emits PTX, which the driver compiles; for
-    sm_80 to sm_89 that ptxas gives `update` 179 to 207 registers a thread (134 on 12.0), so fewer resident blocks.
+    sm_120; the class refuses older devices. Only 12.0 was run (there, the PTX that Warp makes for sm_80 and for
+    sm_86, with ``warp.config.ptx_target_arch``, passes tests/test_native.py too). Warp emits PTX, which the driver
+    compiles; for sm_80 to sm_89 that ptxas gives `update` 179 to 207 registers a thread (134 on 12.0), so fewer
+    resident blocks.
   * shapes are fixed: width 96, MLP 384, 9 inputs, 3 step scales; `update` uses 26.6 KB of static shared memory.
 """
 

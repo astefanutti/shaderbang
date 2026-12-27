@@ -598,7 +598,7 @@ def test_more_pointers_than_grabs():
     ids = _patch(lock)
     start = C.cloth.hostPos.numpy()[ids].copy()
     _press(*_screen(start[0]))
-    fingers = [(500.0 + 100.0 * k, 800.0) for k in range(C.maxGrabs)]
+    fingers = [(560.0 + 90.0 * k, 800.0) for k in range(C.maxGrabs)]
     for slot, (x, y) in enumerate(fingers):
         _touch(slot, x, y)
     _frames()

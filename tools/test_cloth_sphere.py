@@ -74,25 +74,26 @@ def _room(points, dc, dr=0.0, share=1.0):
 
 
 def test_translate_at_the_ground():
-    """A move down and along the ground keeps the whole limit along the ground, also when the two are asked
-    for one after the other while paused; the part into the ground does not use the limit up."""
-    limit, _ = _limits()
+    """A move down and along the ground keeps the whole move along the ground, also when the two are asked
+    for one after the other while paused; the part into the ground is taken off, and the speed limit is left
+    to `Cloth.simulate`."""
+    _limits()
     sphere = _resting()
     sphere.translate(wp.vec3(0.4, -0.4, 0.0))
-    assert abs(sphere.dc[0] - min(0.4, limit)) < 1e-6 and abs(sphere.dc[1]) < 1e-6, sphere.dc
+    assert abs(sphere.dc[0] - 0.4) < 1e-6 and abs(sphere.dc[1]) < 1e-6, sphere.dc
     sphere = _resting()
     sphere.translate(wp.vec3(0.5, 0.0, 0.0))
     sphere.translate(wp.vec3(0.0, -0.5, 0.0))
-    assert abs(sphere.dc[0] - limit) < 1e-6, f"{sphere.dc[0]:.4f} of the side move is left"
+    assert abs(sphere.dc[0] - 0.5) < 1e-6, f"{sphere.dc[0]:.4f} of the side move is left"
 
 
 def test_ground_is_never_passed():
     """Whatever is asked while paused (moves and resizes in any order), the sphere asked for stays above the
     ground with its margin, and so does any common fraction of the move and the growth (what
-    `Cloth.simulate` takes of them). The move is longer than the limit only by the lift of a growth."""
-    limit, grow = _limits()
+    `Cloth.simulate` takes of them, a frame after the other)."""
+    _limits()
     rng = np.random.default_rng(5)
-    lowest, longest = math.inf, 0.0
+    lowest = math.inf
     for _ in range(5000):
         sphere = _resting(height=rng.uniform(0.0, 0.3))
         for _ in range(int(rng.integers(1, 7))):
@@ -102,11 +103,8 @@ def test_ground_is_never_passed():
                 sphere.resize(float(rng.uniform(-0.2, 0.2)))
         for keep in (1.0, 0.37, 0.2):
             lowest = min(lowest, sphere.center[1] + keep * sphere.dc[1] - (sphere.radius + keep * sphere.dr) - MARGIN)
-        longest = max(longest, wp.length(sphere.dc) / limit)
     assert lowest > -1e-6, f"the sphere is asked {-lowest * 1e3:.3f} mm into its margin above the ground"
-    assert longest < math.hypot(limit, grow + 1e-6) / limit + 1e-3, f"a move of {longest:.2f} limits"
-    NOTES["test_ground_is_never_passed"] = (
-        f"5000 paused sequences: lowest {lowest * 1e3:+.4f} mm, longest move {longest:.2f} limits")
+    NOTES["test_ground_is_never_passed"] = f"5000 paused sequences: lowest {lowest * 1e3:+.4f} mm"
 
 
 def test_pinch_asks_within_range():
@@ -125,7 +123,7 @@ def test_time_steps_take_the_whole_edit():
     """An edit made while paused is taken over as many time steps as it needs, a fifth of the frame's limits
     each, its turn with it, and nothing of it is left afterwards; cloth in the way has a fifth of its room in
     a time step, and holds the move but not the turn; a running frame takes what the limits allow and
-    drops the rest."""
+    leaves the rest of the edit for the next frames, and drops what cloth held back."""
     limit, _ = _limits()
     saved = C.state
     rule = _rule("1")
@@ -201,7 +199,13 @@ def test_time_steps_take_the_whole_edit():
         C.sphere.translate(wp.vec3(0.3, 0.0, 0.0))
         C.Cloth.simulate(cloth)
         C.sphere.post_render()
-        assert abs(C.sphere.center[0] - limit) < 1e-6 and wp.length(C.sphere.dc) == 0.0
+        assert abs(C.sphere.center[0] - limit) < 1e-6 and abs(C.sphere.dc[0] - (0.3 - limit)) < 1e-6, C.sphere.dc
+        frames = 1
+        while wp.length(C.sphere.dc) > 0.0 and frames < 50:
+            C.Cloth.simulate(cloth)
+            C.sphere.post_render()
+            frames += 1
+        assert frames == math.ceil(0.3 / limit) and abs(C.sphere.center[0] - 0.3) < 1e-6, (frames, C.sphere.center)
     finally:
         C.state = saved
         C.nedoSphereRoom = rule
