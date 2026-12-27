@@ -21,14 +21,20 @@ What an example gives them:
   same positions on the host, and ``restPos``, the vertices in the rest sheet;
 - draw_sphere(sphere, paused, cut), from Sphere.render: the sphere (also ``quat`` and ``dq``), cut flat at the
   height ``cut`` (None: never cut);
-- draw_cloth(cloth, wireframe, anchors), from Cloth.render: the cloth as draw_ground took it, and its anchors. A cloth
+- draw_cloth(cloth, wireframe, anchors, through), from Cloth.render: the cloth as draw_ground took it, and its anchors,
+  with ``through`` also where cloth or the sphere hides them. A cloth
   with a band sewn into its border also has ``border``, half the side of its rest sheet, whose x and z are measured
   from its middle, and the band's width; and the band is drawn. Without a ``border``, or with None, none is;
 - load_kernels(), before a display is taken: the kernels of the finer mesh, compiled or loaded from Warp's cache;
-- next_light(), from Keyboard.pre_render (key L): the next of the lights, from the next frame drawn on.
+- next_light(), from Keyboard.pre_render (key L): the next of the lights, from the next frame drawn on;
+- forget_views(*more), from the main thread once the render loop has ended: CUDA's views of the GL buffers are
+  let go without a call that CUDA refuses there;
+- settle_collector(frame), from Scene.render: once the start is over, Python's garbage collector no longer goes
+  through what the start made.
 """
 
 import ctypes
+import gc
 import math
 import os
 
@@ -41,13 +47,13 @@ from OpenGL.GL import *
 from OpenGL.GLU import *
 
 
-# The lights of the scene, in the order in which next_light() goes through them: top and sun, a key light that stands in
+# The lights of the scene, in the order in which next_light() goes through them: sun and top, a key light that stands in
 # the room, whose shadows fall on the cloth, the sphere and the ground; 0, a key light that follows the camera, and
 # shadows on the ground alone, straight down.
-lights = ("top", "sun", "0")
+lights = ("sun", "top", "0")
 # The one in use: at the start CLOTH_SHADOWS, then the key L's (next_light). The drawing takes it once a frame
 # (ClipLook.begin_frame).
-clothShadows = os.environ.get("CLOTH_SHADOWS") or "top"
+clothShadows = os.environ.get("CLOTH_SHADOWS") or "sun"
 if clothShadows not in lights:
     raise ValueError(f"CLOTH_SHADOWS={clothShadows}: choose 0, top or sun")
 
@@ -955,8 +961,42 @@ def load_kernels():
     wp.force_load(device=wp.get_device(), modules=[_split.module])
 
 
+#: The drawn frame at which the start is over for Python's garbage collector (settle_collector).
+SETTLED_FRAME = 30
+_settled = False
+
+
+def settle_collector(frame):
+    """Once, from the SETTLED_FRAME-th drawn ``frame`` on: what the start made is set aside from Python's cyclic
+    garbage collector (gc.freeze()). A full collection goes through every object alive, 220 000 of them at 200
+    cells, and took 27 to 29 ms, a frame and a half, about every 17 s while an example ran, to find 42 objects.
+    With the start's objects set aside it takes 0.5 ms (headless by the clock, 3 runs of each). Nothing that
+    the examples drop later waits for that collector: a solver made anew after a cut, and R, give their GPU memory
+    back by reference counts (with the collector off, 12 solvers made anew and 4 resets: Warp's pool and the count
+    of its arrays came back every time)."""
+    global _settled
+    if not _settled and frame >= SETTLED_FRAME:
+        _settled = True
+        gc.freeze()
+
+
+def forget_views(*more):
+    """The end of the drawing, for the main thread once the render loop has ended (shaderbang's run() has
+    returned): CUDA's views of the GL buffers, the drawn cloth's and ``more`` (each a view or None), are let go
+    without asking CUDA. CUDA gives a buffer back only in the thread that has the OpenGL context, the render
+    thread's, which has ended; Warp asks it wherever a view is dropped, at the exit in the main thread, and then
+    prints CUDA's refusal ("Warp CUDA error 219: invalid OpenGL or DirectX context"). The process ends with
+    them, and the driver takes back what they held."""
+    views = [view for view in more if view is not None]
+    for drawn in (() if _clipLook is None else (_clipLook.filled, _clipLook.wires)):
+        views += [view for view, _ in drawn._views.values()]
+        drawn._views.clear()
+    for view in views:
+        view.resource = None  # what RegisteredGLBuffer.__del__ would hand to CUDA
+
+
 def next_light():
-    """The next of the lights (key L): top, sun, 0 and top again, from the next frame drawn on. It only notes the name:
+    """The next of the lights (key L): sun, top, 0 and sun again, from the next frame drawn on. It only notes the name:
     it may be called before there is an OpenGL context, or without one."""
     global clothShadows
     clothShadows = lights[(lights.index(clothShadows) + 1) % len(lights)]
@@ -1054,9 +1094,10 @@ def _draw_ball(pos: wp.vec3, rad: float, quat: wp.quat, cut: Optional[float], fi
         glPopMatrix()
 
 
-def draw_cloth(cloth, wireframe: bool, anchors):
+def draw_cloth(cloth, wireframe: bool, anchors, through: bool = False):
     """The cloth, filled or as its ``wireframe`` (as draw_ground was told), and its ``anchors``: (position, selected)
-    pairs, drawn as white balls, red when selected, under the fixed-function light (init_gl)."""
+    pairs, drawn as white balls, red when selected, under the fixed-function light (init_gl). ``through``: what cloth
+    or the sphere hides of them is drawn too, dim (the examples' key X)."""
     glPolygonMode(GL_FRONT_AND_BACK, GL_LINE if wireframe else GL_FILL)
     glLineWidth(1.0)
 
@@ -1076,12 +1117,29 @@ def draw_cloth(cloth, wireframe: bool, anchors):
     glUseProgram(0)
 
     glPolygonMode(GL_FRONT_AND_BACK, GL_FILL)
-    for pos, selected in anchors:
-        if selected:
-            glColor3f(0.9, 0.1, 0.1)
-        else:
-            glColor3f(1.0, 1.0, 1.0)
-        glPushMatrix()
-        glTranslatef(pos[0], pos[1], pos[2])
-        gluSphere(look.quad, 0.02, 40, 40)
-        glPopMatrix()
+    # The anchors, balls of 0.02 m: as they are seen and, with ``through``, once more, dim, what cloth or the sphere
+    # hides of them (the ground hides what is under it). An anchor is a handle: a press near it takes it (the
+    # examples' Cloth.drag_anchor), also when a drag has left it under a heap of cloth, and ``through`` shows where
+    # it is. Not without being asked for: a ball that shows through the cloth before it reads as lying on it.
+    for hidden in (((False, True) if through else (False,)) if anchors else ()):
+        if hidden:
+            glDepthFunc(GL_GREATER)
+            glDepthMask(GL_FALSE)
+            glEnable(GL_BLEND)
+            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
+            glClipPlane(GL_CLIP_PLANE0, (0.0, 1.0, 0.0, 0.0))
+            glEnable(GL_CLIP_PLANE0)
+        for pos, selected in anchors:
+            if selected:
+                glColor4f(0.9, 0.1, 0.1, 0.4 if hidden else 1.0)
+            else:
+                glColor4f(1.0, 1.0, 1.0, 0.4 if hidden else 1.0)
+            glPushMatrix()
+            glTranslatef(pos[0], pos[1], pos[2])
+            gluSphere(look.quad, 0.02, 40, 40)
+            glPopMatrix()
+        if hidden:
+            glDisable(GL_CLIP_PLANE0)
+            glDisable(GL_BLEND)
+            glDepthMask(GL_TRUE)
+            glDepthFunc(GL_LESS)

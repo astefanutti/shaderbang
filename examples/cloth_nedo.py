@@ -69,16 +69,17 @@ Keyboard Controls
                       while running, a slow motion)
     R               Reset the cloth to its initial state
     W               Toggle wireframe rendering
-    L               The next light: top -> sun -> none -> top (see CLOTH_SHADOWS below)
+    L               The next light: sun -> top -> none -> sun (see CLOTH_SHADOWS below)
     Ctrl+A          Select all anchors
     Delete / Bksp   Remove selected anchors
     N               Lock the cloth where it is at its four corners (anchors, as Ctrl + release makes them)
+    X               Show the anchors through what hides them, dimly: off <-> on (off at the start)
     Ctrl+C          Quit
 
 Mouse Controls
 --------------
     Left drag on cloth      Grab the cloth under the pointer and pull it
-    Left drag on an anchor  Move a locked anchor (it stays locked)
+    Left drag on an anchor  Move a locked anchor (it stays locked), also one that cloth or the sphere hides (X shows it)
     Left drag elsewhere     Orbit the camera
     Right drag              Track (pan) the camera
     Scroll wheel            Dolly (zoom) the camera
@@ -88,7 +89,7 @@ Mouse Controls
 Touchscreen Controls
 --------------------
     1 finger on cloth       Grab the cloth under the finger and pull it
-    1 finger on an anchor   Move a locked anchor (it stays locked)
+    1 finger on an anchor   Move a locked anchor (it stays locked), also one that cloth or the sphere hides (X shows it)
     1 finger elsewhere      Orbit the camera (trackball)
     2-3 fingers             Track, dolly, and rotate the camera
     4 fingers               Translate the sphere (down onto the ground: it flattens and grips the cloth)
@@ -176,7 +177,7 @@ The solver reads these environment variables:
                       The band is drawn as a dark webbing strap with a light stripe near either edge and metal
                       eyelets, one at each corner and the others about every half metre between, on both sides of
                       the cloth and in the wireframe. The eyelets are drawn only: the cloth has no hole there
-    CLOTH_SHADOWS     the light at the start (default: top); the key L goes on to the next: top, sun, none, top.
+    CLOTH_SHADOWS     the light at the start (default: sun); the key L goes on to the next: sun, top, none, sun.
                       top and sun: the light stands in the room, straight above or 41 degrees above the ground, and
                       the cloth and the sphere throw their shadows on the ground, on the cloth and on the sphere
                       (cloth_look.py). 0 (none): the light follows the camera, and the cloth and the sphere throw a
@@ -259,6 +260,11 @@ The solver reads these environment variables:
                       (default: 512; 0, none): a cut is written into the running solver, which keeps its pair
                       lists and its captured graph, instead of making it anew (past that room it is made anew,
                       with twice the room from then on, also after R: two slow frames)
+    NEDO_STATS        1: every 2 s, a line on what the frames since the last line took: pictures a second, time steps
+                      a frame, what a time step takes and what a frame takes beside its time steps (the drawing, the
+                      wait for the display), the scene's pace (its time over the clock's), and the sphere: how far it
+                      moved, how much of the hand's move cloth in its way took off, and the most that waited for a
+                      later frame (the sphere behind the hand). To compare a run with NEDO_PACE and one without
     NEDO_SPHERE_MASS  the sphere's mass [kg] at 0.5 m, as the cube of its radius (default: 0, none). With one, the
                       sphere that no hand holds keeps the motion and the spin that its last held frames gave it; the
                       cloth it touches slows it by the momentum it gives that cloth (the cloth's own budget over
@@ -357,7 +363,8 @@ from nedo_warp.pace import Pace
 
 # The drawing, the same as examples/cloth_xpbd_dat.py's: cloth_look.py, next to this file.
 import cloth_look
-from cloth_look import draw_background, draw_cloth, draw_ground, draw_sphere, init_gl, next_light
+from cloth_look import (draw_background, draw_cloth, draw_ground, draw_sphere, forget_views, init_gl, next_light,
+                        settle_collector)
 
 
 # Settings
@@ -421,6 +428,7 @@ nedoIterations = int(os.environ.get("NEDO_ITERATIONS", "10"))  # network iterati
 nedoPace = float(os.environ.get("NEDO_PACE") or "0")
 if not 0.0 <= nedoPace < math.inf:
     raise ValueError(f"NEDO_PACE={nedoPace}: scene time over clock time, 0 or more (0: a fixed time every frame)")
+nedoStats = os.environ.get("NEDO_STATS", "0") == "1"          # a line every 2 s on what the frames took (Stats)
 nedoDensity = float(os.environ.get("NEDO_DENSITY", "0.2"))    # cloth mass per area [kg/m^2]
 nedoStretch = float(os.environ.get("NEDO_STRETCH", "200.0"))  # membrane shear modulus mu [N/m]; the first Lame parameter is twice it
 nedoBend = float(os.environ.get("NEDO_BEND", "0.003"))        # bending stiffness per length of hinge [N]
@@ -647,11 +655,53 @@ if not os.environ.get("NEDO_NETWORK") and wp.get_device().arch < 80:
 # The cloth
 
 
+class Stats:
+    """NEDO_STATS=1: what the frames took, a line every ``every`` seconds of the clock."""
+
+    def __init__(self, step: float, every: float = 2.0, clock=time.perf_counter):
+        self.step, self.every, self.clock = step, every, clock
+        self.since = None
+        self._clear()
+
+    def _clear(self):
+        self.frames = self.steps = 0
+        self.stepped = self.moved = self.off = self.waited = 0.0
+
+    def begin(self):
+        """A frame starts."""
+        now = self.clock()
+        if self.since is None:
+            self.since = now
+        elif now - self.since >= self.every and self.frames:
+            seconds, frames, steps = now - self.since, self.frames, max(self.steps, 1)
+            print(f"stats: {frames / seconds:.1f} pictures/s, {self.steps / frames:.2f} time steps a frame, "
+                  f"{1.0e3 * self.stepped / steps:.2f} ms a time step, "
+                  f"{1.0e3 * (seconds - self.stepped) / frames:.1f} ms a frame beside them, "
+                  f"pace {self.steps * self.step / seconds:.2f}; sphere moved {self.moved:.2f} m, "
+                  f"{self.off:.2f} m taken off, {1.0e3 * self.waited:.0f} mm behind at most", flush=True)
+            self.since = now
+            self._clear()
+        self.frames += 1
+
+    def ran(self, steps: int, moved: float, off: float, waits: float):
+        """The frame's time steps: how many, how far the sphere moves in them, what the rules of the cloth in its
+        way took off its move, and what of it waits for the next frames."""
+        self.steps += steps
+        self.moved += moved
+        self.off += off
+        self.waited = max(self.waited, waits)
+
+    def took(self, seconds: float):
+        """What the frame's time steps took, with what the example does around them (Cloth.simulate)."""
+        self.stepped += seconds
+
+
 class State(Flag):
     RUN = auto()        # the simulation runs (P)
     STEP = auto()       # one step, also while paused (Space / Right)
     TIME_STEP = auto()  # a step is one time step of the solver, not a frame (S)
     WIREFRAME = auto()  # the cloth is drawn as lines (W)
+    THROUGH = auto()    # the anchors show dimly through what hides them (X)
 
 
 state = State.RUN
@@ -787,6 +837,7 @@ class Cloth(Input):
 
         self.driver = None  # the solver, made by prepare(), init() or init_headless() (see _attach)
         self.pace = None  # with NEDO_PACE, the time steps of each frame (see _attach)
+        self.stats = None  # with NEDO_STATS=1, what the frames took (see _attach)
         self._drawn = False  # whether there is a GL context (init), or none (init_headless)
         self._untested = 0  # with NEDO_PACE, the time steps since the last look for edges to cut (_tear_due)
         self.tearing = None  # with NEDO_TEAR=1, the cuts (see _tear)
@@ -848,6 +899,8 @@ class Cloth(Input):
         sphereMoveLimit = min(0.5, (config.predictor_passes - 1) * sphereGrowLimit / 3.0)
         if nedoPace > 0.0:
             self.pace = Pace(nedoPace, config.dt, self.driver.steps)
+        if nedoStats:
+            self.stats = Stats(config.dt)
         # The solver's arrays are the cloth's: picking and drawing read them (the mesh's rows: with room for the cuts,
         # the solver has more).
         self.pos = self.driver.positions[:self.numParticles]
@@ -880,9 +933,12 @@ class Cloth(Input):
             self._attach()
 
     def pre_render(self, **kwargs):
+        if self.stats is not None:
+            self.stats.begin()
         if self.pace is not None:
             self.pace.begin()
         self.update_anchors()
+        began = self.stats.clock() if self.stats is not None else 0.0
         if self.pace is not None and State.RUN in state and State.TIME_STEP not in state:
             self.simulate(steps=self.pace.steps(), running=True)
         else:
@@ -890,12 +946,14 @@ class Cloth(Input):
                 self.pace.skip()
             if state & (State.RUN | State.STEP):
                 self.simulate(steps=1 if State.TIME_STEP in state else None)
+        if self.stats is not None:
+            self.stats.took(self.stats.clock() - began)
 
     def render(self, **kwargs):
         host_pos = self.hostPos.numpy()
         draw_cloth(self, State.WIREFRAME in state,
                    [(host_pos[anchor.id], AnchorFlag.SELECTED in anchor.flags) for anchor in self.anchors
-                    if anchor.flags & (AnchorFlag.ACTIVE | AnchorFlag.LOCKED)])
+                    if anchor.flags & (AnchorFlag.ACTIVE | AnchorFlag.LOCKED)], State.THROUGH in state)
 
     def post_render(self, **kwargs):
         if self.pace is not None:
@@ -924,12 +982,13 @@ class Cloth(Input):
         # ... that no pointer is dragging already: two pointers on one anchor would share its one target,
         # and the first to lift would lock it again under the other. ray_to_sphere meets the whole line, also
         # behind the ray's start: an anchor counts only if it is in front of it, where it is drawn (the middle
-        # of the two distances is the anchor's own), and in sight.
+        # of the two distances is the anchor's own). Cloth before it does not keep the press from it: the key X shows it
+        # through what hides it (cloth_look.draw_cloth), and one that a drag left under a heap of cloth, or behind
+        # the patch that it holds, crumpled, stays within reach. Nor does the sphere before it.
         for anchor in filter(lambda a: a.flags & AnchorFlag.LOCKED and not a.flags & AnchorFlag.ACTIVE,
                              self.anchors):
             dist = ray_to_sphere(origin, direction, wp.vec3f(host_pos[anchor.id]), 0.08)
-            if (dist and dist[0] + dist[1] > 0.0 and (not min_anchor_dist or dist[0] < min_anchor_dist)
-                    and self._in_sight(origin, host_pos[anchor.id])):
+            if dist and dist[0] + dist[1] > 0.0 and (not min_anchor_dist or dist[0] < min_anchor_dist):
                 min_anchor_dist = dist[0]
                 near_anchor = anchor
 
@@ -986,15 +1045,14 @@ class Cloth(Input):
         if particle_id < 0 and not min_anchor_dist:
             return None
 
-        # Check if the sphere is hit by the ray before any hit anchor or fabric: by its near side, the one that
-        # is drawn, in front of the ray's start
+        # Check if the sphere is hit by the ray before any fabric: by its near side, the one that is drawn, in
+        # front of the ray's start. It has no say over a locked anchor near the ray.
         dist = ray_to_sphere(origin, direction, sphere.center, sphere.radius)
-        if dist and dist[0] > 0.0 and (not near_anchor or dist[0] < min_anchor_dist) \
-                and (particle_id < 0 or dist[0] < grab_depth):
+        if not near_anchor and dist and dist[0] > 0.0 and (particle_id < 0 or dist[0] < grab_depth):
             return None
 
-        # A locked anchor in sight within a finger's radius of the ray is the one pressed, also where the ray meets
-        # cloth before its ball: seen at a slant, the cloth that lies in front of it.
+        # A locked anchor within a finger's radius of the ray is the one pressed, also where the ray meets cloth
+        # or the sphere before its ball: the cloth that lies in front of it seen at a slant, or what hides it.
         if near_anchor:
             near_anchor.flags |= AnchorFlag.ACTIVE
             near_anchor.screen = wp.vec2(screen_x, screen_y)
@@ -1014,22 +1072,6 @@ class Cloth(Input):
 
         self.anchors.append(anchor)
         return anchor.drag()
-
-    def _in_sight(self, origin, point) -> bool:
-        """Neither cloth nor the sphere on the way from ``origin`` to the anchor at ``point``, up to the ball that it
-        is drawn as (0.02 m): the cloth it is on does not hide it, nor does a layer that lies on it."""
-        way = wp.vec3(float(point[0]), float(point[1]), float(point[2])) - origin
-        reach = wp.length(way) - 0.02
-        direction = wp.normalize(way)
-        self._pickDist.fill_(1.0e6)
-        wp.launch(kernel=Cloth.cast_ray,
-                  dim=self.numTris,
-                  inputs=[origin, direction, self.pos, self.triIds],
-                  outputs=[self._pickDist])
-        if float(self._pickDist.numpy()[0]) < reach:
-            return False
-        dist = ray_to_sphere(origin, direction, sphere.center, sphere.radius)
-        return not (dist and 0.0 < dist[0] < reach)
 
     def _fingertip_patch(self, particle_id, host_pos, claimed):
         """Membership of a fingertip grab centered on particle_id: every particle
@@ -1225,6 +1267,7 @@ class Cloth(Input):
         # asked, later. In the time-step mode the turn waits with them; a running frame makes the whole turn.
         share = count / driver.steps
         sphere.coast(share)  # with a mass, a sphere that no hand holds moves on (NEDO_SPHERE_MASS)
+        asked = wp.length(sphere.dc)  # for Stats
         keep = 1.0
         moved = wp.length(sphere.dc)
         if moved > sphereMoveLimit * share:
@@ -1266,6 +1309,9 @@ class Cloth(Input):
             sphere.dc = sphere.dc * keep
             sphere.dr = sphere.dr * keep
         sphere.next_face = self._face_height() if sphereThick else sphereCut
+        if self.stats is not None:
+            moved, waits = wp.length(sphere.dc), wp.length(sphere.rest_dc)
+            self.stats.ran(count, moved, max(asked - moved - waits, 0.0), waits)
         self._write_colliders(count)
         if nedoSphereMass > 0.0 and sphere.flying:  # the cloth's momentum before and after: what the sphere gave it
             self._weigh(0)
@@ -1866,6 +1912,7 @@ class Scene(Input):
         init_gl(width, height)
 
     def render(self, frame, time):
+        settle_collector(frame)
         draw_background(float(wp.length(camera.target - camera.pos)))
 
 
@@ -2324,6 +2371,8 @@ class Keyboard(shaderbang.input.Keyboard):
             state ^= State.WIREFRAME
         if self.pressed(EV_KEY.KEY_L):
             next_light()
+        if self.pressed(EV_KEY.KEY_X):
+            state ^= State.THROUGH
         if self.down(any, EV_KEY.KEY_RIGHT, EV_KEY.KEY_SPACE):
             state |= State.STEP
         if self.down(any, EV_KEY.KEY_LEFTCTRL, EV_KEY.KEY_RIGHTCTRL) and self.pressed(EV_KEY.KEY_A):
@@ -2492,6 +2541,7 @@ if __name__ == "__main__":
     Thread(target=hot_plug_devices, args=[devices, inotify], daemon=True).start()
 
     ret = run(options(args))
+    forget_views()  # the render loop has ended, and its thread had the GL context
     if ret != 0:
         devices.close()
         exit(ret)

@@ -146,8 +146,10 @@ Keyboard Controls
     C               Toggle the particle contacts (the cushion between
                     layers; the cloth never crosses itself either way)
     W               Toggle wireframe rendering
-    L               The next light: top -> sun -> none -> top (see
+    L               The next light: sun -> top -> none -> sun (see
                     CLOTH_SHADOWS in --help)
+    X               Show the anchors through what hides them, dimly:
+                    off <-> on (off at the start)
     Ctrl+A          Select all anchors
     Delete / Bksp   Remove selected anchors
 
@@ -219,12 +221,13 @@ from nedo_warp import broadphase as bp
 
 # The drawing, the same as examples/cloth_nedo.py's: cloth_look.py, next to this file.
 import cloth_look
-from cloth_look import draw_background, draw_cloth, draw_ground, draw_sphere, init_gl, next_light
+from cloth_look import (draw_background, draw_cloth, draw_ground, draw_sphere, forget_views, init_gl, next_light,
+                        settle_collector)
 
 
 parser = argparse.ArgumentParser(description="Run cloth simulation",
                                  epilog="CLOTH_SHADOWS in the environment is the light at the start (default: "
-                                        "top); the key L goes on to the next: top, sun, none, top. With top and sun "
+                                        "sun); the key L goes on to the next: sun, top, none, sun. With top and sun "
                                         "the light stands in the room, straight above or 41 degrees above the "
                                         "ground, and the cloth and the sphere throw their shadows on the ground, on "
                                         "the cloth and on the sphere; with 0 (none) it follows the camera, and they "
@@ -325,6 +328,7 @@ class State(Flag):
     SOLVER_STEP = auto()
     SELF_COLLISION = auto()
     WIREFRAME = auto()
+    THROUGH = auto()  # the anchors show dimly through what hides them (X)
 
 
 STEPS = State.FRAME_STEP | State.SMALL_STEP | State.CONTACT_STEP | State.SOLVER_STEP
@@ -1846,7 +1850,8 @@ class Cloth(Input):
         host_pos = self.hostPos.numpy()
         for anchor in filter(lambda a: a.flags & AnchorFlag.LOCKED, self.anchors):
             dist = ray_to_sphere(origin, direction, wp.vec3f(host_pos[anchor.id]), 0.08)
-            if dist and (not min_anchor_dist or dist[0] < min_anchor_dist):
+            # ray_to_sphere meets the whole line: an anchor counts only if it is in front of the ray's start
+            if dist and dist[0] + dist[1] > 0.0 and (not min_anchor_dist or dist[0] < min_anchor_dist):
                 min_anchor_dist = dist[0]
                 near_anchor = anchor
 
@@ -1861,13 +1866,15 @@ class Cloth(Input):
         if not hit and not min_anchor_dist:
             return None
 
-        # Check if with the sphere is hit by the ray before any hit anchor or triangle
+        # Check if the sphere is hit by the ray before any hit triangle. It has no say over a locked anchor near
+        # the ray
         dist = ray_to_sphere(origin, direction, sphere.center, sphere.radius)
-        if dist and (not near_anchor or dist[0] < min_anchor_dist) and (not hit or dist[0] < min_tri_dist):
+        if not near_anchor and dist and (not hit or dist[0] < min_tri_dist):
             return None
 
-        # Check if the hit locked anchor is closer than the hit triangle
-        if near_anchor and (not hit or min_anchor_dist <= min_tri_dist):
+        # A locked anchor within a finger's radius of the ray is the one pressed, whatever lies before its ball,
+        # cloth or the sphere: the key X shows it through what hides it (cloth_look.draw_cloth), as in cloth_nedo.py
+        if near_anchor:
             near_anchor.flags |= AnchorFlag.ACTIVE
             near_anchor.depth = min_anchor_dist
             near_anchor.screen = wp.vec2(screen_x, screen_y)
@@ -2358,7 +2365,7 @@ class Cloth(Input):
         host_pos = self.hostPos.numpy()
         draw_cloth(self, State.WIREFRAME in state,
                    [(host_pos[anchor.id], AnchorFlag.SELECTED in anchor.flags) for anchor in self.anchors
-                    if anchor.flags & (AnchorFlag.ACTIVE | AnchorFlag.LOCKED)])
+                    if anchor.flags & (AnchorFlag.ACTIVE | AnchorFlag.LOCKED)], State.THROUGH in state)
 
     def reset(self):
         # The flat rest sheet does not cross itself: the contact step starts again from it, with a new pair search
@@ -2712,6 +2719,8 @@ class Keyboard(shaderbang.input.Keyboard):
             state ^= State.WIREFRAME
         if self.pressed(EV_KEY.KEY_L):
             next_light()
+        if self.pressed(EV_KEY.KEY_X):
+            state ^= State.THROUGH
         if self.down(any, EV_KEY.KEY_RIGHT, EV_KEY.KEY_SPACE):
             state |= State.STEP
         if self.down(any, EV_KEY.KEY_LEFTCTRL, EV_KEY.KEY_RIGHTCTRL) and self.pressed(EV_KEY.KEY_A):
@@ -2737,6 +2746,7 @@ class Scene(Input):
         init_gl(width, height)
 
     def render(self, frame, time):
+        settle_collector(frame)
         draw_background(float(wp.length(camera.target - camera.pos)))
 
 
@@ -2926,6 +2936,7 @@ if __name__ == "__main__":
     Thread(target=hot_plug_devices, args=[devices, inotify], daemon=True).start()
 
     ret = run(options(args))
+    forget_views()  # the render loop has ended, and its thread had the GL context
     if ret != 0:
         devices.close()
         exit(ret)
