@@ -10,7 +10,7 @@ first line of its output names the configuration it runs. With tearing (NEDO_TEA
 NEDO_SPHERE_ROOM=0) a pull that the cloth holds the other way also pulls the cloth around its patch, out to
 NEDO_PULL_HELD times the fingertip's radius (3 by default with tearing), and two pointers pulling apart must tear
 the cloth between them; without tearing (NEDO_PULL_HELD=1, the default then) every pull is its fingertip's patch,
-as before, and the cloth does not tear.
+and the cloth does not tear.
 
 The cloth (`Cloth.init_headless`, 200 cells) falls flat from its rest shape, the sphere out of its way, and lies
 still 30 frames; each gesture starts from a fall of its own. The demo's own Mouse, Touchscreen and Keyboard
@@ -46,7 +46,6 @@ pull is its fingertip's patch. In every case, after each release no edge of the 
 vertex may be under the ground. Every gesture is reported before the test fails.
 """
 
-import math
 import os
 import subprocess
 import sys

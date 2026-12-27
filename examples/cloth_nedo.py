@@ -125,9 +125,9 @@ The solver reads these environment variables:
                       one time step each, to find the display's refresh. At 1 on a 60 Hz display
                       frames of two and of three time steps take turns, and the cloth moves half as far again in one
                       picture as in the next; on a display set to 50 Hz (--refresh 50) every frame runs three.
-                      A hand that moves as before then gives the cloth half the time: the sphere's highest speed is per
+                      The same move of the hand then gives the cloth half the time: the sphere's highest speed is per
                       time of the cloth, and cloth is wound less far by the same turn. Space, Right and the time-step
-                      mode (S) are as before.
+                      mode (S) are as without NEDO_PACE.
                       While the sphere grows in cloth wound 2.5 turns (200 cells drawn off screen at 3840 x 2400 on an
                       RTX 5090, on a 60 Hz display that is played, not a real one, 3 to 5 runs of each): without it, 28
                       to 30 pictures a second at 0.94 to 1.00 of real time, and 39 to 40 at 1.29 to 1.35 with
@@ -197,7 +197,7 @@ The solver reads these environment variables:
                       runs; 60 cm apart in the middle, at 3.4 m, 7 runs; both patches kept in all)
     NEDO_DAMPING      off, minimal, low, medium or high: the cloth presets of the NeDO web demo (default: low)
     NEDO_SPHERE_FLAT  1 (default): the sphere goes down to the ground and flattens there, its face gripping
-                      the cloth under it; 0: it stops 2 cm above the ground, as before
+                      the cloth under it; 0: it stops 2 cm above the ground
     NEDO_SPHERE_ROOM  what the sphere does at cloth that did not get out of its way (default: slide):
                       slide, it goes along it or over it; 1, it stands still; 0, it goes through it, and
                       NEDO_SPHERE_THICK and NEDO_TEAR are on unless they are given: the sphere goes where the
@@ -226,19 +226,18 @@ The solver reads these environment variables:
                       inside the sphere for seconds. The slide costs most where much cloth is pressed together,
                       and GPU memory (its lists take about four times that of the pairs themselves)
     NEDO_TEAR         1 (the default with NEDO_SPHERE_ROOM=0): the cloth tears. Once every NEDO_STEPS time steps, every
-                      edge whose stretch across it passes tearStretch is cut (the stretch of its two triangles in the
-                      direction that pulls them apart, the smaller of the two), unless its middle lies deeper
-                      than the contact radius (2 mm) in the sphere or the ground, or under the sphere's flat face,
-                      and the cloth goes on as the mesh that the cuts leave (nedo_warp/tear.py; R gives the whole
-                      cloth back). 0 (the default otherwise): it does not tear. Headless at 200 cells,
-                      the sphere grown to 1.25 m in cloth wound round it, the hand turning by drawn frames: no edge was
-                      cut at 2 turns and at 2.5 (3 runs each; before a slid step was bounded, 4 runs of 9 at 2.5 turns
-                      cut 77 to 106); grown 128 times from four states of tighter knots (up to 3.5 turns), saved just
-                      before the growth, it cut 37 to 445, half of those 190 or fewer. By the clock the same hand winds
-                      the cloth tighter (NEDO_SPHERE_ROOM): with --triple-buffer a hand that turned the sphere twice in
-                      about 3 s tore the cloth in 4 of 4 runs (102 to 361 edges), and 2.5 times in 4 s in 38 of 38 (54 to
-                      434 in 37 of them, half of all 146 or fewer).
-                      A tear can run away: in the other one a knot stayed stretched to many times its length after the
+                      edge whose stretch across it passes NEDO_TEAR_STRETCH is cut (the stretch of its two triangles in
+                      the direction that pulls them apart, the smaller of the two), unless its middle lies deeper than
+                      the contact radius (2 mm) in the sphere or the ground, or under the sphere's flat face, and the
+                      cloth goes on as the mesh that the cuts leave (nedo_warp/tear.py; R gives the whole cloth back). 0
+                      (the default otherwise): it does not tear. Headless at 200 cells, the sphere grown to 1.25 m in
+                      cloth wound round it, the hand turning by drawn frames: no edge was cut at 2 turns and at 2.5 (3
+                      runs each); grown 128 times from four states of tighter knots (up to 3.5 turns), saved just before
+                      the growth, it cut 37 to 445, half of those 190 or fewer. By the clock the same hand winds the
+                      cloth tighter (NEDO_SPHERE_ROOM): with --triple-buffer a hand that turned the sphere twice in
+                      about 3 s tore the cloth in 4 of 4 runs (102 to 361 edges), and 2.5 times in 4 s in 38 of 38 (54
+                      to 434 in 37 of them, half of all 146 or fewer).
+                      A tear can run away: in one run a knot stayed stretched to many times its length after the
                       hands were off, the heap crept 5 m along the ground, cloth went through cloth, and it tore on to
                       1964 edges. R gives the whole cloth back.
                       A vertex whose lips cannot start apart is held: no edge is cut at a triangle of it until it is
@@ -488,7 +487,7 @@ if nedoSphereRoom not in ("0", "1", "slide"):
 # move and 67 % of the first quarter of a turn, and the sheet winds up for half a turn in the first turn and 0.6 to
 # 0.7 of a turn in two, the face slipping on it more and more (0.3 to 0.5 with NEDO_SLIDE=0; pressed to 0.25 m after
 # a drag, 5 runs each); with 3.0 it winds no further and the sphere stops at half its move (measured). Its
-# round part has the friction of the sphere (0.4) as before, so that a drape slides off it.
+# round part has the friction of the sphere (0.4), so that a drape slides off it.
 # The flat sphere's moves are fitted to the cloth (Cloth._sphere_room, _sphere_slide) as the round sphere's are, but at
 # the ground (sphere_pressing: its lowest point within one frame's move of sphereLow), where two rules of a ball
 # squashed on the ground hold (sphere_lead). It never comes at the cloth lower than sphereLow: under its face that cloth
@@ -504,19 +503,19 @@ if nedoSphereRoom not in ("0", "1", "slide"):
 # Run ahead of where its lower layer lies lower than sphereLow, cloth stayed 2 to 7 mm inside for 1.4 to 3.3 s in 6 of
 # 12 presses of a sphere of 1.25 m onto the fallen sheet (the 4 vertices looked at: folds pinched at the rim of the
 # face; measured with NEDO_SLIDE=0). The sphere goes over such cloth instead. Cloth with only the ground under it, the
-# wrinkles of a sheet lying there, it runs ahead of as of higher cloth, and its face presses them flat. When it ran
+# wrinkles of a sheet lying there, it runs ahead of as of higher cloth, and its face presses them flat. Running
 # ahead of none of the cloth within a frame's move of sphereLow, a sphere of 1.25 m pressed onto the fallen sheet
-# stopped 1.0 to 1.1 m up on its wrinkles (13 to 27 mm high; 10 of 10 runs), 0.9 m up when pressed at a centimetre a
-# frame (6 of 6); now, pressed at 6 cm a frame, it comes down in 28 to 65 frames in 6 of 8 runs (the others stopped 0.27
+# stops 1.0 to 1.1 m up on its wrinkles (13 to 27 mm high; 10 of 10 runs), 0.9 m up when pressed at a centimetre a
+# frame (6 of 6); with this rule, pressed at 6 cm a frame, it comes down in 28 to 65 frames in 6 of 8 runs (the others stopped 0.27
 # and 0.68 m up), at a centimetre a frame in 144 frames in 3 of 3 (measured), and pressed level at 12 cm a frame
 # it comes down too (3 of 3; measured); pressed at 12 cm a frame at a slant (the camera pitched by 0.5), it stops
 # 0.28 to 0.34 m up (3 of 3; measured): on folds that the press
 # itself makes of the wrinkles. Pressed at 6 cm a frame, it stretches a few edges under the face, where its rim squeezes
-# the wrinkles into the ground, to 1.7 to 3.3 times their length while it comes down (1.04 to 1.08 when it ran ahead of
+# the wrinkles into the ground, to 1.7 to 3.3 times their length while it comes down (1.04 to 1.08 running ahead of
 # none of that cloth), and leaves edges up to 1.5 times their length there while it is down, 2.1 times when it stopped
 # part way on a fold (1.02 pressed at a centimetre a frame; 1.01 to 1.09 once it is lifted, measured). Grown while it is
 # down, its face widens until the ring of cloth that its rim pushes out folds onto itself and holds it: spread for 5 s
-# from 0.5 m toward 1.25 m, it reached 0.72 to 0.78 m (0.65 to 0.67 m when it ran ahead of none of the cloth near the
+# from 0.5 m toward 1.25 m, it reached 0.72 to 0.78 m (0.65 to 0.67 m running ahead of none of the cloth near the
 # ground; 3 runs each, measured). Its floor keeps the cloth that holds it below its centre, where going over it lifts
 # the sphere (with the centre down at sphereCut, that cloth was above the centre: run ahead of, it stayed inside the
 # sphere for 3.6 to 3.9 s in a heap; not run ahead of, it held the sphere at the ground after the turns; measured with
@@ -837,7 +836,7 @@ class Cloth(Input):
         self.pace = None  # with NEDO_PACE, the time steps of each frame (see _attach)
         self.stats = None  # with NEDO_STATS=1, what the frames took (see _attach)
         self._drawn = False  # whether there is a GL context (init), or none (init_headless)
-        self._untested = 0  # with NEDO_PACE, the time steps since the last look for edges to cut (_tear_due)
+        self._untested = 0  # the time steps since the last look for edges to cut (_tear_due)
         self.tearing = None  # with NEDO_TEAR=1, the cuts (see _tear)
         self.meshChanges = 0  # how many times the mesh changed (a tear, or a reset of a torn cloth)
         self.lastOrigin = None  # at the last change: the vertex of the mesh before it that each vertex comes from
@@ -854,7 +853,8 @@ class Cloth(Input):
         middle, half = rest[self.hostTriIds].mean(axis=1), rest.max(axis=0)
         band = np.min(half - np.abs(middle), axis=1, where=[True, False, True], initial=math.inf) < width
         if band.all():
-            raise ValueError(f"NEDO_HEM_WIDTH={nedoHemWidth}: a number below half the sheet's side")
+            raise ValueError(f"NEDO_HEM_WIDTH={nedoHemWidth}: the border would be the whole sheet; choose a narrower "
+                             "one, or more cells (--resolution)")
         self.border = float(half[0]), width  # for the drawing: the same triangles
         return dict(stiffness_factor=np.where(band, nedoHemTimes, 1.0),
                     weight_factor=np.where(band, nedoHemWeight, 1.0))
@@ -1102,8 +1102,10 @@ class Cloth(Input):
         with its fingertip patch, as an anchor that a pointer has grabbed there and locked: it is moved, selected
         and removed as one. A corner whose vertex a pointer or a lock has already is left as it is."""
         host_pos = self.hostPos.numpy()
-        claimed = {a.id for a in self.anchors}
-        for a in self.anchors:
+        # an anchor released in this frame (R, Delete) is dropped by update_anchors, after the keys
+        kept = [a for a in self.anchors if a.flags & (AnchorFlag.ACTIVE | AnchorFlag.LOCKED)]
+        claimed = {a.id for a in kept}
+        for a in kept:
             claimed.update(mid for mid, _ in a.group)
         last = int(self.root.max())  # the whole cloth's last vertex
         for row in (1, last // self.numCols - 1):
@@ -1322,7 +1324,7 @@ class Cloth(Input):
         if driver.stalled and not self._stalled:
             print("cloth: more cloth pairs than the solver can list; the cloth stands still until it is reset")
         self._stalled = driver.stalled
-        tear_due = self.tearing is not None and (not running or self._tear_due(count))
+        tear_due = self.tearing is not None and self._tear_due(count)
         if tear_due:
             # where the frame ends: cloth that the sphere or the ground holds inside is not tested
             self.tearing.launch(self.pos, driver.solver.colliders[count - 1])
@@ -1337,7 +1339,7 @@ class Cloth(Input):
             self.pace.look(driver.steps - self._untested, self.pace.clock() - began if tear_due else None)
 
     def _tear_due(self, count):
-        """Whether a running frame of ``count`` time steps ends with a look for edges to cut: once every nedoSteps time
+        """Whether a frame of ``count`` time steps ends with a look for edges to cut: once every nedoSteps time
         steps, so that how fast the cloth tears, and what the cuts cost, do not depend on how many time steps a frame
         has."""
         self._untested += count
@@ -1641,7 +1643,7 @@ class Cloth(Input):
     # Kernels
 
     @staticmethod
-    @wp.kernel(module="unique")  # its own module: without a mass the example's kernels are those it had
+    @wp.kernel(module="unique")  # its own module: compiled only with a mass
     def weigh_cloth(x: wp.array(dtype=wp.vec3),
                     v: wp.array(dtype=wp.vec3),
                     mass: wp.array(dtype=float),

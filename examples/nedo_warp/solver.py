@@ -519,7 +519,7 @@ def _keep_clear(colliders: wp.array[_energy.Collider], positions: wp.array[wp.ve
     its new surface, the outer one gets there and the inner one, which the truncation keeps behind it, stays in
     the body by the gap between them. With the gap kept, the outer layer leaves the inner one room, and
     `_hop_again` lets the inner one follow it. Only the round surface: the flat face of a cut sphere and the
-    half-spaces push the point out to their surface, as before. ``lifted`` gets one more than the slot of the round
+    half-spaces push the point out to their surface. ``lifted`` gets one more than the slot of the round
     body whose round surface moved the point (0 for none), and ``stacks`` a 1 at that place and at 0: with
     ``SolverConfig.stack`` the cloth farther out follows it (`NedoSolver._stack`). A move of no more than rounding,
     which cloth that lies on a still body gets, starts no stack."""
@@ -1404,7 +1404,7 @@ class NedoSolver:
         (`_stack_pairs`), layer after layer, each keeping the gap it had from the one under it where the step began, up
         to the room of one layer (the cloth's contact radius), and none farther from the body than its own gap then
         (the surface, for cloth that began inside the body) and that room. Only the starts move: the hops toward them
-        and the iterations are truncated as before. The gap grows strictly along a chain, so the passes end; at most
+        and the iterations are truncated as in any step. The gap grows strictly along a chain, so the passes end; at most
         ``stack_passes`` of them are made in a step. Nothing runs for a body that moved no start."""
         # one element each: without a graph, capture_if copies the whole condition into one
         wp.capture_if(self._stacks[:1], on_true=self._stack_bodies, colliders=colliders)

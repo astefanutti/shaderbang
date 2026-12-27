@@ -607,7 +607,7 @@ class NativeNetwork:
         self.kernels = (k_reduce, k_encode, k_update, k_finish)
         self.count = wp.array([m, degree], dtype=wp.int32, device=d)
         """The number of the mesh's vertices, read by UPDATE and FINISH on the device, and the slots that its vertex of
-        most neighbours fills, read by UPDATE (made last: the arrays before it are where they are without it)."""
+        most neighbours fills, read by UPDATE."""
 
     def _table(self, edges, mesh_count):
         """The neighbour table [slots, padded] of the mesh's vertices, the inverses of their degrees, and the largest

@@ -48,6 +48,8 @@ class Pace:
 
     def __init__(self, pace: float, step: float, most: int, *, loop: str = "wait", clock=time.perf_counter):
         self.pace, self.step, self.most = float(pace), float(step), int(most)
+        if loop not in LOOPS:
+            raise ValueError(f"loop={loop!r}: choose one of {', '.join(LOOPS)}")
         self.loop, self.clock = loop, clock
         self.refresh = math.inf
         """Time between two refreshes of the display [s], once `FRAMES` frames have shown it."""
