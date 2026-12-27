@@ -58,7 +58,7 @@ def rate(out, start, end):
 
 def test_real_time_at_rest():
     """Cheap frames keep the pace asked for and a picture at every refresh, two and three time steps in turn at 60 Hz,
-    also with a clock that is up to half a millisecond late, once the refresh is known (30 frames)."""
+    also with a clock that is up to half a millisecond late, once the refresh is known."""
     for loop in ("wait", "ahead"):
         for hz, want in ((60.0, {2, 3}), (50.0, {3}), (30.0, {5})):
             out = play(Pace(1.0, STEP, 5, loop=loop), 6.0, lambda t: 0.0017, hz=hz, jitter=0.0005)
@@ -70,6 +70,62 @@ def test_real_time_at_rest():
                 assert all(a != b for a, b in zip(n, n[1:])), "two and three do not run in turn"
     # Twice real time is all that five time steps a frame can do at 60 Hz.
     assert abs(rate(play(Pace(4.0, STEP, 5), 6.0, lambda t: 0.0017), 1.5, 6.0)[0] - 2.0) < 0.01
+
+
+def test_starts_at_its_pace():
+    """The scene has the pace asked for from its sixth frame on, on displays of any rate that one time step leaves half
+    a refresh (with "ahead", any time over)."""
+    for loop, rates in (("wait", (50.0, 60.0, 75.0)), ("ahead", (50.0, 60.0, 75.0, 120.0, 144.0))):
+        for asked in (1.0, 2.0):
+            for hz in rates:
+                pace = Pace(asked, STEP, 5, loop=loop)
+                out = play(pace, 1.0, lambda t: 0.0012, rest=0.002, hz=hz, jitter=0.0003)
+                assert abs(pace.refresh * hz - 1.0) < 0.02, (loop, asked, hz, 1.0 / pace.refresh)
+                got = rate(out, out[5][0], out[5][0] + 0.4)[0]
+                assert abs(got - min(asked, 5 * STEP * hz)) < 0.12 * asked, (loop, asked, hz, got)
+
+
+def test_slow_first_frames():
+    """First frames that all take two refreshes do not make the display one of half its rate, though all the time steps
+    of a frame take more than a refresh afterwards too."""
+    for loop in ("wait", "ahead"):
+        for hz in (50.0, 60.0, 75.0):
+            for slow in (5, 20):
+                pace, frames = Pace(2.0, STEP, 5, loop=loop), [0]
+
+                def cost(t):
+                    frames[0] += 1
+                    return (1.3 if frames[0] <= slow else 0.23) / hz
+                out = play(pace, 2.0, cost, rest=0.001, hz=hz)
+                assert abs(pace.refresh * hz - 1.0) < 0.02, (loop, hz, slow, 1.0 / pace.refresh)
+                assert rate(out, 1.0, 2.0)[1] > hz - 1.5, (loop, hz, slow, rate(out, 1.0, 2.0))
+
+
+def test_the_picture_is_not_waited_for():
+    """A frame does not wait for its picture: the lock of the touch screen's events is held until the callback ends.
+    The next frame learns from the device's clock when it was drawn."""
+    calls = dict(glFinish=lambda: 1 / 0, glGenQueries=lambda n: [7], glQueryCounter=lambda query, what: None,
+                 glGetInteger64v=lambda what, out: out.fill(1_000_000),
+                 glGetQueryObjecti64v=lambda query, what, out: out.fill(5_000_000))
+    saved = {name: getattr(C, name, None) for name in calls}
+    now, ends = [2.0], []
+    cloth = SimpleNamespace(
+        _drawn=True, _ending=None, stats=None, update_anchors=lambda: None,
+        pace=SimpleNamespace(clock=lambda: now[0], begin=lambda: ends.append("begins"), end=ends.append,
+                             skip=lambda: None))
+    state = C.state
+    try:
+        for name, call in calls.items():
+            setattr(C, name, call)
+        C.state = C.State(0)
+        C.Cloth.post_render(cloth)
+        now[0] = 3.0
+        C.Cloth.pre_render(cloth)
+    finally:
+        C.state = state
+        for name, call in saved.items():
+            setattr(C, name, call)
+    assert ends[1:] == ["begins"] and abs(ends[0] - 2.004) < 1e-9, ends  # 4 ms after the device's time then
 
 
 def test_what_gives_way():

@@ -1359,6 +1359,21 @@ def test_crossing_counter():
             f"90601 vertices, and a tilted one of 10201: 0")
 
 
+def test_record_builds_every_graph():
+    """After `record`, no frame of any number of time steps has a graph left to build, and the cloth is a new
+    solver's."""
+    driver, _, _, rest = _sheet(31, 1.0)
+    solver = driver.solver
+    names = ("positions", "velocity", "previous_velocity", "last_gradient", "last_update", "log_scale", "refresh")
+    new = {name: getattr(solver, name).numpy().copy() for name in names}
+    driver.record(every=True)
+    for steps in range(1, driver.steps + 1):
+        assert solver._graphs[steps].graph_exec is not None, f"the graph of {steps} time steps is not built"
+    assert np.array_equal(driver.positions.numpy(), rest)
+    for name in names:
+        assert np.array_equal(getattr(solver, name).numpy(), new[name]), f"{name} differs from a new solver's"
+
+
 def test_reset():
     """A reset gives back the state of a new solver: rest shape, no velocity, no optimiser history."""
     side = 31

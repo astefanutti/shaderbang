@@ -192,11 +192,13 @@ class ClothDriver:
         wp.force_load(device=self.solver.device, modules=list(found.values()))
 
     def record(self, every: bool = False):
-        """Capture the CUDA graph of a whole frame, so that the first `frame` does not pay for it. Nothing runs. With
-        ``every``, also those of the frames of fewer time steps."""
+        """Capture the CUDA graph of a whole frame, so that the first `frame` does not pay for it. With ``every``, also
+        those of the frames of fewer time steps. Each runs once, since a graph is built on the device at its first
+        launch, which takes several frames' time; the cloth then starts again from its rest shape."""
         if self.capture and self.solver.device.is_cuda:
             for steps in range(1 if every else self.steps, self.steps + 1):
-                self.solver.record(steps)
+                self.solver.simulate(steps)
+            self.reset()
 
     def recorded(self, steps: int) -> bool:
         """Whether a frame of ``steps`` time steps has its CUDA graph."""

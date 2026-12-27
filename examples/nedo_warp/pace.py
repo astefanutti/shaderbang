@@ -35,16 +35,17 @@ class Pace:
     says so with `look` (a cloth that tears looks for edges to cut).
     """
 
+    TIMES = 3
+    """Times between two starts at refreshes that give the refresh, by their median: one start that was taken for one at
+    a refresh and was not, as where the display starts, does not count."""
     FRAMES = 30
-    """Frames whose starts give the refresh: the median time between two frames in a row that both waited for one is a
-    whole number of refreshes. A median, so that a few starts that were taken for one at a refresh and were not, as
-    where the display starts, do not count."""
+    """The frames whose starts are kept, and after which times that may be of several refreshes will do."""
     SPARE = 0.001
     """Time a frame is to be ready before its refresh [s]: what its cost changes by from the last frame's, and what the
     loop does before and after the calls to this class."""
     WAITED = 0.002
-    """With ``loop="ahead"``, a frame that starts this much after the last one was drawn waited for a refresh [s]: more
-    than the loop does between the two."""
+    """A frame that starts this much after the last one was drawn waited for a refresh [s]: more than the loop does
+    between the two."""
 
     def __init__(self, pace: float, step: float, most: int, *, loop: str = "wait", clock=time.perf_counter):
         self.pace, self.step, self.most = float(pace), float(step), int(most)
@@ -52,7 +53,7 @@ class Pace:
             raise ValueError(f"loop={loop!r}: choose one of {', '.join(LOOPS)}")
         self.loop, self.clock = loop, clock
         self.refresh = math.inf
-        """Time between two refreshes of the display [s], once `FRAMES` frames have shown it."""
+        """Time between two refreshes of the display [s], once the frames have shown it."""
         self.cost = 0.0
         """What a time step of the last frame took [s]."""
         self.rest = 0.0
@@ -76,8 +77,12 @@ class Pace:
         elapsed = 0.0 if self._start is None else max(now - self._start, 0.0)
         # Whether it starts at a refresh: it waited for one.
         waited = self._end is not None and (self.loop == "wait" or now - self._end > self.WAITED)
+        # Whether the last frame's time is one refresh, not several. With "ahead" it is when both frames waited: a frame
+        # that takes longer finds the last picture shown, and the next one waits for nothing. A frame that waits for its
+        # own picture spends all its refreshes but the last at work: it had one if its work is less than half its time.
+        one = self.loop == "ahead" or waited and 2.0 * (self._end - self._start + self.WAITED) < elapsed
         self._start, self._ran, self._look = now, None, 0.0
-        self._starts.append((now, waited))
+        self._starts.append((now, waited, one))
         known, before = self.refresh < math.inf, self._until
         self._find_refresh()
         if self.refresh == math.inf:
@@ -101,19 +106,22 @@ class Pace:
     def _find_refresh(self):
         """The refresh, from the starts of the last frames."""
         starts = list(self._starts)
-        between = sorted(b - a for (a, first), (b, second) in zip(starts, starts[1:]) if first and second)
-        if self.loop == "free" or len(starts) <= self.FRAMES or 2 * len(between) < self.FRAMES:
+        several = self.refresh < math.inf or len(starts) > self.FRAMES  # times of several refreshes count too
+        between = sorted(b - a for (a, first, _), (b, second, one) in zip(starts, starts[1:])
+                         if first and second and (one or several))
+        if self.loop == "free" or len(between) < self.TIMES:
             return
         middle = between[len(between) // 2]
-        if self.refresh < math.inf:
+        if self.refresh < math.inf and self.loop != "ahead":
             middle /= max(1, round(middle / self.refresh))
-        if abs(middle - self.refresh) > 0.02 * middle:  # not known yet, or found wrong
+        wrong = abs(middle - self.refresh) > 0.02 * middle  # or not known yet
+        if wrong:
             self.refresh = middle
-        (first, waited), (last, waits) = starts[0], starts[-1]
-        if waited and waits:  # finer: the mean over all these frames, unless one of the two was no start at a refresh
-            mean = (last - first) / round((last - first) / self.refresh)
-            if abs(mean - middle) < 0.005 * middle:
-                self.refresh += (mean - self.refresh) / self.FRAMES
+        # Finer: the mean from the first to the last of the starts at refreshes, at once where the refresh is new.
+        waits = [start for start, waited, _ in starts if waited]
+        mean = (waits[-1] - waits[0]) / max(1, round((waits[-1] - waits[0]) / middle))
+        if abs(mean - middle) < 0.02 * middle:
+            self.refresh += (mean - self.refresh) / (1 if wrong else self.FRAMES)
 
     def _each(self) -> float:
         """Time steps that a refresh makes due."""
@@ -126,9 +134,8 @@ class Pace:
     def _fit(self) -> int:
         """Time steps that this frame has time for before its refresh."""
         if self._until == math.inf and self.loop != "free":
-            # One until the refresh is known. The frames that show it have to fit in it: a display whose first frames
-            # all took two refreshes would be taken for one of half its rate, and the frames after them, made to fit in
-            # those two, would never show otherwise.
+            # One until the refresh is known: short frames show it soonest, the first four to six of a scene whose
+            # frames fit in one.
             return 1
         if self._until == math.inf or self.cost <= 0.0:
             return self.most
@@ -160,11 +167,11 @@ class Pace:
         if seconds is not None:
             self.looked = self._look = seconds
 
-    def end(self):
-        """The frame's picture is drawn."""
+    def end(self, at: float | None = None):
+        """The frame's picture is drawn: now, or at the time ``at`` [s], told before the next frame begins."""
         if self._start is None:
             return
-        self._end = self.clock()
+        self._end = self.clock() if at is None else at
         if self._ran is not None:
             count, seconds, usual = self._ran
             if usual:

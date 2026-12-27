@@ -121,8 +121,9 @@ The solver reads these environment variables:
                       NEDO_STEPS at most. This bounds the pace both ways: on a 60 Hz display 0.4 to 2 with the default
                       steps, never under 2 with NEDO_STEPS=1; with --async-page-flip, whose pictures wait for no
                       refresh, one step a picture can be more than real time. What does not fit is dropped,
-                      never made up later: the scene slows down and the picture keeps its rate. The first 30 frames run
-                      one time step each, to find the display's refresh. At 1 on a 60 Hz display
+                      never made up later: the scene slows down and the picture keeps its rate. The first four to
+                      six frames run one time step each, to find the display's refresh (up to 33 without
+                      --triple-buffer where even one takes near half a refresh or more). At 1 on a 60 Hz display
                       frames of two and of three time steps take turns, and the cloth moves half as far again in one
                       picture as in the next; on a display set to 50 Hz (--refresh 50) every frame runs three.
                       The same move of the hand then gives the cloth half the time: the sphere's highest speed is per
@@ -834,6 +835,7 @@ class Cloth(Input):
 
         self.driver = None  # the solver, made by prepare(), init() or init_headless() (see _attach)
         self.pace = None  # with NEDO_PACE, the time steps of each frame (see _attach)
+        self._ending = None  # with NEDO_PACE, the last picture's end on the device's clock (see post_render)
         self.stats = None  # with NEDO_STATS=1, what the frames took (see _attach)
         self._drawn = False  # whether there is a GL context (init), or none (init_headless)
         self._untested = 0  # the time steps since the last look for edges to cut (_tear_due)
@@ -934,6 +936,10 @@ class Cloth(Input):
         if self.stats is not None:
             self.stats.begin()
         if self.pace is not None:
+            if self._ending is not None:
+                clock, device, query = self._ending
+                glGetQueryObjecti64v(query, GL_QUERY_RESULT, drawn := np.zeros(1, dtype=np.int64))
+                self.pace.end(clock + 1.0e-9 * int(drawn[0] - device[0]))
             self.pace.begin()
         self.update_anchors()
         began = self.stats.clock() if self.stats is not None else 0.0
@@ -954,10 +960,18 @@ class Cloth(Input):
                     if anchor.flags & (AnchorFlag.ACTIVE | AnchorFlag.LOCKED)], State.THROUGH in state)
 
     def post_render(self, **kwargs):
-        if self.pace is not None:
-            if self._drawn:
-                glFinish()  # the picture is drawn (the display's loop waits for that next in any case)
+        if self.pace is None:
+            return
+        if not self._drawn:
             self.pace.end()
+            return
+        # When the picture will be drawn, for the next frame to read by the device's clock, set here beside the pace's.
+        # Not waited for: the touch screen's events wait for the end of this callback, and the display's loop, which
+        # waits for the picture next, leaves them that time to come in.
+        query = self._ending[2] if self._ending is not None else int(glGenQueries(1)[0])
+        glQueryCounter(query, GL_TIMESTAMP)
+        glGetInteger64v(GL_TIMESTAMP, device := np.zeros(1, dtype=np.int64))  # PyOpenGL's own array is one of doubles
+        self._ending = self.pace.clock(), device, query
 
     def reset(self):
         for anchor in self.anchors:
