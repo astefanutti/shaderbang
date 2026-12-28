@@ -241,13 +241,61 @@ def _over_sphere(x: wp.array(dtype=wp.vec3), center: wp.vec3, radius: float, ove
 def _keep_over_sphere(center: wp.vec3, radius: float, most: float, over: wp.array(dtype=float),
                       x: wp.array(dtype=wp.vec3)):
     # Rounded, cloth that is wound tight on the sphere sinks into it: it stays as far over it as the vertices are, or
-    # `most`. Cloth whose vertices are inside the sphere stays inside.
+    # `most`. Cloth drawn tight over it has its vertices on its very surface, where rounding puts some of them inside
+    # by a hair: down to `most` inside, they count as on it. Cloth that is deeper in the sphere stays inside.
     tid = wp.tid()
     out = x[tid] - center
     distance = wp.length(out)
-    least = radius + wp.min(over[tid], most)
-    if over[tid] > 0.0 and distance < least and distance > 0.0:
+    least = radius + wp.clamp(over[tid], 0.0, most)
+    if over[tid] > -most and distance < least and distance > 0.0:
         x[tid] = center + out * (least / distance)
+
+
+@wp.func
+def _to_segment(a: wp.vec3, b: wp.vec3):
+    """How far the segment from ``a`` to ``b`` passes from the origin."""
+    along = b - a
+    return wp.length(a + along * wp.clamp(-wp.dot(a, along) / wp.max(wp.dot(along, along), 1.0e-20), 0.0, 1.0))
+
+
+@wp.kernel
+def _sagging(center: wp.vec3, radius: float, most: float, over: wp.array(dtype=float), x: wp.array(dtype=wp.vec3),
+             faces: wp.array2d(dtype=wp.int32), scale: wp.array(dtype=float)):
+    # The more a triangle is drawn out, the deeper its flat middle lies in the sphere that its corners are on: by how
+    # much each vertex is to go out from the centre for its triangles to touch the sphere from outside.
+    tid = wp.tid()
+    i, j, k = faces[tid, 0], faces[tid, 1], faces[tid, 2]
+    a, b, c = x[i] - center, x[j] - center, x[k] - center
+    if wp.min(over[i], wp.min(over[j], over[k])) <= -most:
+        return  # cloth that is in the sphere
+    side = wp.max(wp.length_sq(b - a), wp.max(wp.length_sq(c - b), wp.length_sq(a - c)))
+    if wp.min(wp.length_sq(a), wp.min(wp.length_sq(b), wp.length_sq(c))) > radius * radius + side:
+        return  # too far off
+    n = wp.cross(b - a, c - a)
+    if wp.dot(wp.cross(a, b), n) > 0.0 and wp.dot(wp.cross(b, c), n) > 0.0 and wp.dot(wp.cross(c, a), n) > 0.0:
+        nearest = wp.abs(wp.dot(a, wp.normalize(n)))
+    elif wp.dot(wp.cross(a, b), n) < 0.0 and wp.dot(wp.cross(b, c), n) < 0.0 and wp.dot(wp.cross(c, a), n) < 0.0:
+        nearest = wp.abs(wp.dot(a, wp.normalize(n)))
+    else:
+        nearest = wp.min(_to_segment(a, b), wp.min(_to_segment(b, c), _to_segment(c, a)))
+    if nearest > 0.0 and nearest < radius:
+        for v in range(3):
+            wp.atomic_max(scale, faces[tid, v], radius / nearest)
+
+
+@wp.kernel
+def _out_of_sphere(center: wp.vec3, scale: wp.array(dtype=float), x: wp.array(dtype=wp.vec3)):
+    tid = wp.tid()
+    if scale[tid] > 1.0:
+        x[tid] = center + (x[tid] - center) * scale[tid]
+
+
+def keep_over_sphere(x, faces, over, center, radius: float, most: float):
+    """Move the drawn cloth ``x``, which is ``over`` the sphere by that much where the simulation has it, out of it."""
+    wp.launch(_keep_over_sphere, dim=len(x), inputs=[center, radius, most, over, x], device=x.device)
+    scale = wp.ones(len(x), dtype=float, device=x.device)
+    wp.launch(_sagging, dim=len(faces), inputs=[center, radius, most, over, x, faces, scale], device=x.device)
+    wp.launch(_out_of_sphere, dim=len(x), inputs=[center, scale, x], device=x.device)
 
 
 @wp.kernel
@@ -382,7 +430,7 @@ class DrawnCloth:
             for split in self.splits:
                 split.move(x, over)
                 x, over = split.x, split.over
-            wp.launch(_keep_over_sphere, dim=self.count, inputs=[center, radius, most, over, x])
+            keep_over_sphere(x, self.faces, over, center, radius, most)
         self.normals.zero_()
         wp.launch(_add_normals, dim=self.numTris, inputs=[x, self.faces, self.normals])
         if not self.splits:
