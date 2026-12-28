@@ -141,7 +141,8 @@ The solver reads these environment variables:
                       runs)
     NEDO_START        where each time step starts the network's iterations (default: adaptive): adaptive, the
                       NeDO release's start, the inertial position moved down by what the vertex fell in the last
-                      step; gravity, the NeDO web demo's, the inertial position moved down by g dt^2
+                      step (by less under twice the sleep speed of NEDO_DAMPING, and not at all under it, or slow
+                      ripples go on); gravity, the NeDO web demo's, the inertial position moved down by g dt^2
     NEDO_PULL_WAKE    1 (default): a pull wakes the network's step scales when its pointer first moves; 0: it does
                       not, and cloth at rest on the ground stays there under a grab
     NEDO_ITERATIONS   network iterations per time step (default: 10). With fewer, each step ends further from

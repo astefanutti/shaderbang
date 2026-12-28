@@ -1585,6 +1585,23 @@ def _held_force(network):
     return f"{network}: what acts reads {ratio:.0f} times as much, what is held as before"
 
 
+def test_slow_cloth_starts_from_its_inertial_position():
+    """From "adaptive" a vertex starts below its inertial position by what it fell in the last step: whole from twice
+    the sleep speed, nothing under the sleep speed, and whole at any speed without a sleep speed."""
+    side, dt = 9, 1.0 / 150.0
+    half = 0.5 * (side - 1) * SPACING
+    rest, triangles = grid_mesh(side, side, SPACING, origin=(-half, 5.0, -half))
+    for sleep, shares in ((0.05, {0.04: 0.0, 0.075: 0.5, 0.11: 1.0, 1.0: 1.0}), (0.0, {0.04: 1.0, 1.0: 1.0})):
+        for speed, share in shares.items():
+            s = ClothDriver(rest, triangles, material=Material(**MATERIAL), iterations=1, initialization="adaptive",
+                            sleep_speed=sleep, sleep_rate=74.5).solver
+            s.velocity.assign(np.tile(np.float32([speed, 0.0, 0.0]), (len(rest), 1)))
+            s.previous_velocity.assign(np.tile(np.float32([speed, 0.03, 0.0]), (len(rest), 1)))
+            s.step()
+            fall = float(np.median(s.inertial.numpy()[:, 1] - s.guess.numpy()[:, 1])) / (0.03 * dt)
+            assert abs(fall - share) < 0.02, f"{fall:.3f} of the fall at {speed} m/s, sleep speed {sleep}"
+
+
 def main():
     failures = 0
     tests = [(name, fn) for name, fn in globals().items() if name.startswith("test_") and callable(fn)]

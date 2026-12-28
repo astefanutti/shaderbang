@@ -15,7 +15,8 @@
 A step does::
 
     inertial = x + dt * v                      (no gravity: gravity is a term of the potential)
-    guess    = inertial, moved down by the part of g dt^2 that the vertex really fell last step
+    guess    = inertial, moved down by the part of g dt^2 that the vertex really fell last step (not
+                for a vertex slower than `SolverConfig.sleep_speed`)
     detection of the pairs that can meet while every vertex goes from x to its guess and stays within one ball
                 of that way (its room), unless the rooms of the last detection hold these ways too and no vertex
                 reached the edge of its own
@@ -83,7 +84,10 @@ class SolverConfig:
     """Rate of the decay of the velocity of a vertex at rest [1/s], fading out as its speed reaches
     ``sleep_speed``. The web demo scales by 0.78 per 1/300 s step (a rate of 74.5)."""
     initialization: str = "adaptive"
-    """Start of the iterations: ``inertial`` (x + dt v), ``gravity`` (plus g dt^2) or ``adaptive``."""
+    """Start of the iterations: ``inertial`` (x + dt v), ``gravity`` (g dt^2 below it) or ``adaptive`` (below it by what
+    the vertex fell in the last step). A few iterations take back only a part of that, and where cloth hardly moves the
+    rest can keep a ripple going: a vertex slower than ``sleep_speed`` starts from ``inertial``, and one from twice
+    that speed on has the whole of its fall."""
     predictor_passes: int = 8
     """Largest number of DAT projections used to reach the start of the iterations. The release takes that
     many only toward a start that includes gravity, and one toward the inertial position; here every start
@@ -215,7 +219,7 @@ def _targets(start: wp.array[wp.vec3], end: wp.array[wp.vec3], alpha: float, tar
 @wp.kernel(enable_backward=False)
 def _predict(positions: wp.array[wp.vec3], velocity: wp.array[wp.vec3], previous_velocity: wp.array[wp.vec3],
              free: wp.array[wp.int32], target: wp.array[wp.vec3], velocity_step: float, dt: float,
-             gravity_step: float, mode: int, inertial: wp.array[wp.vec3], guess: wp.array[wp.vec3],
+             gravity_step: float, mode: int, sleep_speed: float, inertial: wp.array[wp.vec3], guess: wp.array[wp.vec3],
              candidate: wp.array[wp.vec3]):
     """Inertial position, start of the iterations, and the candidate reset to the current positions."""
     i = wp.tid()
@@ -234,6 +238,8 @@ def _predict(positions: wp.array[wp.vec3], velocity: wp.array[wp.vec3], previous
         guess[i] = wp.vec3(inert[0], inert[1] - gravity_step, inert[2])
     else:
         fall = wp.clamp((previous_velocity[i][1] - v[1]) * dt, 0.0, gravity_step)
+        if sleep_speed > 0.0:
+            fall *= wp.smoothstep(sleep_speed, 2.0 * sleep_speed, wp.length(v))
         guess[i] = wp.vec3(inert[0], inert[1] - fall, inert[2])
 
 
@@ -1475,7 +1481,8 @@ class NedoSolver:
         wp.launch(_predict, dim=n,
                   inputs=[self.positions, self.velocity, self.previous_velocity, self.free, self.target,
                           dt * math.exp(-c.damping_rate * dt), dt, c.gravity * dt * dt,
-                          _INIT_MODES[c.initialization], self.inertial, self.guess, self.candidate], device=d)
+                          _INIT_MODES[c.initialization], c.sleep_speed, self.inertial, self.guess,
+                          self.candidate], device=d)
         if c.collider_truncation:  # the iterations start outside the colliders, even one that moved over the cloth
             if c.stack:
                 self._stacks.zero_()
