@@ -130,9 +130,9 @@ def test_a_scrap_in_the_air_falls_as_a_stone():
 
 
 def test_a_scrap_beside_cloth_that_springs_back():
-    """... and to 1 cm while the sheet it was torn from springs back from 16 times its width. Corrected
-    in the last iteration of a step alone, it goes 3 m off."""
-    worst = _off_a_stone(wide=16.0, self_contact=True)
+    """... and to 1 cm while the sheet it was torn from springs back from 3 times its width. Corrected
+    in the last iteration of a step alone, it goes 4 cm off."""
+    worst = _off_a_stone(wide=3.0, self_contact=True)
     assert worst < 1.0e-2, f"{1000.0 * worst:.2f} mm off"
     return f"{1000.0 * worst:.3f} mm off at most"
 

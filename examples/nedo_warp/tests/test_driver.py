@@ -382,7 +382,7 @@ def test_the_pairs_of_the_few_that_leave():
     s, frames, listed = driver.solver, 15, 0
     around = Broadphase(s.model, s.config.query_radius, rings=s.config.filter_rings, pair_layers=20.0)
     for frame in range(frames):
-        host.numpy()[corner] += np.float32([0.03, 0.03, 0.0])
+        host.numpy()[corner] += np.float32([0.05, 0.05, 0.0])
         _frame(driver, host, inverse_mass)
         around.detect(s.anchor, s.way)
         assert not around.summary()["incomplete"], around.summary()

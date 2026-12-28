@@ -15,7 +15,7 @@ import warp as wp  # noqa: E402
 from scipy.special import erf  # noqa: E402
 
 from nedo_warp.model import grid_mesh, mesh_topology  # noqa: E402
-from nedo_warp.network import MAX_LOG_SCALE, MIN_LOG_SCALE, NedoNetwork  # noqa: E402
+from nedo_warp.network import MAX_LOG_SCALE, MIN_LOG_SCALE, MOST_READ, NedoNetwork  # noqa: E402
 from nedo_warp.weights import load_nedw  # noqa: E402
 
 WEIGHTS = os.path.join(os.path.dirname(__file__), "..", "weights", "nedo_2026-12-05.nedw")
@@ -50,7 +50,8 @@ def reference(w, edges, gradient, last_gradient, last_update, free, log_scale):
     scaled = g / (peak if peak > 0 else 1.0)
     rms = max(peak * np.sqrt(max((scaled ** 2).sum() / max(3.0 * free.sum(), 1.0), TINY)), TINY)
     step = np.maximum(np.exp(log_scale), TINY)
-    features = np.concatenate((_soft_clip(g / rms), _soft_clip(np.where(mask, last_gradient, 0.0) / rms),
+    unit = np.maximum(rms, np.abs(g).max(1, keepdims=True) / MOST_READ)
+    features = np.concatenate((_soft_clip(g / unit), _soft_clip(np.where(mask, last_gradient, 0.0) / unit),
                                _soft_clip(np.where(mask, last_update, 0.0) / step)), axis=1)
     h = _linear(_silu(_linear(features, w, "input_encoder.0")), w, "input_encoder.2")
     v = _layer_norm(h, w["blocks.0.norm1.weight"], w["blocks.0.norm1.bias"])
@@ -148,6 +149,33 @@ def test_lowest_step_is_a_step():
     place, step = np.float32(3.0), np.float32(np.exp(MIN_LOG_SCALE))
     assert place + step > place and place - step < place
     assert step < 2.0 * np.spacing(place)  # and it is no longer than it takes
+
+
+def pull_uphill(net_class):
+    """How far along its gradient (1: straight uphill, -1: straight downhill) the network sends the corner of a sheet at
+    rest whose stiff border is out of place by a hair: the forces, in root mean squares of the whole, of the free vertices
+    beside a held corner of the demo's drawn sheet (NEDO_HEM=1), where it was about to burst."""
+    weights, _ = load_nedw(WEIGHTS)
+    side = 201
+    positions, faces = grid_mesh(side, side, 0.03)
+    n = len(positions)
+    edges = mesh_topology(faces, n)[0]
+    gradient = 0.3 * np.random.default_rng(4).normal(size=(n, 3))
+    hot = np.array([193, 194, 195, 196, side + 194, side + 195, side + 196])
+    gradient[hot] = [(23.5, -27.1, -48.5), (-63.5, 84.3, 116.8), (66.6, -118.6, -131.8), (-35.9, 65.8, 53.3),
+                     (36.4, -17.6, -77.2), (-62.2, 45.5, 135.1), (44.0, -60.2, -82.7)]
+    free = np.ones(n, dtype=np.int32)
+    free[[r * side + c for r in range(4) for c in range(197 + (r == 3), side)]] = 0
+    net = net_class(weights, edges, n, device=DEVICE)
+    log_scale = np.array([-10.6, -8.0, -9.5])
+    update, new_scale, _ = _run(net, gradient, gradient, np.zeros((n, 3)), free, log_scale)
+    step, force = (update / np.exp(new_scale))[hot].ravel(), gradient[hot].ravel()
+    return float(step @ force / np.linalg.norm(step) / np.linalg.norm(force))
+
+
+def test_large_forces_are_answered_downhill():
+    uphill = pull_uphill(NedoNetwork)
+    assert uphill < -0.2, f"the steps go along the gradient by {uphill:+.2f}: uphill, or across"
 
 
 def test_captured_graph():

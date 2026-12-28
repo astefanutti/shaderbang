@@ -18,7 +18,7 @@ import warp as wp  # noqa: E402
 from nedo_warp.native import NativeNetwork  # noqa: E402
 from nedo_warp.network import MAX_LOG_SCALE, MIN_LOG_SCALE, NedoNetwork  # noqa: E402
 from nedo_warp.weights import load_nedw  # noqa: E402
-from test_network import WEIGHTS, _problem, _run, reference  # noqa: E402
+from test_network import WEIGHTS, _problem, _run, pull_uphill, reference  # noqa: E402
 
 DEVICE = "cuda:0"
 
@@ -55,6 +55,11 @@ def test_matches_reference_all_free():
 def test_many_parts():
     """160 x 160: 25,600 vertices, 100 parts of 256 (each warp of `encode` reads them all)."""
     _compare(160, 160, seed=5)
+
+
+def test_large_forces_are_answered_downhill():
+    uphill = pull_uphill(NativeNetwork)
+    assert uphill < -0.2, f"the steps go along the gradient by {uphill:+.2f}: uphill, or across"
 
 
 def test_captured_graph():

@@ -12,9 +12,9 @@
 
 The network turns the gradient of the incremental potential into a position update. Per vertex it reads nine
 numbers: the gradient, the gradient of the previous iteration (both divided by the root mean square of the
-current gradient over the free vertices) and the update that was applied in the previous iteration (divided
-by the previous step scale), each soft-clipped to +-10. It returns a direction per vertex, bounded by tanh,
-and the logarithm of one step scale per world axis, shared by all vertices::
+current gradient over the free vertices, or by more: `MOST_READ`) and the update that was applied in the previous
+iteration (divided by the previous step scale), each soft-clipped to +-10. It returns a direction per vertex, bounded by
+tanh, and the logarithm of one step scale per world axis, shared by all vertices::
 
     features -> Linear(9, 96) -> SiLU -> Linear(96, 96)                  = h
     h += Linear(96, 96)(mean over the 1-ring and the vertex of LayerNorm(h))
@@ -63,6 +63,13 @@ MAX_LOG_SCALE = -2.3
 (30 iterations of 1/300 s), -2.7 when a small sheet falls 2 m onto a ball: the ceiling was never reached.
 But one absurd position (a vertex 10 m away for a frame) drove the scales to +5, and the cloth then tore
 itself apart even after the position was put back."""
+MOST_READ = 5.0
+"""Largest component of a gradient that the network is given, in root mean squares of the whole. A vertex with a larger one
+has its gradients, this iteration's and the last, divided by as much more: the direction stays. Not in the release. A
+few vertices can have hundreds, where a webbing much stiffer than the cloth is held and all else is at rest. The soft
+clip leaves their components at +-10, and to those the network answers uphill: the force grows, the scales with it, and
+the sheet bursts from there. Measured on 31 states of such bursts, the answer to the forces is downhill in all of them
+with 1 to 7 in place of this number, uphill in 7 with 10 and in 26 to 28 with 20 or more."""
 LAYER_NORM_EPS = 1.0e-5
 
 f16 = wp.float16
@@ -450,6 +457,8 @@ def make_features(gradient: wp.array[wp.vec3], last_gradient: wp.array[wp.vec3],
         lg = last_gradient[i]
         lu = last_update[i]
     r = rms[0]
+    if wp.max(wp.abs(g)) > MOST_READ * r:
+        r = wp.max(wp.abs(g)) / MOST_READ
     for c in range(3):
         features[i, c] = f16(soft_clip(g[c] / r))
         features[i, 3 + c] = f16(soft_clip(lg[c] / r))

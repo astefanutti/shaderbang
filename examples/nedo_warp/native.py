@@ -205,10 +205,12 @@ ENCODE = r"""
 #pragma unroll
         for (int k = 0; k < 9; ++k) f[k] = 0.f;
         if (row < n && free.data[row] != 0) {
+            const float own = fmaxf(fmaxf(fabsf(G[3 * row]), fabsf(G[3 * row + 1])), fabsf(G[3 * row + 2]));
+            const float unit = own > 5.0f * r ? own / 5.0f : r;  /* MOST_READ */
 #pragma unroll
             for (int k = 0; k < 3; ++k) {
-                f[k] = 10.0f * tanhf(G[3 * row + k] / r * 0.1f);
-                f[3 + k] = 10.0f * tanhf(LG[3 * row + k] / r * 0.1f);
+                f[k] = 10.0f * tanhf(G[3 * row + k] / unit * 0.1f);
+                f[3 + k] = 10.0f * tanhf(LG[3 * row + k] / unit * 0.1f);
             }
             f[6] = 10.0f * tanhf(LU[3 * row] / st0 * 0.1f);
             f[7] = 10.0f * tanhf(LU[3 * row + 1] / st1 * 0.1f);
