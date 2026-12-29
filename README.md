@@ -203,6 +203,19 @@ Shaderbang can be used as a library to build custom rendering applications.
 The `Input` class is the main extension point: subclass it to define custom rendering logic, input handling, or simulation.
 
 See [`examples/cloth.py`](examples/cloth.py) for a complete example that builds a GPU-accelerated cloth simulation using [NVIDIA Warp](https://github.com/NVIDIA/warp) on top of Shaderbang.
+In it, the scene, the camera, the ground, the sphere, the cloth and the input devices are `Input` subclasses.
+
+[`examples/cloth_nedo.py`](examples/cloth_nedo.py) is the same scene with the cloth simulated by [NeDO](https://zhoujingyu.com/nedo/), a neural cloth solver.
+It is a single file too, that runs from a clone or from its URL:
+
+```shell
+uv run https://raw.githubusercontent.com/astefanutti/shaderbang/main/examples/cloth_nedo.py
+```
+
+Its solver, ported to Warp, is the [`shaderbang.warp.nedo`](shaderbang/warp/nedo) package, and its contact step, which keeps cloth from passing through itself, the [`shaderbang.warp.dat`](shaderbang/warp/dat) package.
+They need `warp-lang` and `numpy`, which Shaderbang does not install.
+The weights of its network are not part of the Python package: they are read from [`weights`](weights) in a clone, and otherwise downloaded once into `~/.cache/shaderbang`.
+They are for [non-commercial, research use only](#credits).
 
 ## Compatibility
 
@@ -223,3 +236,10 @@ It's been reported to run successfully on the following configurations:
 The DRM/KMS boilerplate code is based on [kmscube](https://gitlab.freedesktop.org/mesa/kmscube/).
 
 The shader examples are copied from the [Shadertoy](https://www.shadertoy.com) website URLs commented at the top of each file.
+
+The cloth solver in [`shaderbang/warp`](shaderbang/warp) is a port to [NVIDIA Warp](https://github.com/NVIDIA/warp) of [NeDO: Neural Deformable Optimizer](https://zhoujingyu.com/nedo/), from its [reference implementation](https://github.com/zhojyu/nedo), parts of which are adapted from [Newton](https://github.com/newton-physics/newton) (Copyright (c) 2025-2026 The Newton Developers).
+Its packages, `nedo` and `dat`, are distributed under the [Apache License 2.0](shaderbang/warp/nedo/LICENSE-APACHE-2.0).
+The weights of its network are converted from the checkpoint of the NeDO release (see [`weights/README.md`](weights/README.md)).
+The NeDO maintainers ask that these pretrained weights be treated as non-commercial / research-only.
+
+The scene of the cloth examples and their interaction are adapted from Matthias Müller's [Ten Minute Physics](https://matthias-research.github.io/pages/tenMinutePhysics/).
