@@ -20,6 +20,7 @@ keycodes = {
     EV_KEY.KEY_UP: 38,
     EV_KEY.KEY_RIGHT: 39,
     EV_KEY.KEY_DOWN: 40,
+    EV_KEY.KEY_DELETE: 46,
     EV_KEY.KEY_0: 48,
     EV_KEY.KEY_1: 49,
     EV_KEY.KEY_2: 50,
