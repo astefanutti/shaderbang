@@ -50,6 +50,7 @@ setup(
     name="shaderbang",
     packages=find_packages(),
     include_package_data=False,
+    package_data={"shaderbang.warp.dat": ["LICENSE-APACHE-2.0"]},
     # package_dir={"shaderbang": "shaderbang"},
     ext_modules=[
         CTypesExtension(
