@@ -53,6 +53,7 @@ from . import dat as _dat
 from . import energy as _energy
 from . import room as _room
 from .broadphase import pair_threads
+from .clumps import Clumps
 from .geometry import separation_eps, triangle_offset
 from .model import ClothModel
 from .nearby import Nearby
@@ -1014,6 +1015,8 @@ class NedoSolver:
         if room or labels(model.edges, len(model.rest))[1] > 1:
             self.pieces = Pieces(model)
 
+        self.clumps = Clumps(model) if c.self_contact else None
+
         def vectors():
             return wp.zeros(n, dtype=wp.vec3, device=d)
 
@@ -1053,6 +1056,8 @@ class NedoSolver:
         self._ask, self._searched, self._short = (wp.zeros(1, dtype=wp.int32, device=d) for _ in range(3))
         self._starved_few = wp.zeros(1, dtype=wp.int32, device=d)  # `Nearby.search` writes it: `_shorten` decides
         self._ahead = False  # whether the projection being recorded asks for rooms a step before they are left
+        self._packed = False  # whether the projection being recorded has clumps to move
+        self._first = True  # whether it is the first hop or iteration of a time step
         self._hop = 0.0  # the longest step of the projection being recorded, if it is a hop
         self._lifted = wp.zeros(n, dtype=wp.int32, device=d)
         self._stacks = wp.zeros(c.max_colliders + 1, dtype=wp.int32, device=d)
@@ -1364,6 +1369,11 @@ class NedoSolver:
         if b is None:
             wp.launch(_apply_free, dim=n, inputs=[self.candidate, self.displacement, applied], device=d)
             return
+        if self._packed:  # the first projection of a kind says whether the next ones have clumps to move
+            if self._first:
+                self.clumps.going.zero_()
+            wp.capture_if(self.clumps.any if self._first else self.clumps.going, on_true=self._move_clumps)
+            self._first = False
         if self._slide is not None:
             _dat.launch_slide(self.candidate, self.displacement, m.faces_wp, m.edges_wp, b.vt_vertex, b.vt_face,
                               b.ee_first, b.ee_second, b.pair_counts, c.dat_gamma, self.fractions, self._slide_vt,
@@ -1378,6 +1388,11 @@ class NedoSolver:
         wp.launch(_dat.apply_truncation_along, dim=n,
                   inputs=[self.candidate, self.displacement, self.fractions, self.anchor, self.way, c.ball_radius,
                           self._hop, int(self._ahead), self.candidate, applied, self.refresh, self._short], device=d)
+        if self._packed:
+            self.clumps.whole(self, applied, self._hop)
+
+    def _move_clumps(self):
+        self.clumps.move(self, self._hop)
 
     def _slid_back(self, asked, changed):
         wp.launch(_slid_back, dim=self.vertex_count,
@@ -1468,6 +1483,63 @@ class NedoSolver:
     def _fall(self, look):
         self.pieces.fall(self, self._step_colliders, look)
 
+    def _settle_packed(self):
+        self._settle(True)
+
+    def _settle_loose(self):
+        self._settle(False)
+
+    def _settle(self, packed):
+        """The candidate's way to the start of the iterations, and the iterations. ``packed``: with clumps to move."""
+        c, d, n = self.config, self.device, self.vertex_count
+        dt, colliders, contact = c.dt, self._step_colliders, self.broadphase is not None
+        self._packed = packed
+        if contact:
+            # The way to the start of the iterations, in hops of one ball radius at most. A hop in which no vertex went
+            # that far arrived: the next are skipped, unless a vertex that it moved is still inside a round body
+            # (`_hop_again`).
+            wp.launch(_set_flag, dim=1, inputs=[self.active, 1], device=d)
+            wp.launch(_set_flag, dim=1, inputs=[self._short, 0], device=d)
+            self._hop = c.ball_radius
+            self._first = True
+            for _ in range(c.predictor_passes):
+                wp.capture_if(self.active, on_true=self._predictor_pass)
+                wp.launch(_next_hop, dim=1, inputs=[self._short, self.again, self.active], device=d)
+                wp.launch(_set_flag, dim=1, inputs=[self._short, 0], device=d)
+            self._hop = 0.0
+            self._first = True
+        else:
+            self._predictor_pass()
+
+        for iteration in range(c.iterations):
+            self.energy.gradient(self.candidate, self.inertial, self.positions, dt, self.gradient,
+                                 pairs=self.broadphase, colliders=colliders,
+                                 attach_stiffness=self.attach_stiffness, attach_target=self.target)
+            if c.held_out:  # `update` still is what the last iteration asked for, `last_update` what it made of it
+                self._read_held()
+            self.network.forward(self.read, self.last_read, self.last_update, self.free, self.log_scale,
+                                 self.new_log_scale, self.update, sized_by=self.gradient if c.held_out else None)
+            if self.pieces is not None:  # the pairs, the longest list, are looked at in the first and last iterations
+                wp.capture_if(self.pieces.several, on_true=self._fall, look=iteration in (0, c.iterations - 1))
+            wp.launch(_toward_update, dim=n,
+                      inputs=[self.candidate, self.update, self.free, self.target, self.incomplete,
+                              self.displacement, self.fractions], device=d)
+            self._clip_displacement()
+            self._ahead = self.nearby is not None
+            self._project(self.scratch)
+            self._ahead = False
+            wp.launch(_remember, dim=n,
+                      inputs=[self.incomplete, self.network.rms, self.gradient, self.scratch, self.new_log_scale,
+                              self.last_gradient, self.last_update, self.log_scale], device=d)
+            if contact and self.nearby is not None:
+                if iteration < c.iterations - 1:  # after the last, the next step's own search serves
+                    wp.capture_if(self.refresh, on_true=self._search_few, left=c.iterations - 1 - iteration)
+            elif contact:
+                wp.launch(_may_search, dim=1, inputs=[self.refresh, self._searched, int(c.search_again), self._ask],
+                          device=d)
+                wp.capture_if(self._ask, on_true=self._detect_here)
+        self._packed = False
+
     def step(self, index: int = 0, count: int = 1):
         """Advance by one time step: step ``index`` of the ``count`` steps of a frame."""
         c, d, n = self.config, self.device, self.vertex_count
@@ -1503,47 +1575,11 @@ class NedoSolver:
                                             c.predictor_passes * c.ball_radius, self.refresh, self._planned,
                                             self._ask], device=d)
             wp.capture_if(self._ask, on_true=self._detect_along)
-            # The way to the start of the iterations, in hops of one ball radius at most. A hop in which no vertex went
-            # that far arrived: the next are skipped, unless a vertex that it moved is still inside a round body
-            # (`_hop_again`).
-            wp.launch(_set_flag, dim=1, inputs=[self.active, 1], device=d)
-            wp.launch(_set_flag, dim=1, inputs=[self._short, 0], device=d)
-            self._hop = c.ball_radius
-            for _ in range(c.predictor_passes):
-                wp.capture_if(self.active, on_true=self._predictor_pass)
-                wp.launch(_next_hop, dim=1, inputs=[self._short, self.again, self.active], device=d)
-                wp.launch(_set_flag, dim=1, inputs=[self._short, 0], device=d)
-            self._hop = 0.0
-        else:
-            self._predictor_pass()
-
-        for iteration in range(c.iterations):
-            self.energy.gradient(self.candidate, self.inertial, self.positions, dt, self.gradient,
-                                 pairs=self.broadphase, colliders=colliders,
-                                 attach_stiffness=self.attach_stiffness, attach_target=self.target)
-            if c.held_out:  # `update` still is what the last iteration asked for, `last_update` what it made of it
-                self._read_held()
-            self.network.forward(self.read, self.last_read, self.last_update, self.free, self.log_scale,
-                                 self.new_log_scale, self.update, sized_by=self.gradient if c.held_out else None)
-            if self.pieces is not None:  # the pairs, the longest list, are looked at in the first and last iterations
-                wp.capture_if(self.pieces.several, on_true=self._fall, look=iteration in (0, c.iterations - 1))
-            wp.launch(_toward_update, dim=n,
-                      inputs=[self.candidate, self.update, self.free, self.target, self.incomplete,
-                              self.displacement, self.fractions], device=d)
-            self._clip_displacement()
-            self._ahead = self.nearby is not None
-            self._project(self.scratch)
-            self._ahead = False
-            wp.launch(_remember, dim=n,
-                      inputs=[self.incomplete, self.network.rms, self.gradient, self.scratch, self.new_log_scale,
-                              self.last_gradient, self.last_update, self.log_scale], device=d)
-            if contact and self.nearby is not None:
-                if iteration < c.iterations - 1:  # after the last, the next step's own search serves
-                    wp.capture_if(self.refresh, on_true=self._search_few, left=c.iterations - 1 - iteration)
-            elif contact:
-                wp.launch(_may_search, dim=1, inputs=[self.refresh, self._searched, int(c.search_again), self._ask],
-                          device=d)
-                wp.capture_if(self._ask, on_true=self._detect_here)
+        if self.clumps is None:
+            self._settle(False)
+        else:  # recorded twice, so that cloth without a clump has one flag to test in a time step, not one a projection
+            self.clumps.find(self)
+            wp.capture_if(self.clumps.any, on_true=self._settle_packed, on_false=self._settle_loose)
 
         wp.launch(_finish, dim=n,
                   inputs=[self.positions, self.candidate, self.velocity, self.previous_velocity, 1.0 / dt],

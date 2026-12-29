@@ -20,7 +20,7 @@ from typing import Any
 import numpy as np
 import warp as wp
 
-from . import broadphase, dat, energy, nearby, network, solver
+from . import broadphase, clumps, dat, energy, nearby, network, solver
 from .model import ClothModel, Material
 from .room import ClothModelWithRoom, Topology
 from .solver import NedoSolver, SolverConfig
@@ -180,7 +180,7 @@ class ClothDriver:
         frame, and on an empty cache that takes a minute or more."""
         found = {id(m): m for m in modules}
         net = self.solver.network
-        sources = (sys.modules[__name__], solver, network, energy, dat, broadphase, nearby)
+        sources = (sys.modules[__name__], solver, network, energy, dat, broadphase, nearby, clumps)
         for source in sources:
             if source is network and not isinstance(net, network.NedoNetwork):
                 continue  # the native network launches none of network.py's kernels
